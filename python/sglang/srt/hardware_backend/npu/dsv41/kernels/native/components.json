@@ -54,15 +54,11 @@
       "backend": "jit"
     },
     {
-      "name": "quant_grouped_gemm",
+      "name": "grouped_gemm",
       "backend": "jit"
     },
     {
       "name": "h32_quant",
-      "backend": "jit"
-    },
-    {
-      "name": "int4_g32_a8",
       "backend": "jit"
     },
     {

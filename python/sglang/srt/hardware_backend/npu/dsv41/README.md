@@ -179,18 +179,19 @@ the `.asc` entry runs the device pipeline.
 
 | Computation | Native components |
 | --- | --- |
-| Dense and expert projections | `projection`, `w8a16`, `quant_grouped_gemm` (MXFP4 weights × FP16), `int4_g32_a8` (signed G32 weights × INT8) |
+| Dense and expert projections | `projection`, `w8a16`, `grouped_gemm` (`mxfp4` weights × FP16 and `int4_g32` weights × INT8) |
 | Indexed row gather and scatter | `row_copy` |
 | Format conversion | `fp8_weight`, `mxfp4_weight`, `h32_quant` (H32 transform and token quantization for both shared and routed projections) |
 | Attention, KV and index selection | `attention`, `qli`, `position_quant`, `compressor`, `page_metadata` |
 | Routing, activation and model-specific operations | `router`, `moe_routes`, `elementwise`, `mhc`, `engram`, `engram_ops` |
 | Speculative decoding and communication | `dspark_schedule`, `dspark_markov`, `peer_all_reduce` |
 
-`common/grouped_schedule.h` maps compact route records to the same sequence of
+`grouped_gemm/schedule.h` maps compact route records to the same sequence of
 tiles on the Cube and both Vector lanes for either expert weight format, using
 wave-rotated contiguous N-tile chunks in prefill when `Ntiles` is a multiple of
 the worker count to avoid cold-activation L2 stampedes and preserve L1
-activation reuse.
+activation reuse. `grouped_gemm/bridge.h` shares the batched cross-core panel
+handoff and per-core L2 stride skew across both formats.
 `common/cube.h` owns the 910B short-MMAD barrier and the 16-bit L1 operand
 imports. `common/device.h` supplies typed UB byte offsets and immediate
 same-core event handoffs. Each pipeline assigns its own event IDs and owns its

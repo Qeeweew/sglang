@@ -21,7 +21,7 @@ class DecodePipeline {
             uint16_t(kLocalBlocks), uint16_t(kPanelK * kC0 / 32),
             uint16_t((kLogicalK - kPanelK) * kC0 / 32), 0);
         set_flag(PIPE_MTE2, PIPE_V, ::event_t(slot));
-        asc_copy_gm2ub(ub_ptr<half>(kMemory.scale_offset + slot * kMemory.scale_elements * 2),
+        asc_copy_gm2ub(ub_ptr<half>(kMemory.scale_offset + slot * kMemory.scale_stride),
             scales_ + int64_t(column) * (kLogicalK / kGroup) + (start / kGroup) * kC0,
             uint16_t(kLocalBlocks), uint16_t(kPanelGroups),
             uint16_t(kLogicalK / kGroup - kPanelGroups), 0);
@@ -36,13 +36,16 @@ class DecodePipeline {
             wait_flag(PIPE_MTE2, PIPE_V, ::event_t(slot));
             wait_flag(PIPE_MTE2, PIPE_V, ::event_t(slot + kSlots));
         }
+        constexpr bool kBarrierFree = kMemory.chunk_elements >= kCastChunkElements;
+        constexpr int kHalfCast = kCastChunkElements / 2;
+        static_assert(!kBarrierFree || kMemory.chunk_elements % kCastChunkElements == 0);
         auto decoded = ub_ptr<half>(kMemory.decoded_offset + output_slot * kMemory.chunk_elements * 2);
         asc_int82half(decoded, ub_ptr<int8_t>(slot * kMemory.local_elements + first),
                       uint8_t(kMemory.chunk_elements / kVectorHalfElements), 1, 1, 8, 4);
         if (inner + 1 == kSlots && generation + kSlots < count)
             set_flag(PIPE_V, PIPE_MTE2, ::event_t(slot));
-        pipe_barrier(PIPE_V);
-        auto scale = ub_ptr<half>(kMemory.scale_offset + slot * kMemory.scale_elements * 2) +
+        if constexpr (!kBarrierFree) pipe_barrier(PIPE_V);
+        auto scale = ub_ptr<half>(kMemory.scale_offset + slot * kMemory.scale_stride) +
                      first / (kScaleDepth * kC0) * kC0;
 #pragma unroll
         for (int group = 0; group < kMemory.chunk_elements / (kScaleDepth * kC0); ++group)
@@ -52,18 +55,25 @@ class DecodePipeline {
         if (inner + 1 == kSlots && generation + kSlots < count)
             set_flag(PIPE_V, PIPE_MTE2, ::event_t(slot + kSlots));
         if constexpr (kBf16) {
-            pipe_barrier(PIPE_V);
             auto fp32 = ub_ptr<float>(kMemory.cast_offset);
-            for (int offset = 0; offset < kMemory.chunk_elements; offset += kCastChunkElements) {
-                const int elements = min(kCastChunkElements, kMemory.chunk_elements - offset);
-                // Retire the previous read before overwriting FP32 scratch.
-                // The last cast needs no V barrier: the output-ready event
-                // orders MTE3, and the next decode's mul barrier orders V.
-                if (offset) pipe_barrier(PIPE_V);
-                asc_half2float(fp32, decoded + offset, uint8_t(elements / kVectorFloatElements), 1, 1, 8, 4);
+            if constexpr (kBarrierFree) {
+                // Ping-pong two 4096-elem (64-cycle) FP32 halves to space producer/consumer without barriers.
+#pragma unroll
+                for (int offset = 0; offset < kMemory.chunk_elements; offset += kCastChunkElements) {
+                    asc_half2float(fp32, decoded + offset, uint8_t(kHalfCast / kVectorFloatElements), 1, 1, 8, 4);
+                    asc_half2float(fp32 + kHalfCast, decoded + offset + kHalfCast,
+                                   uint8_t(kHalfCast / kVectorFloatElements), 1, 1, 8, 4);
+                    asc_float2bfloat16_rn(reinterpret_cast<__ubuf__ bfloat16_t *>(decoded + offset),
+                                          fp32, uint8_t(kHalfCast / kVectorFloatElements), 1, 1, 4, 8);
+                    asc_float2bfloat16_rn(reinterpret_cast<__ubuf__ bfloat16_t *>(decoded + offset + kHalfCast),
+                                          fp32 + kHalfCast, uint8_t(kHalfCast / kVectorFloatElements), 1, 1, 4, 8);
+                }
+            } else {
                 pipe_barrier(PIPE_V);
-                asc_float2bfloat16_rn(reinterpret_cast<__ubuf__ bfloat16_t *>(decoded + offset), fp32,
-                                     uint8_t(elements / kVectorFloatElements), 1, 1, 4, 8);
+                asc_half2float(fp32, decoded, uint8_t(kMemory.chunk_elements / kVectorFloatElements), 1, 1, 8, 4);
+                pipe_barrier(PIPE_V);
+                asc_float2bfloat16_rn(reinterpret_cast<__ubuf__ bfloat16_t *>(decoded), fp32,
+                                      uint8_t(kMemory.chunk_elements / kVectorFloatElements), 1, 1, 4, 8);
             }
         }
         set_flag(PIPE_V, PIPE_MTE3, ::event_t(output_slot));

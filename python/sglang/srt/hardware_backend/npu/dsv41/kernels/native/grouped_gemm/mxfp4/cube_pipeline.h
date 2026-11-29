@@ -4,8 +4,8 @@
 #include <cstdint>
 #include <kernel_operator.h>
 #include <c_api/asc_simd.h>
-#include <quant_grouped_gemm/layout.h>
-#include <common/grouped_schedule.h>
+#include <grouped_gemm/mxfp4/layout.h>
+#include <grouped_gemm/schedule.h>
 
 namespace quant_gmm {
 using grouped_gemm::Tile;
@@ -104,7 +104,7 @@ template <class P> class CubePipeline {
         }
     }
     __aicore__ inline void load_panel(const Tile &tile, int generation, int known, int core,
-                                      int panel) {
+                                      int panel, int sync_b, int sync_shift) {
         const int slot = (generation & (kSlots - 1));
         if (generation >= kSlots)
             wait_flag(PIPE_MTE1, PIPE_MTE2, ::event_t(slot));
@@ -132,22 +132,20 @@ template <class P> class CubePipeline {
         set_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot));
         if (generation >= kSlots)
             wait_flag(PIPE_MTE1, PIPE_MTE2, ::event_t(slot + kRightOperandEventBase));
-        if (slot == 0)
-            CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(kPanel0Ready);
-        else
-            CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(kPanel1Ready);
+        const int batch = generation >> sync_shift, in_batch = generation & (sync_b - 1);
+        const int batch_slot = batch & 1, ws_slot = (batch_slot << sync_shift) + in_batch;
+        if (in_batch == 0)
+            grouped_gemm::bridge_wait_ready<PIPE_MTE2>(batch_slot);
         // AIV emits the complete native NZ panel; no weight ND2NZ remains.
-        const int64_t source = (int64_t(core) * kSlots + slot) *
-            Shape::workspace_panel_bytes / sizeof(half);
+        const int64_t panel_elems = Shape::workspace_panel_bytes / sizeof(half);
+        const int64_t source =
+            int64_t(core) * (P::WorkspaceSlots * panel_elems + Storage::kWorkspaceCorePadElements) +
+            int64_t(ws_slot) * panel_elems;
         asc_copy_gm2l1(weight_l1(slot), workspace_ + source,
                       uint32_t(Shape::workspace_panel_bytes));
         set_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot + kRightOperandEventBase));
-        if (known < 0 || generation + kSlots < known) {
-            if (slot == 0)
-                CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(kPanel0Free);
-            else
-                CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(kPanel1Free);
-        }
+        if (in_batch + 1 == sync_b && (known < 0 || ((batch + kSlots) << sync_shift) < known))
+            grouped_gemm::bridge_set_free<PIPE_MTE2>(batch_slot);
     }
     __aicore__ inline void drain(int known, int count, int dots) {
         for (int slot = 0; slot < kSlots; ++slot) {
@@ -179,6 +177,9 @@ template <class P> class CubePipeline {
             // Empty actors own no flags or local buffers to retire.
             initialize();
             const int known = schedule.known_steps(core, cores);
+            // Single-tile core: avoid holding a full decode batch before AIC can start.
+            const int sync_b = (P::SyncBatch > 2 && known > 0 && known <= Shape::panels) ? 2 : P::SyncBatch;
+            const int sync_shift = grouped_gemm::log2_pow2(sync_b);
             int count = known, dots = 0, previous_rows = P::Rows;
             // Original one-panel lookahead: compute step-1, then import step.
             for (int step = 0; count < 0 || step <= count; ++step) {
@@ -190,10 +191,12 @@ template <class P> class CubePipeline {
                 }
                 if (count < 0 || step < count) {
                     const int panel = step % Shape::panels;
-                    if (!panel && !schedule.next(core + step / Shape::panels * cores, next))
+                    if (!panel && !schedule.next(core + step / Shape::panels * cores, next)) {
                         count = step;
-                    else {
-                        load_panel(next, step, known, core, panel);
+                        if (known < 0 && count > 0 && (count & (sync_b - 1)) != 0)
+                            grouped_gemm::bridge_set_free<PIPE_MTE2>(((count - 1) >> sync_shift) & 1);
+                    } else {
+                        load_panel(next, step, known, core, panel, sync_b, sync_shift);
                         current = next;
                     }
                 }

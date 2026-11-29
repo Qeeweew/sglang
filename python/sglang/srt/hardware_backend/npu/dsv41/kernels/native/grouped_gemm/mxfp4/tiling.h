@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <common/arch2201.h>
+#include <grouped_gemm/bridge.h>
 
 namespace quant_gmm {
 inline constexpr int kVectorLanesPerCube = 2;
@@ -33,7 +34,15 @@ struct Storage {
     static constexpr int kCodesPerInt32 = sizeof(int32_t) * kCodesPerByte;
     static constexpr int kFractalRows = 16, kC0Elements = 32 / kHalfBytes;
     static constexpr int kDecodeTileRows = 16, kPrefillTileRows = 128, kWidePrefillTileRows = 256;
-    static constexpr int kScaleGroup = 32, kSlots = 2, kVectorBytes = 256, kMaxRepeat = 255;
+    static constexpr int kScaleGroup = 32, kSlots = grouped_gemm::kBridgeSlots;
+    static constexpr int kWorkspaceCorePadElements = grouped_gemm::kBridgeCorePadBytes / kHalfBytes;
+    static constexpr int kVectorBytes = arch2201::kUbBankGroupBytes, kMaxRepeat = 255;
+    static constexpr int sync_batch(int bm, int panel_bytes) {
+        return bm == kDecodeTileRows ? grouped_gemm::pow2_sync_batch(panel_bytes) : 2;
+    }
+    static constexpr int workspace_slots(int bm, int panel_bytes) {
+        return kSlots * sync_batch(bm, panel_bytes);
+    }
     static constexpr int kAtomElements = kScaleGroup * kC0Elements;
     // No TPipe/KFC/printf/SIMT services: this entry owns the complete UB arena.
     static constexpr int kUbArenaBytes = arch2201::kUbBytes + arch2201::kSdkReservedBytes;

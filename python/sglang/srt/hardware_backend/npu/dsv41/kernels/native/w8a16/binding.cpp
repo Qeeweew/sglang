@@ -2,6 +2,7 @@
 #include "jit.h"
 #include "launch.h"
 #include "workspace.h"
+#include <common/l2_bypass.h>
 #include <torch_npu/csrc/core/npu/NPUGraphsUtils.h>
 
 namespace native_host {
@@ -138,8 +139,12 @@ void launch_gemm(const at::Tensor &x, const at::Tensor &w, const at::Tensor &s,
     const LaunchWorkspace scratch(workspace, count * x.element_size(), acl_stream);
     for (const auto &t : {x, w, s, out}) record(t, stream);
     track(workspace, stream);
-    w8a16::Arguments a{uintptr_t(ptr(x)), uintptr_t(ptr(w)), uintptr_t(ptr(s)),
-                       uintptr_t(ptr(out)), uintptr_t(scratch.data()), m,
+    const auto alias = l2_bypass_alias(device.index());
+    const uint64_t weight_alias = (m > 0 && m <= bm) ? alias : 0;
+    const uint64_t output_bytes = uint64_t(m) * uint64_t(batches) * uint64_t(n) * out.element_size();
+    const uint64_t output_alias = output_bytes >= arch2201::kOutputBypassBytes ? alias : 0;
+    w8a16::Arguments a{uintptr_t(ptr(x)), uintptr_t(ptr(w)) + weight_alias, uintptr_t(ptr(s)),
+                       uintptr_t(ptr(out)) + output_alias, uintptr_t(scratch.data()), m,
                        int(k), int(n), int(batches), int(bm), int(bn), int(bk), int(workers), bf16,
                        out.scalar_type() == at::kBFloat16};
     w8a16_launch(acl_stream, a);

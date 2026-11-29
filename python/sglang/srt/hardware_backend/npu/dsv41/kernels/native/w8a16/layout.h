@@ -16,6 +16,10 @@ using Element = half;
 #endif
 constexpr Storage kMemory(kRows, kColumns, kPanelK, kBf16);
 static_assert(kMemory.fits() && kLogicalK % kPanelK == 0);
+static_assert((kMemory.decoded_offset & (2 * kUbBgStride - 1)) == 0 &&
+              (kMemory.cast_offset & (2 * kUbBgStride - 1)) == 0 &&
+              (kMemory.scale_offset & (2 * kUbBgStride - 1)) == kUbBgStride &&
+              kMemory.scale_elements * 2 <= kUbBgStride);
 constexpr int kLocalBlocks = kColumns / (kVectorActors * kC0);
 constexpr int kPanelGroups = (kPanelK + kGroup - 1) / kGroup;
 constexpr int kScaleDepth = kPanelK < kGroup ? kPanelK : kGroup;

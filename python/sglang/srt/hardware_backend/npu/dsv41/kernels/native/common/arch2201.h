@@ -17,6 +17,10 @@ inline constexpr uint64_t kL1Bytes = 512 * kKiB - kSdkReservedBytes;
 inline constexpr uint64_t kL0ABytes = 64 * kKiB;
 inline constexpr uint64_t kL0BBytes = 64 * kKiB;
 inline constexpr uint64_t kL0CBytes = 128 * kKiB;
+inline constexpr int kUbBankBytes = 64 * int(kKiB);
+inline constexpr int kUbBankGroupBytes = 256;
+inline constexpr int kVectorPipeLatency = 32;
+inline constexpr uint64_t kOutputBypassBytes = 32 * 1024 * kKiB;
 } // namespace arch2201
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)

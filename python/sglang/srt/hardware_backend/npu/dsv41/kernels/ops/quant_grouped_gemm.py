@@ -166,7 +166,7 @@ class NativeGroupedGemm:
             op(x, packed, scales, routing, out, workspace, bm)
 
         invoke.params, invoke.workspace, invoke.block_m = params, workspace, bm
-        invoke.kernel_names = (f"quant_grouped_gemm_bm{bm}_bn{params['BN']}",)
+        invoke.kernel_names = (f"grouped_gemm_mxfp4_bm{bm}_bn{params['BN']}",)
         return invoke
 
     def __call__(self, x, packed, scales, routing, *, out=None, **bounds):

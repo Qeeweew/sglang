@@ -1,20 +1,32 @@
 #pragma once
 #include <common/cube.h>
 #include <common/device.h>
-#include <int4_g32_a8/layout.h>
+#include <grouped_gemm/int4_g32/layout.h>
 
 namespace int4_g32_a8 {
 __aicore__ inline void cube(const Inputs &args, const Tile &tile, int part, int generation, int job,
-                            __gm__ int8_t *bridge, int live_rows, int known, bool same_activation) {
+                            __gm__ int8_t *bridge, int live_rows, int known, bool same_activation,
+                            bool full_depth_a, int a_slot, int batch, int in_batch, int sync_b) {
     const int slot = generation & 1;
+    constexpr int half_a_bytes = (rows / 2) * depth;
     auto left = reinterpret_cast<__cbuf__ int8_t *>(
-        uint64_t((keep_activation ? part : slot) * rows * panel));
+        uint64_t(full_depth_a ? a_slot * half_a_bytes + part * live_rows * panel
+                              : (keep_activation ? part : slot) * rows * panel));
     auto right = reinterpret_cast<__cbuf__ int8_t *>(
         uint64_t(activation_slots * rows * panel + slot * weight_bytes));
     auto acc = reinterpret_cast<__cc__ int32_t *>(uint64_t(0));
     if (generation >= slots)
         wait_flag(PIPE_MTE1, PIPE_MTE2, ::event_t(slot));
-    if (!keep_activation || !same_activation) {
+    if (full_depth_a) {
+        if (!same_activation && !part) {
+            asc_copy_gm2l1_nd2nz(left,
+                                 reinterpret_cast<__gm__ int8_t *>(args.activation) +
+                                     int64_t(tile.row) * depth,
+                                 1, uint16_t(tile.valid), uint16_t(depth), 0, uint16_t(depth),
+                                 uint16_t(live_rows), 1, 0);
+            set_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(4));
+        }
+    } else if (!keep_activation || !same_activation) {
         asc_copy_gm2l1_nd2nz(left,
                              reinterpret_cast<__gm__ int8_t *>(args.activation) +
                                  int64_t(tile.row) * depth + part * panel,
@@ -22,13 +34,30 @@ __aicore__ inline void cube(const Inputs &args, const Tile &tile, int part, int 
                              uint16_t(live_rows), 1, 0);
         set_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot));
     }
-    CrossCoreWaitFlag<2, PIPE_MTE2>(slot);
-    asc_copy_gm2l1(right, bridge + slot * weight_bytes, uint32_t(weight_bytes));
-    if (known < 0 || generation + slots < known)
-        CrossCoreSetFlag<2, PIPE_MTE2>(2 + slot);
+    const int batch_slot = batch & 1, ws_slot = batch_slot * sync_b + in_batch;
+    if (!in_batch)
+        grouped_gemm::bridge_wait_ready<PIPE_MTE2>(batch_slot);
+    auto ws_src = bridge + ws_slot * weight_bytes;
+    if constexpr (merged_stripes) {
+        constexpr int group_bytes = packed * group;
+        constexpr uint16_t k_groups = uint16_t(panel / group), burst = uint16_t(group_bytes / 32);
+        asc_copy_gm2l1(static_cast<__cbuf__ void *>(right), static_cast<__gm__ void *>(ws_src),
+                       k_groups, burst, uint16_t(0), burst);
+        asc_copy_gm2l1(static_cast<__cbuf__ void *>(right + group_bytes),
+                       static_cast<__gm__ void *>(ws_src + local), k_groups, burst, uint16_t(0),
+                       burst);
+    } else {
+        asc_copy_gm2l1(right, ws_src, uint32_t(weight_bytes));
+    }
+    if (in_batch == sync_b - 1 && (known < 0 || (batch + slots) * sync_b < known))
+        grouped_gemm::bridge_set_free<PIPE_MTE2>(batch_slot);
     set_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(2 + slot));
-    if (!keep_activation || !same_activation)
+    if (full_depth_a) {
+        if (!same_activation && !part)
+            wait_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(4));
+    } else if (!keep_activation || !same_activation) {
         wait_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot));
+    }
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int serial = generation * chunks + chunk, operand = serial & 1;
         const int live = chunk + 1 == chunks ? panel - chunk * dot_k : dot_k;
