@@ -16,6 +16,18 @@ from sglang.srt.hardware_backend.npu.dsv41.kernels.config import V41
 logger = logging.getLogger(__name__)
 
 
+class _CompactRope:
+    """Zero-launch carrier for compact FP32 RoPE lanes across the 64-lane interface."""
+
+    __slots__ = ("_dsv41_compact_rope", "shape", "dtype", "device")
+
+    def __init__(self, cos, sin, inverse):
+        self._dsv41_compact_rope = (cos, sin, inverse)
+        self.shape = (cos.shape[0], 1, 1, cos.shape[-1] * 2)
+        self.dtype = cos.dtype
+        self.device = cos.device
+
+
 def _padded_rope_tables(freqs_cis):
     cached = getattr(freqs_cis, "_dsv41_cos_sin_padded", None)
     if cached is not None:
@@ -25,39 +37,61 @@ def _padded_rope_tables(freqs_cis):
     table = torch.view_as_real(freqs_cis).flatten(-2)
     limit = table.shape[0]
     half = table.shape[1] // 2
-    cos = torch.cat((table[:, 0::2], table.new_ones((1, half))), dim=0).contiguous()
-    sin = torch.cat((table[:, 1::2], table.new_zeros((1, half))), dim=0).contiguous()
-    cached = (cos, sin, limit)
+    native = (
+        freqs_cis.device.type == "npu"
+        and table.dtype == torch.float32
+        and 0 < half <= 32
+        and half % 8 == 0
+    )
+    if native:
+        cos = table[:, 0::2].contiguous()
+        sin = table[:, 1::2].contiguous()
+        pos0 = torch.empty((1,), dtype=torch.int64, device=freqs_cis.device)
+        position_operator(freqs_cis.device).prepare(
+            cos,
+            sin,
+            pos0,
+            None,
+            cos.new_empty((1, half)),
+            sin.new_empty((1, half)),
+            pos0.new_empty((1,), dtype=torch.int32),
+            None,
+            operation=3,
+        )
+    else:
+        cos = torch.cat((table[:, 0::2], table.new_ones((1, half))), dim=0).contiguous()
+        sin = torch.cat((table[:, 1::2], table.new_zeros((1, half))), dim=0).contiguous()
+    cached = (cos, sin, limit, native)
     freqs_cis._dsv41_cos_sin_padded = cached
     return cached
 
 
 def gather_rope(freqs_cis, positions):
-    """Gather from CUDA's compact complex64 table without full-length copies."""
+    """Gather compact FP32 cos/sin rows; uses native AIV gather_cos_sin on NPU."""
     from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.position_quant import (
         RopeTables,
     )
 
-    cos_pad, sin_pad, limit = _padded_rope_tables(freqs_cis)
-    pos = positions.long()
+    cos_table, sin_table, limit, native = _padded_rope_tables(freqs_cis)
+    pos = positions if positions.dtype == torch.int64 else positions.long()
+    if native and pos.device == freqs_cis.device:
+        if pos.ndim != 1:
+            pos = pos.reshape(-1)
+        if not pos.is_contiguous():
+            pos = pos.contiguous()
+        return position_operator(pos.device).gather_cos_sin(cos_table, sin_table, pos)
     valid = (pos >= 0) & (pos < limit)
     idx = torch.where(valid, pos, limit)
-    cos = cos_pad.index_select(0, idx)
-    sin = sin_pad.index_select(0, idx)
+    cos = cos_table.index_select(0, idx)
+    sin = sin_table.index_select(0, idx)
     return RopeTables(cos, sin, valid.int(), None)
 
 
 def expanded_rope(trig):
-    """Share upstream's repeated lanes and the native compact inputs per forward."""
-    cos = trig.cos.repeat_interleave(2, dim=-1).view(-1, 1, 1, 64)
-    sin = trig.sin.repeat_interleave(2, dim=-1).view(-1, 1, 1, 64)
-    inverse_sin = -sin
-    # The native rotary consumes compact FP32 lanes. Preserve those references
-    # through the upstream 64-lane interface instead of slicing/copying them
-    # back at every layer. Negation stays inside the native inverse kernel.
-    sin._dsv41_compact_rope = (trig.cos, trig.sin, False)
-    inverse_sin._dsv41_compact_rope = (trig.cos, trig.sin, True)
-    return (cos, sin), (cos, inverse_sin)
+    """Carry compact FP32 RoPE lanes without launching 64-lane expansions."""
+    fwd = _CompactRope(trig.cos, trig.sin, False)
+    inv = _CompactRope(trig.cos, trig.sin, True)
+    return (fwd, fwd), (inv, inv)
 
 
 def prime_rope(attentions, forward_batch, positions):
@@ -65,7 +99,7 @@ def prime_rope(attentions, forward_batch, positions):
     for attn in attentions:
         key = id(attn.freqs_cis)
         if key not in memo:
-            trig = gather_rope(attn.freqs_cis, positions.long())
+            trig = gather_rope(attn.freqs_cis, positions)
             memo[key] = (positions, trig, expanded_rope(trig))
     forward_batch._dsv41_rope_memo = memo
 
@@ -78,17 +112,62 @@ def cached_rope(freqs_cis, positions, forward_batch):
     return gather_rope(freqs_cis, positions)
 
 
-def compact_rope_storage(model):
-    """Drop NPU adapter/legacy full-table copies after model construction."""
+def _same_rope_table(first, second):
+    if first is second:
+        return True
+    if (
+        first.device != second.device
+        or first.dtype != second.dtype
+        or first.shape != second.shape
+    ):
+        return False
+    if (
+        first.untyped_storage().data_ptr() == second.untyped_storage().data_ptr()
+        and first.storage_offset() == second.storage_offset()
+        and first.stride() == second.stride()
+    ):
+        return True
+    a = torch.view_as_real(first) if first.is_complex() else first
+    b = torch.view_as_real(second) if second.is_complex() else second
+    return bool(torch.equal(a, b))
+
+
+def deduplicate_rope_tables(model):
+    """Share identical freqs_cis tensors across modules so id(freqs_cis) matches."""
     from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
-    before = torch.npu.memory_allocated()
-    seen = set()
+    canonical = {}
+    for module in model.modules():
+        if "freqs_cis" not in module._buffers and "freqs_cis" not in module.__dict__:
+            continue
+        freqs = getattr(module, "freqs_cis", None)
+        if not isinstance(freqs, torch.Tensor) or freqs.device.type == "meta":
+            continue
+        bucket = canonical.setdefault(
+            (freqs.device, freqs.dtype, tuple(freqs.shape)), []
+        )
+        shared = next((item for item in bucket if _same_rope_table(item, freqs)), None)
+        if shared is None:
+            bucket.append(freqs)
+        elif freqs is not shared:
+            cached = Dsv4NpuRoPE._instances.pop(id(freqs), None)
+            if cached is not None:
+                cached._real_imag = None
+                cached._tables.clear()
+            setattr(module, "freqs_cis", shared)
+    return [item for bucket in canonical.values() for item in bucket]
+
+
+def compact_rope_storage(model):
+    """Deduplicate freqs_cis, drop legacy full-table copies, and warm compact tables."""
+    from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+
+    has_npu = torch.npu.is_available()
+    before = torch.npu.memory_allocated() if has_npu else 0
     for module in model.modules():
         freqs = getattr(module, "freqs_cis", None)
         if not isinstance(freqs, torch.Tensor) or freqs.device.type != "npu":
             continue
-        seen.add(freqs.untyped_storage().data_ptr())
         owner = getattr(module, "rotary_emb", None)
         if owner is not None:
             for name in tuple(owner._buffers):
@@ -104,11 +183,16 @@ def compact_rope_storage(model):
         for name in ("_dsv41_cos", "_dsv41_sin"):
             if name in module._buffers:
                 delattr(module, name)
-    logger.debug(
-        "V4.1 compact RoPE: %d shared frequency tables; released %.3f GiB full-table copies",
-        len(seen),
-        (before - torch.npu.memory_allocated()) / 2**30,
-    )
+    tables = deduplicate_rope_tables(model)
+    npu_tables = [table for table in tables if table.device.type == "npu"]
+    for freqs in npu_tables:
+        _padded_rope_tables(freqs)
+    if has_npu:
+        logger.debug(
+            "V4.1 compact RoPE: %d shared frequency tables; released %.3f GiB full-table copies",
+            len(npu_tables),
+            (before - torch.npu.memory_allocated()) / 2**30,
+        )
 
 
 @cache
@@ -338,9 +422,7 @@ def adapt_rope_positions(original_rope_positions):
             entry = memo.get(id(self.freqs_cis))
             if entry is not None and entry[0] is positions:
                 return entry[2][int(inverse)]
-            return expanded_rope(gather_rope(self.freqs_cis, positions.long()))[
-                int(inverse)
-            ]
+            return expanded_rope(gather_rope(self.freqs_cis, positions))[int(inverse)]
         return original_rope_positions(self, forward_batch, positions, dtype, inverse)
 
     return rope_positions

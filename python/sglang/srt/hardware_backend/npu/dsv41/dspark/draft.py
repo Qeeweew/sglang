@@ -234,34 +234,53 @@ def adapt_model_forward(original):
 
     @wraps(original)
     def forward(model, input_ids, positions, batch, input_embeds):
-        if input_ids.device.type != "npu" or not group_cp2_dp2.decode_step(batch):
+        if (
+            not enabled()
+            or getattr(getattr(model, "config", None), "model_type", None)
+            != "deepseek_v41"
+            or positions.device.type != "npu"
+        ):
             return original(model, input_ids, positions, batch, input_embeds)
-        from sglang.srt.model_executor.forward_context import get_attn_backend
+        from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
+            prime_rope,
+        )
 
-        backend = get_attn_backend()
-        if not isinstance(backend, DSV41DraftBackend):
-            return original(model, input_ids, positions, batch, input_embeds)
         idle = batch.forward_mode.is_idle()
-        shape = (
-            group_cp2_dp2.DecodeRows(
-                batch.batch_size, batch.spec_info.num_tokens_per_req
-            )
-            if idle
-            else backend.forward_metadata.group_decode
-        )
-        ids = shape.slice(input_ids, role="draft_ids")
-        pos = shape.slice(positions, role="draft_positions")
-        embeds = (
-            None
-            if input_embeds is None
-            else shape.slice(input_embeds, role="draft_embeds")
-        )
-        group_cp2_dp2.prepare_moe_rows(batch, ids, rows_per_request=shape.width)
-        result = original(model, ids, pos, batch, embeds)
+        attentions = tuple(stage.self_attn for stage in model.stages)
+        if group_cp2_dp2.decode_step(batch):
+            from sglang.srt.model_executor.forward_context import get_attn_backend
+
+            backend = get_attn_backend()
+            if isinstance(backend, DSV41DraftBackend):
+                shape = (
+                    group_cp2_dp2.DecodeRows(
+                        batch.batch_size, batch.spec_info.num_tokens_per_req
+                    )
+                    if idle
+                    else backend.forward_metadata.group_decode
+                )
+                ids = shape.slice(input_ids, role="draft_ids")
+                pos = shape.slice(positions, role="draft_positions")
+                embeds = (
+                    None
+                    if input_embeds is None
+                    else shape.slice(input_embeds, role="draft_embeds")
+                )
+                group_cp2_dp2.prepare_moe_rows(
+                    batch, ids, rows_per_request=shape.width
+                )
+                if not idle:
+                    prime_rope(attentions, batch, pos)
+                result = original(model, ids, pos, batch, embeds)
+                if not idle:
+                    backend.mirror_group_swa(model.stages)
+                result.hidden_states = shape.gather(
+                    result.hidden_states, role="draft_output"
+                )
+                return result
         if not idle:
-            backend.mirror_group_swa(model.stages)
-        result.hidden_states = shape.gather(result.hidden_states, role="draft_output")
-        return result
+            prime_rope(attentions, batch, positions)
+        return original(model, input_ids, positions, batch, input_embeds)
 
     return forward
 
@@ -382,22 +401,10 @@ def adapt_inject(original_inject):
     if not enabled():
         return original_inject
 
-    def rotate(self, x, positions, *, out=None):
-        from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
-            position_operator,
-        )
-
-        op = position_operator(x.device)
-        from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
-            gather_rope,
-        )
-
-        trig = gather_rope(self.freqs_cis, positions.long())
-        return op.rope(x.contiguous(), trig.cos, trig.sin, out=out)
-
     @wraps(original_inject)
     def inject(model, *, main_hidden, swa_loc, positions, pool):
         from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
+            gather_rope,
             position_operator,
         )
 
@@ -433,14 +440,23 @@ def adapt_inject(original_inject):
             if shape is None
             else main.new_empty((len(model.stages), shape.local_rows, 512))
         )
-        slots = swa_loc.long()
+        slots = swa_loc if swa_loc.dtype == torch.int64 else swa_loc.long()
+        trigs = {}
+        for stage in model.stages:
+            freqs = stage.self_attn.freqs_cis
+            key = id(freqs)
+            if key not in trigs:
+                trigs[key] = gather_rope(freqs, positions)
         for i, stage in enumerate(model.stages):
             layer = stage.self_attn
-            kv = rotate(
-                layer,
-                layer.kv_norm(layer.wkv(main)[0]),
-                positions,
-                out=None if pending is None else pending[i],
+            trig = trigs[id(layer.freqs_cis)]
+            kv = layer.kv_norm(layer.wkv(main)[0])
+            kv = kv if kv.is_contiguous() else kv.contiguous()
+            kv = op.rope(
+                kv,
+                trig.cos,
+                trig.sin,
+                out=kv if pending is None else pending[i],
             )
             if pending is None:
                 op.scatter_bf16(
@@ -476,16 +492,9 @@ def adapt_forward(original_attention):
     if not enabled():
         return original_attention
 
-    def rotate(self, x, positions, *, inverse=False):
-        from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
-            position_operator,
-        )
-
-        op = position_operator(x.device)
-        from sglang.srt.hardware_backend.npu.dsv41.attention.projections import gather_rope
-
-        trig = gather_rope(self.freqs_cis, positions.long())
-        return op.rope(x.contiguous(), trig.cos, trig.sin, inverse=inverse)
+    def rotate(op, x, trig, *, inverse=False):
+        target = x if x.is_contiguous() else x.contiguous()
+        return op.rope(target, trig.cos, trig.sin, inverse=inverse, out=target)
 
     @wraps(original_attention)
     def forward(
@@ -500,6 +509,10 @@ def adapt_forward(original_attention):
                 defer_all_reduce=defer_all_reduce,
             )
         import torch_npu
+        from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
+            cached_rope,
+            position_operator,
+        )
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from sglang.srt.models.deepseek_v4 import _apply_wo_a_bf16_matmul
 
@@ -508,8 +521,10 @@ def adapt_forward(original_attention):
         if forward_batch.forward_mode.is_idle():
             return torch.zeros_like(hidden_states)
         backend = get_attn_backend()
+        op = position_operator(hidden_states.device)
+        trig = cached_rope(self.freqs_cis, positions, forward_batch)
         kv, _ = self.wkv(hidden_states)
-        kv = rotate(self, self.kv_norm(kv), positions)
+        kv = rotate(op, self.kv_norm(kv), trig)
         backend.store_cache(
             layer_id=self.layer_id, swa_k=kv, forward_batch=forward_batch
         )
@@ -519,7 +534,7 @@ def adapt_forward(original_attention):
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.q_head_norm:
             q = torch_npu.npu_rms_norm(q, self._q_post_norm_weight, self.eps)[0]
-        q = rotate(self, q, positions)
+        q = rotate(op, q, trig)
         o = backend.forward(
             q,
             kv,
@@ -529,7 +544,7 @@ def adapt_forward(original_attention):
             attn_sink=self._local_attn_sink(kernel_num_heads=self.n_local_heads),
             save_kv_cache=False,
         )
-        o = rotate(self, o, positions, inverse=True)
+        o = rotate(op, o, trig, inverse=True)
         grouped = o.view(o.shape[0], self.n_local_groups, -1)
         weight = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         o = _apply_wo_a_bf16_matmul(
