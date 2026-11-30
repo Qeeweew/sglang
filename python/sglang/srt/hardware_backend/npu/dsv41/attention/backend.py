@@ -985,45 +985,74 @@ class DSV41AttentionBackend(AttentionBackend):
         if group_decode is None:
             kv = kv.contiguous()
             scores = None if scores is None else scores.contiguous()
-        prepared = source.prepare(
+        from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
+            _padded_rope_tables,
+        )
+
+        cos_pad, sin_pad, _ = _padded_rope_tables(layer.freqs_cis)
+        prepared, slots = source.prepare_rope_scatter(
             kv,
             scores,
             cu[: meta.batch + 1],
             meta.requests,
+            full_slots,
+            cos_pad,
+            sin_pad,
+            self.position.tables,
+            self.pool.get_key_buffer(layer.layer_id).squeeze(2),
         )
-        completion, rope_positions, _status = source.commit(prepared, accepted)
-        slots = torch.where(completion >= 0, full_slots // r, -1).long()
-        self.store_compressed_kv(layer, prepared.latent, rope_positions, slots)
+        source.commit(prepared, accepted)
+        self.store_compressed_kv(
+            layer,
+            prepared.latent,
+            prepared.rope_positions,
+            slots,
+            kv_scattered=True,
+        )
 
-    def store_compressed_kv(self, layer, latent, rope_positions, slots):
-        trig = gather_rope(layer.freqs_cis, rope_positions)
+    def store_compressed_kv(
+        self, layer, latent, rope_positions, slots, *, kv_scattered=False
+    ):
+        from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
+            _padded_rope_tables,
+        )
+
+        cos_pad, sin_pad, _ = _padded_rope_tables(layer.freqs_cis)
         if layer.indexer is not None and layer.indexer.owns_k:
-            import torch_npu
-
             index = layer.indexer
-            key_raw = index.wk(latent)
-            if hasattr(index.k_norm, "variance_epsilon"):
-                key = torch_npu.npu_rms_norm(
-                    key_raw, index.k_norm.weight, index.k_norm.variance_epsilon
-                )[0]
+            key_raw = index.wk(latent).contiguous()
+            k_norm = index.k_norm
+            if isinstance(k_norm, torch.nn.Identity):
+                norm_weight, eps = None, 0.0
+            elif hasattr(k_norm, "weight") and (
+                hasattr(k_norm, "eps") or hasattr(k_norm, "variance_epsilon")
+            ):
+                norm_weight = k_norm.weight.contiguous()
+                eps = float(
+                    getattr(k_norm, "eps", getattr(k_norm, "variance_epsilon", 0.0))
+                )
             else:
-                key = index.k_norm(key_raw)
-            codes, scale = self.position.quantize_key(
-                key.contiguous(), cos=trig.cos, sin=trig.sin
-            )
+                key_raw = k_norm(key_raw).contiguous()
+                norm_weight, eps = None, 0.0
             pool = self.pool.index_pools[layer.compress_ratio]
             local = self.pool.layer_mapping[layer.layer_id].compress_layer_id
-            self.position.scatter_index(
-                codes,
-                scale,
+            self.position.index_k_norm_rope_quant_scatter(
+                key_raw,
+                norm_weight,
+                eps,
+                rope_positions,
                 slots,
+                cos_pad,
+                sin_pad,
                 pool.index_k_buffer[local].view(-1, 128),
                 pool.index_scale_buffer[local].view(-1),
             )
-        values = self.position.rope(latent, trig.cos, trig.sin)
-        self.position.scatter_bf16(
-            values, slots, self.pool.get_key_buffer(layer.layer_id).squeeze(2)
-        )
+        if not kv_scattered:
+            trig = gather_rope(layer.freqs_cis, rope_positions)
+            values = self.position.rope(latent, trig.cos, trig.sin)
+            self.position.scatter_bf16(
+                values, slots, self.pool.get_key_buffer(layer.layer_id).squeeze(2)
+            )
 
     def write_tail_source_kv(self, *, layer, x, positions, forward_batch):
         """Publish this source's KV before narrowing its attention/Indexer queries."""

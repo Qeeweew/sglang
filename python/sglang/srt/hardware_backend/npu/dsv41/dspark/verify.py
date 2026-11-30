@@ -56,7 +56,7 @@ def _metadata(self, fb, in_capture=False):
             )
     # Replay's view retains the unpadded locations. Stage only this input;
     # requests and positions already live in the runner's static buffers.
-    meta.full_slots.zero_()
+    meta.full_slots.fill_(-1)
     slots = fb.out_cache_loc[:rows]
     meta.full_slots[: slots.numel()].copy_(slots)
     meta.verify_requests.copy_(fb.req_pool_indices[:batch])
@@ -98,13 +98,19 @@ def _metadata_in_graph(self, fb):
     meta.accepted.copy_(live.int() * width)
     meta.starts.copy_(prefix)
     meta.compressed_table.copy_(pages)
+    meta.verify_token_mask.copy_(live.repeat_interleave(width))
+    meta.full_slots.masked_fill_(~meta.verify_token_mask, -1)
     if self.request_window is None:
         swa_pages = (
             self.pool.translate_loc_from_full_to_swa(full_pages.long()) // 128
         ).int()
         meta.table.copy_(swa_pages)
-        meta.swa_slots.copy_(self.pool.translate_loc_from_full_to_swa(meta.full_slots))
-    meta.verify_token_mask.copy_(live.repeat_interleave(width))
+        translated = self.pool.translate_loc_from_full_to_swa(
+            meta.full_slots.clamp_min(0)
+        )
+        meta.swa_slots.copy_(
+            torch.where(meta.verify_token_mask & (meta.full_slots >= 0), translated, -1)
+        )
     for ratio in (1, 2):
         meta.cmp_lengths[ratio].copy_(total // ratio)
         meta.residual[ratio].copy_(total % ratio)
@@ -135,7 +141,7 @@ def _record(self, layer, source):
             kv=allocate((rows, 512), torch.bfloat16 if ratio == 1 else torch.float32),
             scores=allocate((rows, 512), torch.float32) if ratio == 2 else None,
             latent=allocate((rows, 512), torch.bfloat16),
-            pooled=allocate((rows, 512), torch.float32),
+            slots=allocate((rows,), torch.int64),
             positions=allocate((rows,), torch.int64),
             rope=allocate((rows,), torch.int64),
             starts=allocate((batch,), torch.int64),
@@ -153,7 +159,8 @@ def write_provisional_source_kv(self, layer, x):
     record = _record(self, layer, source)
     # Copy only to a bucket-owned shadow. Rejected drafts never become the
     # next call's pending partner, including replayed all-reject verifies.
-    record.shadow.state.pending.copy_(source.state.pending)
+    if layer.compress_ratio == 2:
+        record.shadow.state.pending.copy_(source.state.pending)
     record.shadow.state.committed_lengths.copy_(source.state.committed_lengths)
     record.shadow.state.committed_lengths[meta.requests.long()] = meta.starts
     kv, scores = layer.compressor.project(x)
@@ -165,26 +172,37 @@ def write_provisional_source_kv(self, layer, x):
         record.kv.copy_(kv)
         if scores is not None:
             record.scores.copy_(scores)
-    prepared = record.shadow.prepare(
+    from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
+        _padded_rope_tables,
+    )
+
+    cos_pad, sin_pad, _ = _padded_rope_tables(layer.freqs_cis)
+    prepared, slots = record.shadow.prepare_rope_scatter(
         record.kv,
         record.scores,
         meta.cu[: meta.batch + 1],
         meta.requests,
+        meta.full_slots,
+        cos_pad,
+        sin_pad,
+        self.position.tables,
+        self.pool.get_key_buffer(layer.layer_id).squeeze(2),
         out=record.latent,
-        pooled=record.pooled,
         positions=record.positions,
         rope_positions=record.rope,
         starts=record.starts,
+        out_slots=record.slots,
     )
     # Every tensor in this object has a stable bucket-owned address. It is
     # safe to retain across Graph replay and an intervening eager verify.
     record.provisional = replace(prepared, owner=source)
-    slots = torch.where(
-        (prepared.positions >= 0) & meta.verify_token_mask,
-        meta.full_slots // layer.compress_ratio,
-        -1,
-    ).long()
-    self.store_compressed_kv(layer, prepared.latent, prepared.rope_positions, slots)
+    self.store_compressed_kv(
+        layer,
+        prepared.latent,
+        prepared.rope_positions,
+        slots,
+        kv_scattered=True,
+    )
 
 
 def _commit_sources(meta):

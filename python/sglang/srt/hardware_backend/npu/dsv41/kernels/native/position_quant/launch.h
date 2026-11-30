@@ -15,3 +15,8 @@ extern "C" void dsv41_rope_cache_gather_launch(void *stream, uint32_t blocks, ui
                                                uint8_t *sin_out, uint8_t *valid_out,
                                                uint8_t *slots_out, int64_t rows, int64_t cache_rows,
                                                uint32_t trig_columns);
+extern "C" void dsv41_index_k_norm_rope_quant_scatter_launch(
+    void *stream, uint32_t blocks, uint8_t *key_raw, uint8_t *norm_weight, uint8_t *rope_positions,
+    uint8_t *slots, uint8_t *cos_pad, uint8_t *sin_pad, uint8_t *tables, uint8_t *index_k_cache,
+    uint8_t *index_scale_cache, float eps, int64_t rows, int64_t capacity, int64_t rope_limit,
+    uint32_t dim, uint32_t rotary_dim, uint32_t norm_mode);

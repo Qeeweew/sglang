@@ -146,6 +146,73 @@ void rope_cache_gather(const at::Tensor &cos_cache, const at::Tensor &sin_cache,
                                    ptr(valid_out), ptr(slots_out), rows, cache_rows,
                                    u32(cos_cache.size(1)));
 }
+void index_k_norm_rope_quant_scatter(const at::Tensor &key_raw,
+                                     const std::optional<at::Tensor> &norm_weight, double eps,
+                                     const at::Tensor &rope_positions, const at::Tensor &slots,
+                                     const at::Tensor &cos_pad, const at::Tensor &sin_pad,
+                                     const at::Tensor &tables, const at::Tensor &index_k_cache,
+                                     const at::Tensor &index_scale_cache) {
+    const auto device = key_raw.device();
+    check(key_raw, at::kBFloat16, device);
+    TORCH_CHECK_VALUE(key_raw.dim() == 2 && key_raw.size(1) > 0 &&
+                          key_raw.size(1) <= position_quant::kWidthCapacityElements &&
+                          key_raw.size(1) % 32 == 0,
+                      "key_raw must be 2D BF16 with 32-aligned dim within UB capacity");
+    const int64_t rows = key_raw.size(0);
+    const int64_t dim = key_raw.size(1);
+    uint32_t norm_mode = 0;
+    if (norm_weight) {
+        const auto wtype = norm_weight->scalar_type();
+        TORCH_CHECK_VALUE(wtype == at::kFloat || wtype == at::kBFloat16,
+                          "norm_weight must be FP32 or BF16");
+        check(*norm_weight, wtype, device, {dim});
+        norm_mode = wtype == at::kFloat ? 1 : 2;
+    }
+    check(rope_positions, at::kLong, device, {rows});
+    check(slots, at::kLong, device, {rows});
+    const int64_t rotary_dim = tables.numel() / 3;
+    TORCH_CHECK_VALUE(tables.numel() % 3 == 0 && rotary_dim > 0 &&
+                          rotary_dim <= position_quant::kRotaryCapacityElements &&
+                          rotary_dim % 16 == 0 && dim >= rotary_dim,
+                      "invalid rotary dimension for index K scatter");
+    check(tables, at::kInt, device, {3 * rotary_dim});
+    check(cos_pad, at::kFloat, device);
+    TORCH_CHECK_VALUE(cos_pad.dim() == 2 && cos_pad.size(0) >= 1 &&
+                          cos_pad.size(1) == rotary_dim / 2,
+                      "cos_pad must have shape [limit+1, rotary_dim/2]");
+    check(sin_pad, at::kFloat, device, cos_pad.sizes());
+    check(index_k_cache, at::kChar, device);
+    TORCH_CHECK_VALUE((index_k_cache.dim() == 2 || index_k_cache.dim() == 3) &&
+                          index_k_cache.size(-1) == dim,
+                      "invalid index_k_cache shape");
+    check(index_scale_cache, at::kHalf, device,
+          index_k_cache.sizes().slice(0, index_k_cache.dim() - 1));
+    disjoint({index_k_cache, index_scale_cache},
+             {key_raw, norm_weight, rope_positions, slots, cos_pad, sin_pad, tables});
+    if (!rows)
+        return;
+
+    const int64_t blocks = core_count(key_raw.get_device());
+    const int64_t capacity = index_k_cache.numel() / dim;
+    const int64_t rope_limit = cos_pad.size(0) - 1;
+
+    c10_npu::NPUGuard guard(key_raw.device());
+    auto stream = c10_npu::getCurrentNPUStream(key_raw.get_device());
+    track(key_raw, stream);
+    track(norm_weight, stream);
+    track(rope_positions, stream);
+    track(slots, stream);
+    track(cos_pad, stream);
+    track(sin_pad, stream);
+    track(tables, stream);
+    track(index_k_cache, stream);
+    track(index_scale_cache, stream);
+    dsv41_index_k_norm_rope_quant_scatter_launch(
+        stream.stream(), u32(blocks), ptr(key_raw), ptr(norm_weight), ptr(rope_positions),
+        ptr(slots), ptr(cos_pad), ptr(sin_pad), ptr(tables), ptr(index_k_cache),
+        ptr(index_scale_cache), f32(eps), rows, capacity, rope_limit, u32(dim), u32(rotary_dim),
+        norm_mode);
+}
 void prepare_position_quant(const at::Tensor &x, const std::optional<at::Tensor> &cos,
                             const std::optional<at::Tensor> &sin, const at::Tensor &y,
                             const std::optional<at::Tensor> &scales, const at::Tensor &tables,
@@ -168,6 +235,17 @@ void prepare_rope_cache_gather(const at::Tensor &cos_cache, const at::Tensor &si
     native_jit::PrepareOnlyScope scope;
     rope_cache_gather(cos_cache, sin_cache, positions, input_slots, cos_out, sin_out, valid_out,
                       slots_out);
+}
+void prepare_index_k_norm_rope_quant_scatter(const at::Tensor &key_raw,
+                                             const std::optional<at::Tensor> &norm_weight,
+                                             double eps, const at::Tensor &rope_positions,
+                                             const at::Tensor &slots, const at::Tensor &cos_pad,
+                                             const at::Tensor &sin_pad, const at::Tensor &tables,
+                                             const at::Tensor &index_k_cache,
+                                             const at::Tensor &index_scale_cache) {
+    native_jit::PrepareOnlyScope scope;
+    index_k_norm_rope_quant_scatter(key_raw, norm_weight, eps, rope_positions, slots, cos_pad,
+                                    sin_pad, tables, index_k_cache, index_scale_cache);
 }
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
@@ -192,5 +270,13 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
           "input_slots, Tensor(a!) cos_out, Tensor(a!) sin_out, Tensor(a!) valid_out, Tensor(a!)? "
           "slots_out) -> ()",
           &prepare_rope_cache_gather);
+    m.def("index_k_norm_rope_quant_scatter(Tensor key_raw, Tensor? norm_weight, float eps, "
+          "Tensor rope_positions, Tensor slots, Tensor cos_pad, Tensor sin_pad, Tensor tables, "
+          "Tensor(a!) index_k_cache, Tensor(a!) index_scale_cache) -> ()",
+          &index_k_norm_rope_quant_scatter);
+    m.def("prepare_index_k_norm_rope_quant_scatter(Tensor key_raw, Tensor? norm_weight, float eps, "
+          "Tensor rope_positions, Tensor slots, Tensor cos_pad, Tensor sin_pad, Tensor tables, "
+          "Tensor(a!) index_k_cache, Tensor(a!) index_scale_cache) -> ()",
+          &prepare_index_k_norm_rope_quant_scatter);
 }
 } // namespace native_host

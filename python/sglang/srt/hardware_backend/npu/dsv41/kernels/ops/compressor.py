@@ -1,7 +1,8 @@
 """V4.1 projected C1/C2 compressor with provisional output and explicit commit.
 
-No framework registration, projection, RoPE or cache write is performed here.
-Every layer/source owns its state; callers serialize operations on that state.
+Supports both standalone prepare (with optional FP32 pooled audit output) and
+fused prepare+tail-RoPE+compressed-KV scatter. Every layer/source owns its
+state; callers serialize operations on that state.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_p
 from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
     check_tensor,
     load_library,
+    record_inputs,
 )
 from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
     require_disjoint as _disjoint,
@@ -57,7 +59,7 @@ class Provisional:
     """
 
     latent: torch.Tensor
-    pooled: torch.Tensor
+    pooled: torch.Tensor | None
     positions: torch.Tensor
     rope_positions: torch.Tensor
     starts: torch.Tensor
@@ -75,10 +77,11 @@ class Provisional:
 class ProjectedCompressor:
     """C1(BF16 projection) / C2(FP32 projection+score), bind-stable width and FP32 gamma.
 
-    prepare is read-only with respect to persistent state. commit accepts a
-    prefix length per request and publishes only that prefix. No device metadata
-    is copied to the host. Cu must be a partition of all T rows, request IDs must
-    be unique, and state/output lifetimes are caller-owned across streams/graphs.
+    prepare and prepare_rope_scatter are read-only with respect to persistent
+    state. commit accepts a prefix length per request and publishes only that
+    prefix. No device metadata is copied to the host. Cu must be a partition of
+    all T rows, request IDs must be unique, and state/output lifetimes are
+    caller-owned across streams/graphs.
     """
 
     def __init__(self, ratio, gamma, state, *, library=None):
@@ -121,6 +124,15 @@ class ProjectedCompressor:
             self.device
         ).vector_core_num
         self._prepared_workers = set()
+        self._last = ()
+
+    def precompile_rope_scatter(self, rotary_dim=64):
+        """Compile the fused prepare+RoPE+scatter entry without launching."""
+        with torch.npu.device(self.device):
+            self.library.precompile_compressor_rope_scatter(
+                self.ratio, self.width, rotary_dim, self._worker_budget
+            )
+        self._prepared_workers.add(("rope_scatter", rotary_dim))
 
     def prepare(
         self,
@@ -180,6 +192,89 @@ class ProjectedCompressor:
             cu,
             request_ids,
             self,
+        )
+
+    def prepare_rope_scatter(
+        self,
+        kv,
+        scores,
+        cu,
+        request_ids,
+        full_slots,
+        cos_pad,
+        sin_pad,
+        rope_tables,
+        kv_cache,
+        *,
+        out=None,
+        pooled=None,
+        positions=None,
+        rope_positions=None,
+        starts=None,
+        out_slots=None,
+    ):
+        """Fused C1/C2 prepare + tail-RoPE + compressed KV cache scatter.
+
+        Writes pre-RoPE BF16 latents to `out` (for index.wk), scatters post-RoPE
+        BF16 latents into `kv_cache[full_slots // ratio]` for completed rows with
+        nonnegative `full_slots`, and writes compressed slot IDs (`-1` for
+        incomplete or masked rows) to `out_slots`. Completed rows with
+        nonnegative destination slots must target distinct cache slots.
+        """
+        tokens, batches = kv.shape[0], request_ids.numel()
+        if out is None:
+            out = torch.empty(
+                (tokens, self.width), device=self.device, dtype=torch.bfloat16
+            )
+        if positions is None:
+            positions = torch.empty(tokens, device=self.device, dtype=torch.int64)
+        if rope_positions is None:
+            rope_positions = torch.empty(tokens, device=self.device, dtype=torch.int64)
+        if starts is None:
+            starts = torch.empty(batches, device=self.device, dtype=torch.int64)
+        if out_slots is None:
+            out_slots = torch.empty(tokens, device=self.device, dtype=torch.int64)
+        tensors = (
+            kv,
+            scores,
+            self.gamma,
+            cu,
+            request_ids,
+            self.state.pending,
+            self.state.committed_lengths,
+            full_slots,
+            cos_pad,
+            sin_pad,
+            rope_tables,
+            kv_cache,
+            pooled,
+            out,
+            positions,
+            rope_positions,
+            starts,
+            out_slots,
+        )
+        rotary_dim = rope_tables.numel() // 3
+        key = ("rope_scatter", rotary_dim)
+        if batches and key not in self._prepared_workers:
+            self.library.prepare_compressor_prepare_rope_scatter(*tensors, self.ratio)
+            self._prepared_workers.add(key)
+        record_inputs(self, tensors, torch.npu.current_stream(self.device))
+        self.library.compressor_prepare_rope_scatter(*tensors, self.ratio)
+        return (
+            Provisional(
+                out,
+                pooled,
+                positions,
+                rope_positions,
+                starts,
+                kv,
+                scores,
+                cu,
+                request_ids,
+                self,
+            ),
+            out_slots,
         )
 
     def commit(

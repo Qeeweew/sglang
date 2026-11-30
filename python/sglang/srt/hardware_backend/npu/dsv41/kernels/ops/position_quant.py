@@ -41,6 +41,7 @@ class PositionQuant(NativeOperator):
         self._prepared = set()
         self._run = self._library.position_quant
         self._scatter = self._library.cache_scatter
+        self._index_k_scatter = self._library.index_k_norm_rope_quant_scatter
         offsets = torch.cat(
             (
                 ((torch.arange(rotary_dim, dtype=torch.int32, device="cpu") ^ 1) * 4),
@@ -57,6 +58,18 @@ class PositionQuant(NativeOperator):
         """Prepare actual tensor geometry and the host-selected workers before capture."""
         if not args:
             raise ValueError("prepare requires the actual operation tensors")
+        if operation == 4:
+            # Fused index K scatter keys only on (norm_dtype, dim, rotary_dim),
+            # never on runtime rows, cache capacity, or RoPE limit.
+            key_raw, norm_weight = args[0], args[1]
+            norm_dtype = None if norm_weight is None else norm_weight.dtype
+            key = (4, norm_dtype, int(key_raw.shape[-1]), self.rotary_dim)
+            if key not in self._prepared:
+                with torch.npu.device(self.device):
+                    self._library.prepare_index_k_norm_rope_quant_scatter(*args)
+                if key_raw.shape[0] > 0:
+                    self._prepared.add(key)
+            return
         # Request extents distinguish host preparation calls only. The C++
         # device key contains fixed layout plus actual selected workers, not rows.
         geometry = tuple(
@@ -147,5 +160,37 @@ class PositionQuant(NativeOperator):
             self._scatter,
             operation=2,
             dtype=0,
+        )
+        return key_cache
+
+    def index_k_norm_rope_quant_scatter(
+        self,
+        key_raw,
+        norm_weight,
+        eps,
+        rope_positions,
+        slots,
+        cos_pad,
+        sin_pad,
+        key_cache,
+        scale_cache,
+    ):
+        """Fused Indexer K RMSNorm + tail-RoPE + INT8 quant + destination-group scatter."""
+        self._check(key_raw, torch.bfloat16, name="key_raw")
+        self._enqueue(
+            (
+                key_raw,
+                norm_weight,
+                float(eps),
+                rope_positions,
+                slots,
+                cos_pad,
+                sin_pad,
+                self.tables,
+                key_cache,
+                scale_cache,
+            ),
+            self._index_k_scatter,
+            operation=4,
         )
         return key_cache
