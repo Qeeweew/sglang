@@ -205,7 +205,7 @@ snapshots under immutable version directories. Keep the whole publication,
 not just the shared library. `DSV41_NATIVE_DIR` chooses a publication;
 `DSV41_JIT_CACHE_DIR` chooses a cache shared by the ranks on the node.
 
-Native ABI 34 removes the H32 quantizer's index tensor argument. The library
+Native ABI 35 adds fused KV norm+RoPE+store, dual BF16 scatter, compressor prepare+RoPE+scatter, and fused index K norm+RoPE+quant+scatter (ABI 34 removed the H32 quantizer's index tensor argument). The library
 also exposes TP2 Peer Group Gather with 8 MiB IPC regions (added in ABI 33)
 and indexed row gather and scatter, and attention accepts a verify ring
 argument. CMake builds the host extension. The router produces grouped GEMM

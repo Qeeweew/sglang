@@ -187,6 +187,32 @@ class DSV41DraftBackend(AttentionBackend):
         meta = self.forward_metadata
         return (meta.group_queries or meta).slots
 
+    def _swa_store_targets(self, layer_id, rows):
+        if not hasattr(self, "pool"):
+            return None
+        meta = getattr(self, "forward_metadata", None)
+        if meta is None:
+            return None
+        local = getattr(meta, "group_queries", None)
+        active = local or meta
+        slots = getattr(active, "slots", None)
+        if slots is None or slots.shape != (rows,):
+            return None
+        kv_out = (
+            None
+            if local is None
+            else local.swa_pending[self.pool._swa_local_layer_id(layer_id)]
+        )
+        if kv_out is not None and kv_out.shape != (rows, 512):
+            return None
+        return (
+            kv_out,
+            self.pool.get_swa_buffer(layer_id).squeeze(2),
+            slots,
+            None,
+            None,
+        )
+
     def store_cache(self, *, layer_id, swa_k, forward_batch):
         meta = self.forward_metadata
         local = meta.group_queries
@@ -447,10 +473,49 @@ def adapt_inject(original_inject):
             key = id(freqs)
             if key not in trigs:
                 trigs[key] = gather_rope(freqs, positions)
+        from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
+            _can_whole_row_bf16,
+            _rms_kv_rope_operator,
+        )
+
+        fused_kv = _rms_kv_rope_operator()
         for i, stage in enumerate(model.stages):
             layer = stage.self_attn
             trig = trigs[id(layer.freqs_cis)]
-            kv = layer.kv_norm(layer.wkv(main)[0])
+            kv_raw = layer.wkv(main)[0]
+            kv_norm = layer.kv_norm
+            kv_eps = getattr(kv_norm, "variance_epsilon", getattr(kv_norm, "eps", None))
+            if (
+                fused_kv is not None
+                and kv_eps is not None
+                and isinstance(getattr(kv_norm, "weight", None), torch.Tensor)
+                and trig.cos.shape == (kv_raw.shape[0], 32)
+                and _can_whole_row_bf16(kv_raw, kv_norm.weight)
+            ):
+                if pending is not None:
+                    fused_kv(
+                        kv_raw,
+                        kv_norm.weight,
+                        trig.cos,
+                        trig.sin,
+                        op.tables,
+                        float(kv_eps),
+                        pending[i],
+                    )
+                else:
+                    fused_kv(
+                        kv_raw,
+                        kv_norm.weight,
+                        trig.cos,
+                        trig.sin,
+                        op.tables,
+                        float(kv_eps),
+                        None,
+                        pool.get_swa_buffer(layer.layer_id).squeeze(2),
+                        slots,
+                    )
+                continue
+            kv = kv_norm(kv_raw)
             kv = kv if kv.is_contiguous() else kv.contiguous()
             kv = op.rope(
                 kv,
@@ -523,11 +588,44 @@ def adapt_forward(original_attention):
         backend = get_attn_backend()
         op = position_operator(hidden_states.device)
         trig = cached_rope(self.freqs_cis, positions, forward_batch)
-        kv, _ = self.wkv(hidden_states)
-        kv = rotate(op, self.kv_norm(kv), trig)
-        backend.store_cache(
-            layer_id=self.layer_id, swa_k=kv, forward_batch=forward_batch
+        from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
+            _can_whole_row_bf16,
+            _rms_kv_rope_operator,
         )
+
+        kv_raw, _ = self.wkv(hidden_states)
+        fused_kv = _rms_kv_rope_operator()
+        resolver = getattr(backend, "_swa_store_targets", None)
+        targets = None if resolver is None else resolver(self.layer_id, kv_raw.shape[0])
+        kv_eps = getattr(self.kv_norm, "variance_epsilon", getattr(self.kv_norm, "eps", None))
+        if (
+            fused_kv is not None
+            and targets is not None
+            and kv_eps is not None
+            and isinstance(getattr(self.kv_norm, "weight", None), torch.Tensor)
+            and trig.cos.shape == (kv_raw.shape[0], 32)
+            and _can_whole_row_bf16(kv_raw, self.kv_norm.weight)
+        ):
+            kv_out, kv_cache, swa_slots, ring_cache, commit_dst = targets
+            fused_kv(
+                kv_raw,
+                self.kv_norm.weight,
+                trig.cos,
+                trig.sin,
+                op.tables,
+                float(kv_eps),
+                kv_out,
+                kv_cache,
+                swa_slots,
+                ring_cache,
+                commit_dst,
+            )
+            kv = kv_out
+        else:
+            kv = rotate(op, self.kv_norm(kv_raw), trig)
+            backend.store_cache(
+                layer_id=self.layer_id, swa_k=kv, forward_batch=forward_batch
+            )
         low, _ = self.wq_a(hidden_states)
         low = self.q_norm(low)
         q, _ = self.wq_b(low)

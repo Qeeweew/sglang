@@ -28,7 +28,18 @@ class _CompactRope:
         self.device = cos.device
 
 
+def _can_native_rope_gather(cos_pad):
+    half = cos_pad.shape[1]
+    return (
+        cos_pad.device.type == "npu"
+        and cos_pad.dtype == torch.float32
+        and 0 < half <= 32
+        and half % 8 == 0
+    )
+
+
 def _padded_rope_tables(freqs_cis):
+    """Return [limit+1, half] FP32 (cos_pad, sin_pad, limit) and warm native gather."""
     cached = getattr(freqs_cis, "_dsv41_cos_sin_padded", None)
     if cached is not None:
         return cached
@@ -37,19 +48,13 @@ def _padded_rope_tables(freqs_cis):
     table = torch.view_as_real(freqs_cis).flatten(-2)
     limit = table.shape[0]
     half = table.shape[1] // 2
-    native = (
-        freqs_cis.device.type == "npu"
-        and table.dtype == torch.float32
-        and 0 < half <= 32
-        and half % 8 == 0
-    )
-    if native:
-        cos = table[:, 0::2].contiguous()
-        sin = table[:, 1::2].contiguous()
+    cos = torch.cat((table[:, 0::2], table.new_ones((1, half))), dim=0).contiguous()
+    sin = torch.cat((table[:, 1::2], table.new_zeros((1, half))), dim=0).contiguous()
+    if _can_native_rope_gather(cos):
         pos0 = torch.empty((1,), dtype=torch.int64, device=freqs_cis.device)
         position_operator(freqs_cis.device).prepare(
-            cos,
-            sin,
+            cos[:limit],
+            sin[:limit],
             pos0,
             None,
             cos.new_empty((1, half)),
@@ -58,10 +63,7 @@ def _padded_rope_tables(freqs_cis):
             None,
             operation=3,
         )
-    else:
-        cos = torch.cat((table[:, 0::2], table.new_ones((1, half))), dim=0).contiguous()
-        sin = torch.cat((table[:, 1::2], table.new_zeros((1, half))), dim=0).contiguous()
-    cached = (cos, sin, limit, native)
+    cached = (cos, sin, limit)
     freqs_cis._dsv41_cos_sin_padded = cached
     return cached
 
@@ -72,18 +74,20 @@ def gather_rope(freqs_cis, positions):
         RopeTables,
     )
 
-    cos_table, sin_table, limit, native = _padded_rope_tables(freqs_cis)
+    cos_pad, sin_pad, limit = _padded_rope_tables(freqs_cis)
     pos = positions if positions.dtype == torch.int64 else positions.long()
-    if native and pos.device == freqs_cis.device:
-        if pos.ndim != 1:
-            pos = pos.reshape(-1)
+    if pos.ndim != 1:
+        pos = pos.reshape(-1)
+    if _can_native_rope_gather(cos_pad) and pos.device == freqs_cis.device:
         if not pos.is_contiguous():
             pos = pos.contiguous()
-        return position_operator(pos.device).gather_cos_sin(cos_table, sin_table, pos)
+        return position_operator(pos.device).gather_cos_sin(
+            cos_pad[:limit], sin_pad[:limit], pos
+        )
     valid = (pos >= 0) & (pos < limit)
     idx = torch.where(valid, pos, limit)
-    cos = cos_table.index_select(0, idx)
-    sin = sin_table.index_select(0, idx)
+    cos = cos_pad.index_select(0, idx)
+    sin = sin_pad.index_select(0, idx)
     return RopeTables(cos, sin, valid.int(), None)
 
 
