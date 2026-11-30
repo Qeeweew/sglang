@@ -293,29 +293,63 @@ def _split_rms_operator():
     return getattr(load_library(), "split_rms_norm", None)
 
 
-def _normalized_qkv(layer, x):
+@cache
+def _split_rms_kv_rope_operator():
+    from ..kernels.runtime.native import load_library
+
+    return getattr(load_library(), "split_rms_norm_kv_rope_store", None)
+
+
+@cache
+def _rms_kv_rope_operator():
+    from ..kernels.runtime.native import load_library
+
+    return getattr(load_library(), "rms_norm_kv_rope_store", None)
+
+
+@cache
+def _dual_scatter_operator():
+    from ..kernels.runtime.native import load_library
+
+    return getattr(load_library(), "dual_scatter_bf16", None)
+
+
+def _compact_rope_inputs(cos4, sin4, rows):
+    compact = getattr(sin4, "_dsv41_compact_rope", None)
+    if compact is not None:
+        return compact
+    cos = cos4.reshape(rows, 64)[:, ::2].float().contiguous()
+    sin = sin4.reshape(rows, 64)[:, ::2].float().contiguous()
+    return cos, sin, False
+
+
+def _can_whole_row_bf16(tensor, *weights):
     import torch_npu
 
+    return (
+        tensor.ndim == 2
+        and tensor.stride(1) == 1
+        and tensor.stride(0) >= tensor.size(1)
+        and all(
+            w.is_contiguous() and 0 < w.numel() <= 4096 and w.numel() % 64 == 0
+            for w in weights
+        )
+        and sum(w.numel() for w in weights) <= 7680
+        and all(
+            t.dtype == torch.bfloat16 and torch_npu.get_npu_format(t) in (0, 2)
+            for t in (tensor, *weights)
+        )
+    )
+
+
+def _normalized_qkv(layer, x):
     if not layer.fuse_wqa_wkv:
         return layer.q_norm(layer.wq_a(x)[0]), layer.kv_norm(layer.wkv(x)[0])
 
     packed, _ = layer.wqkv_a(x)
     first, second = layer.q_norm.weight, layer.kv_norm.weight
     split_norm = _split_rms_operator()
-    if (
-        split_norm is not None
-        and packed.ndim == 2
-        and packed.size(0) <= 2048
-        and packed.stride(1) == 1
-        and packed.stride(0) >= packed.size(1)
-        and first.is_contiguous()
-        and second.is_contiguous()
-        and all(0 < w.numel() <= 4096 and w.numel() % 64 == 0 for w in (first, second))
-        and all(
-            t.dtype == torch.bfloat16 and torch_npu.get_npu_format(t) in (0, 2)
-            for t in (packed, first, second)
-        )
-    ):
+    if split_norm is not None and _can_whole_row_bf16(packed, first, second):
         return split_norm(
             packed,
             first,
@@ -326,6 +360,133 @@ def _normalized_qkv(layer, x):
     return layer.q_norm(packed[..., : layer.q_lora_rank]), layer.kv_norm(
         packed[..., layer.q_lora_rank :]
     )
+
+
+def _prepare_qkv_and_store_kv(layer, x, positions, forward_batch, attn_backend):
+    """Project Q/KV, normalize, apply KV RoPE and store KV in one fused pass."""
+    from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+
+    cos4, sin4 = layer._get_npu_rope_position_cache(
+        forward_batch, positions, x.dtype, inverse=False
+    )
+    rows = x.shape[0]
+    cos, sin, inverse = _compact_rope_inputs(cos4, sin4, rows)
+    kv_norm = layer.kv_norm
+    can_rope = (
+        not inverse
+        and cos.shape == (rows, 32)
+        and sin.shape == (rows, 32)
+        and cos.dtype == torch.float32
+        and sin.dtype == torch.float32
+        and cos.is_contiguous()
+        and sin.is_contiguous()
+        and hasattr(kv_norm, "weight")
+        and hasattr(kv_norm, "variance_epsilon")
+        and kv_norm.weight.numel() - layer.qk_nope_head_dim == 64
+    )
+    if can_rope and layer.fuse_wqa_wkv:
+        fused = _split_rms_kv_rope_operator()
+        packed, _ = layer.wqkv_a(x)
+        first, second = layer.q_norm.weight, kv_norm.weight
+        if fused is not None and _can_whole_row_bf16(packed, first, second):
+            resolver = getattr(attn_backend, "_swa_store_targets", None)
+            targets = None if resolver is None else resolver(layer.layer_id, rows)
+            tables = position_operator(x.device).tables
+            if targets is not None:
+                kv_out, kv_cache, swa_slots, ring_cache, commit_dst = targets
+                q_lora = fused(
+                    packed,
+                    first,
+                    second,
+                    cos,
+                    sin,
+                    tables,
+                    layer.q_norm.variance_epsilon,
+                    kv_norm.variance_epsilon,
+                    kv_out,
+                    kv_cache,
+                    swa_slots,
+                    ring_cache,
+                    commit_dst,
+                )
+                return q_lora, cos4, sin4
+            kv_out = packed.new_empty((rows, second.numel()))
+            q_lora = fused(
+                packed,
+                first,
+                second,
+                cos,
+                sin,
+                tables,
+                layer.q_norm.variance_epsilon,
+                kv_norm.variance_epsilon,
+                kv_out,
+            )
+            attn_backend.store_cache(
+                layer_id=layer.layer_id, swa_k=kv_out, forward_batch=forward_batch
+            )
+            return q_lora, cos4, sin4
+        split_norm = _split_rms_operator()
+        if split_norm is not None and _can_whole_row_bf16(packed, first, second):
+            q_lora, kv = split_norm(
+                packed,
+                first,
+                second,
+                layer.q_norm.variance_epsilon,
+                kv_norm.variance_epsilon,
+            )
+        else:
+            q_lora = layer.q_norm(packed[..., : layer.q_lora_rank])
+            kv = kv_norm(packed[..., layer.q_lora_rank :])
+    elif can_rope:
+        fused_kv = _rms_kv_rope_operator()
+        q_lora = layer.q_norm(layer.wq_a(x)[0])
+        kv_raw = layer.wkv(x)[0]
+        if fused_kv is not None and _can_whole_row_bf16(kv_raw, kv_norm.weight):
+            resolver = getattr(attn_backend, "_swa_store_targets", None)
+            targets = None if resolver is None else resolver(layer.layer_id, rows)
+            tables = position_operator(x.device).tables
+            if targets is not None:
+                kv_out, kv_cache, swa_slots, ring_cache, commit_dst = targets
+                fused_kv(
+                    kv_raw,
+                    kv_norm.weight,
+                    cos,
+                    sin,
+                    tables,
+                    kv_norm.variance_epsilon,
+                    kv_out,
+                    kv_cache,
+                    swa_slots,
+                    ring_cache,
+                    commit_dst,
+                )
+                return q_lora, cos4, sin4
+            kv_out = kv_raw.new_empty((rows, kv_norm.weight.numel()))
+            fused_kv(
+                kv_raw,
+                kv_norm.weight,
+                cos,
+                sin,
+                tables,
+                kv_norm.variance_epsilon,
+                kv_out,
+            )
+            attn_backend.store_cache(
+                layer_id=layer.layer_id, swa_k=kv_out, forward_batch=forward_batch
+            )
+            return q_lora, cos4, sin4
+        kv = kv_norm(kv_raw)
+    else:
+        q_lora, kv = _normalized_qkv(layer, x)
+
+    Dsv4NpuRoPE.apply_rotary_mul_inplace(
+        kv.unsqueeze(1), None, cos4, sin4, qk_nope_dim=layer.qk_nope_head_dim
+    )
+    attn_backend.store_cache(
+        layer_id=layer.layer_id, swa_k=kv, forward_batch=forward_batch
+    )
+    return q_lora, cos4, sin4
 
 
 def adapt_prepare(original_prepare):
@@ -371,27 +532,25 @@ def adapt_prepare(original_prepare):
             raise ValueError("V4.1/910B attention input must be BF16")
         source = attn_backend.forward_metadata.tail_source
         if source is not None and self.layer_id == source.layer_id:
-            q_lora, kv = source.q_lora, None
+            q_lora = source.q_lora
+            cos, sin = self._get_npu_rope_position_cache(
+                forward_batch, positions, x.dtype, inverse=False
+            )
         else:
-            q_lora, kv = _normalized_qkv(self, x)
+            q_lora, cos, sin = _prepare_qkv_and_store_kv(
+                self, x, positions, forward_batch, attn_backend
+            )
         q, _ = self.wq_b(q_lora)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.q_head_norm:
             q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
-        cos, sin = self._get_npu_rope_position_cache(
-            forward_batch, positions, q.dtype, inverse=False
-        )
         Dsv4NpuRoPE.apply_rotary_mul_inplace(
             q,
-            None if kv is None else kv.unsqueeze(1),
+            None,
             cos,
             sin,
             qk_nope_dim=self.qk_nope_head_dim,
         )
-        if kv is not None:
-            attn_backend.store_cache(
-                layer_id=self.layer_id, swa_k=kv, forward_batch=forward_batch
-            )
         if q_out is not None:
             if q_out.dtype != torch.bfloat16:
                 raise ValueError("V4.1/910B Q storage must be BF16")

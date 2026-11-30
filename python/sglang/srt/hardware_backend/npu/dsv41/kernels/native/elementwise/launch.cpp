@@ -34,30 +34,66 @@ native_jit::Kernel &entry(Operation operation, uint64_t rows, uint32_t width, ui
                                                     std::move(flags), workers);
     });
 }
-native_jit::Kernel &split_entry(int64_t rows, uint32_t first_width, uint32_t second_width,
-                                uint32_t budget) {
-    const uint32_t workers = budget / 2 * 2;
-    TORCH_CHECK_VALUE(workers >= 2, "split RMSNorm requires two vector workers");
-    const bool single_wave = rows <= workers / 2;
+native_jit::Kernel &whole_row_entry(uint32_t first_width, uint32_t second_width, uint32_t budget,
+                                    bool with_rope) {
+    TORCH_CHECK_VALUE(budget >= 1, "whole-row RMSNorm requires at least one vector worker");
     static thread_local native_jit::ActualEntries<4> entries;
-    return entries.get({first_width, second_width, workers, single_wave}, [&] {
-        std::vector<std::string> flags{"--cce-auto-sync=off", "-DELEMENTWISE_RMS=1",
+    return entries.get({first_width, second_width, budget, uint64_t(with_rope)}, [&] {
+        const char *tag = with_rope
+                              ? (first_width > 0 ? "split_rms_norm_kv_rope_store"
+                                                 : "rms_norm_kv_rope_store")
+                              : "split_rms_norm";
+        std::vector<std::string> flags{
+            "--cce-auto-sync=off",
+            "-DELEMENTWISE_WHOLE_ROW=1",
             "-DELEMENTWISE_WIDTH=" + std::to_string(first_width),
             "-DELEMENTWISE_SECOND_WIDTH=" + std::to_string(second_width),
-            "-DELEMENTWISE_WORKERS=" + std::to_string(workers)};
-        if (single_wave) flags.emplace_back("-DELEMENTWISE_SINGLE_TILE=1");
-        return std::make_unique<native_jit::Kernel>("split_rms_norm", "elementwise/elementwise.asc",
-                                                    std::move(flags), workers);
+            "-DELEMENTWISE_WITH_ROPE=" + std::to_string(with_rope ? 1 : 0),
+            "-DELEMENTWISE_WORKERS=" + std::to_string(budget)};
+        return std::make_unique<native_jit::Kernel>(tag, "elementwise/elementwise.asc",
+                                                    std::move(flags), budget);
+    });
+}
+native_jit::Kernel &dual_scatter_entry(uint32_t width, uint32_t budget) {
+    TORCH_CHECK_VALUE(budget >= 1, "dual_scatter_bf16 requires at least one vector worker");
+    static thread_local native_jit::ActualEntries<2> entries;
+    return entries.get({width, budget}, [&] {
+        std::vector<std::string> flags{
+            "--cce-auto-sync=off",
+            "-DELEMENTWISE_DUAL_SCATTER=1",
+            "-DELEMENTWISE_WIDTH=" + std::to_string(width),
+            "-DELEMENTWISE_WORKERS=" + std::to_string(budget)};
+        return std::make_unique<native_jit::Kernel>(
+            "dual_scatter_bf16", "elementwise/elementwise.asc", std::move(flags), budget);
     });
 }
 } // namespace
+
+void whole_row_rms_launch(void *stream, uint32_t budget, uint32_t first_width,
+                          uint32_t second_width, bool with_rope,
+                          const elementwise::WholeRowArgs &args) {
+    whole_row_entry(first_width, second_width, budget, with_rope)
+        .launch_persistent(stream, uint64_t(args.rows), args);
+}
+void dual_scatter_bf16_launch(void *stream, uint32_t budget, uint32_t width,
+                              const elementwise::DualScatterArgs &args) {
+    dual_scatter_entry(width, budget).launch_persistent(stream, uint64_t(args.rows), args);
+}
 void split_rms_norm_launch(void *stream, uint32_t budget, uint8_t *input, uint8_t *first_weight,
                            uint8_t *second_weight, uint8_t *first_out, uint8_t *second_out,
                            uint32_t first_width, uint32_t second_width, float first_eps,
                            float second_eps, int64_t rows, int64_t stride) {
-    split_entry(rows, first_width, second_width, budget)
-        .launch_persistent(stream, uint64_t(rows) * 2, input, first_weight, second_weight,
-                           first_out, second_out, first_eps, second_eps, rows, stride);
+    elementwise::WholeRowArgs args{};
+    args.input = reinterpret_cast<uint64_t>(input);
+    args.first_weight = reinterpret_cast<uint64_t>(first_weight);
+    args.second_weight = reinterpret_cast<uint64_t>(second_weight);
+    args.first_out = reinterpret_cast<uint64_t>(first_out);
+    args.second_out = reinterpret_cast<uint64_t>(second_out);
+    args.rows = rows;
+    args.stride = stride;
+    args.first_eps = first_eps;
+    args.second_eps = second_eps;
+    whole_row_rms_launch(stream, budget, first_width, second_width, false, args);
 }
 extern "C" void dsv41_rms_norm_launch(void *stream, uint32_t blocks, uint8_t *input,
                                       uint8_t *weight, uint8_t *output, int64_t rows,
@@ -83,12 +119,36 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
               TORCH_CHECK_VALUE(rows > 0 && width > 0 && width <= UINT32_MAX && workers > 0 &&
                                     workers <= native_host::core_count(c10_npu::current_device()),
                                 "actual elementwise geometry/worker budget required");
-              if (operation == "split_rms_norm") {
+              if (operation == "split_rms_norm" || operation == "split_rms_norm_kv_rope_store") {
+                  const bool with_rope = operation == "split_rms_norm_kv_rope_store";
                   TORCH_CHECK_VALUE(!packed && !fp16 && !prefix && width <= kReductionPanelElements &&
-                                    width % kFp32VectorElements == 0 && second_width > 0 &&
-                                    second_width <= kReductionPanelElements &&
-                                    second_width % kFp32VectorElements == 0, "invalid split RMSNorm widths");
-                  split_entry(rows, uint32_t(width), uint32_t(second_width), uint32_t(workers)).prepare();
+                                        width % kFp32VectorElements == 0 && second_width > 0 &&
+                                        second_width <= kReductionPanelElements &&
+                                        second_width % kFp32VectorElements == 0 &&
+                                        (!with_rope || second_width >= kRotaryDim) &&
+                                        split_chunk_rows(uint32_t(width), uint32_t(second_width),
+                                                         with_rope) > 0,
+                                    "invalid split RMSNorm widths");
+                  whole_row_entry(uint32_t(width), uint32_t(second_width), uint32_t(workers),
+                                  with_rope)
+                      .prepare();
+                  return;
+              }
+              if (operation == "rms_norm_kv_rope_store") {
+                  TORCH_CHECK_VALUE(!packed && !fp16 && !prefix && second_width == 0 &&
+                                        width >= kRotaryDim && width <= kReductionPanelElements &&
+                                        width % kFp32VectorElements == 0 &&
+                                        split_chunk_rows(0, uint32_t(width), true) > 0,
+                                    "invalid rms_norm_kv_rope_store width");
+                  whole_row_entry(0, uint32_t(width), uint32_t(workers), true).prepare();
+                  return;
+              }
+              if (operation == "dual_scatter_bf16") {
+                  TORCH_CHECK_VALUE(!packed && !fp16 && !prefix && second_width == 0 &&
+                                        width % 16 == 0 &&
+                                        dual_scatter_chunk_rows(uint32_t(width)) > 0,
+                                    "invalid dual_scatter_bf16 width");
+                  dual_scatter_entry(uint32_t(width), uint32_t(workers)).prepare();
                   return;
               }
               TORCH_CHECK_VALUE(second_width == 0, "second_width is only for split RMSNorm");

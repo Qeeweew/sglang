@@ -847,7 +847,49 @@ class DSV41AttentionBackend(AttentionBackend):
     def get_swa_out_cache_loc(self, forward_batch):
         return self.forward_metadata.swa_slots
 
+    def _swa_store_targets(self, layer_id, rows):
+        """Return direct SWA store destinations, or None if gather is needed first."""
+        meta = self.forward_metadata
+        local_layer = self.pool._swa_local_layer_id(layer_id)
+        if getattr(meta, "group_decode", None) is not None:
+            local = meta.group_queries
+            kv_out = local.swa_pending[local_layer]
+            if kv_out.shape != (rows, 512):
+                return None
+            if local.verify_window is not None:
+                return (kv_out, None, None, None, None)
+            if local.swa_slots.shape != (rows,):
+                return None
+            swa_buf = self.pool.get_swa_buffer(layer_id).squeeze(2)
+            return (kv_out, swa_buf, local.swa_slots, None, None)
+        if getattr(meta, "group_queries", None) is not None:
+            return None
+        if meta.verify_window is not None:
+            kv_out = meta.swa_pending[local_layer]
+            if kv_out.shape != (rows, 512):
+                return None
+            return (kv_out, None, None, None, None)
+        if meta.swa_slots.shape != (rows,):
+            return None
+        swa_buf = self.pool.get_swa_buffer(layer_id).squeeze(2)
+        if self.request_window is not None:
+            plan = self.request_window.plan
+            if plan.commit_dst.shape != (rows,):
+                return None
+            return (
+                None,
+                swa_buf,
+                meta.swa_slots,
+                self.request_window.ring[local_layer],
+                plan.commit_dst,
+            )
+        return (None, swa_buf, meta.swa_slots, None, None)
+
     def store_cache(self, *, layer_id, swa_k, forward_batch):
+        from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
+            _dual_scatter_operator,
+        )
+
         meta = self.forward_metadata
         if getattr(meta, "group_decode", None) is not None:
             local = meta.group_queries
@@ -866,13 +908,25 @@ class DSV41AttentionBackend(AttentionBackend):
             local = self.pool._swa_local_layer_id(layer_id)
             meta.swa_pending[local].copy_(swa_k.view(-1, 512))
             return
-        self.position.scatter_bf16(
-            swa_k.contiguous(),
-            meta.swa_slots,
-            self.pool.get_swa_buffer(layer_id).squeeze(2),
-        )
+        values = swa_k.view(-1, 512).contiguous()
+        swa_buf = self.pool.get_swa_buffer(layer_id).squeeze(2)
+        dual_scatter = _dual_scatter_operator()
+        if dual_scatter is not None:
+            if self.request_window is not None:
+                local_layer = self.pool._swa_local_layer_id(layer_id)
+                dual_scatter(
+                    values,
+                    meta.swa_slots,
+                    swa_buf,
+                    self.request_window.plan.commit_dst,
+                    self.request_window.ring[local_layer],
+                )
+            else:
+                dual_scatter(values, meta.swa_slots, swa_buf, None, None)
+            return
+        self.position.scatter_bf16(values, meta.swa_slots, swa_buf)
         if self.request_window is not None:
-            self.request_window.commit(layer_id, swa_k)
+            self.request_window.commit(layer_id, values)
 
     def _source(self, layer):
         from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import (
@@ -973,18 +1027,15 @@ class DSV41AttentionBackend(AttentionBackend):
 
     def write_tail_source_kv(self, *, layer, x, positions, forward_batch):
         """Publish this source's KV before narrowing its attention/Indexer queries."""
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+        from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
+            _prepare_qkv_and_store_kv,
+        )
 
         full, tail = self.forward_metadata, self.tail_forward_metadata
         self._write_source_cache(layer, x)
-        q_lora, kv = _normalized_qkv(layer, x)
-        cos, sin = layer._get_npu_rope_position_cache(
-            forward_batch, positions, kv.dtype, inverse=False
+        q_lora, _, _ = _prepare_qkv_and_store_kv(
+            layer, x, positions, forward_batch, self
         )
-        Dsv4NpuRoPE.apply_rotary_mul_inplace(
-            kv.unsqueeze(1), None, cos, sin, qk_nope_dim=layer.qk_nope_head_dim
-        )
-        self.store_cache(layer_id=layer.layer_id, swa_k=kv, forward_batch=forward_batch)
         if getattr(forward_batch, "_dsv41_ced_skip_all", False):
             return
         # The source was computed across the entire chunk. Its compact queries
