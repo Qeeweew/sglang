@@ -96,10 +96,16 @@ class QLIPlan:
         if self.rows < 0:
             raise ValueError("negative query rows")
         self.query_tile_rows = self._library.qli_query_tile_rows(
-            self.rows, self.cores, self.heads
+            self.rows, self.cores, self.heads, self.batch, self.topk, self.mode
         )
         self.key_splits = self._library.qli_key_splits(
-            self.rows, self.cores, self.heads, self._pages_shape[1] * self.page_size
+            self.rows,
+            self.cores,
+            self.heads,
+            self._pages_shape[1] * self.page_size,
+            self.batch,
+            self.topk,
+            self.mode,
         )
         # Physical K/scale strides are known only at actual tensor binding.
         self._prepared_layouts = set()
@@ -139,6 +145,26 @@ class QLIPlan:
             else None
         )
         self.workspace = None
+        self.union_bytes = (
+            self._library.qli_union_bytes(
+                self.device.index,
+                self.cores,
+                self.heads,
+                self.rows,
+                self.topk,
+                self.mode,
+                self.page_size,
+                self._pages_shape[1],
+                self.batch,
+            )
+            if self.mode == 2
+            else 0
+        )
+        self.union_buffer = (
+            torch.empty((self.union_bytes,), dtype=torch.uint8, device=self.device)
+            if self.union_bytes
+            else None
+        )
         self.workspace_bytes = self._library.qli_workspace_bytes(
             self.device.index,
             self.cores,
@@ -147,6 +173,7 @@ class QLIPlan:
             self.topk,
             self.mode,
             self._pages_shape[1] * self.page_size,
+            self.batch,
         )
         self._last_inputs = ()
         self.update(cu_q, lengths, residual=residual, pages=pages)
@@ -301,6 +328,8 @@ class QLIPlan:
                 self._max_page,
                 self.cores,
                 positions,
+                self.union_buffer,
+                False,
             )
             self._prepared_layouts.add(
                 (
@@ -325,6 +354,7 @@ class QLIPlan:
         out=None,
         candidate_out=None,
         positions=None,
+        reuse_union=False,
     ):
         """Enqueue INT8 QK/ReLU/head-reduction/topk on the current NPU stream.
 
@@ -371,11 +401,13 @@ class QLIPlan:
                 self._max_page,
                 self.cores,
                 positions,
+                self.union_buffer,
+                False,
             )
             self._prepared_layouts.add(layout)
         # Captured tensors must live as long as the Graph; eager stream
         # lifetimes are recorded inside the extension.
-        record_inputs(self, (*args, positions), stream, attribute="_last_inputs")
+        record_inputs(self, (*args, positions, self.union_buffer), stream, attribute="_last_inputs")
         if self.rows:
             self._launch(
                 *args,
@@ -386,5 +418,7 @@ class QLIPlan:
                 self._max_page,
                 self.cores,
                 positions,
+                self.union_buffer,
+                bool(reuse_union),
             )
         return output, candidate_output

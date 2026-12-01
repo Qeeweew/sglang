@@ -201,7 +201,7 @@ class DSV41AttentionBackend(AttentionBackend):
             r: torch.full((rows, 1, 512), -1, dtype=torch.int32, device=self.device)
             for r in (1, 2)
         }
-        meta.plans, meta.qli_plans, meta.candidates = {}, {}, None
+        meta.plans, meta.qli_plans, meta.candidates, meta.first_consumer_layer = {}, {}, None, {}
         # QLI and attention use the same exact request and query extents.
         cu = torch.tensor([0] * batch + [rows], dtype=torch.int32, device="cpu")
         lengths = torch.full((batch,), rows, dtype=torch.int32, device="cpu")
@@ -248,6 +248,8 @@ class DSV41AttentionBackend(AttentionBackend):
             meta.plans[layer] = plan
             if mode == "source":
                 meta.candidates = plan.candidate_out
+            elif mode == "consumer":
+                meta.first_consumer_layer.setdefault(r, layer)
 
     def _group_prefill_queries(self, full, cu, positions, *, role):
         valid = (full.accepted > 0).repeat_interleave(
@@ -1122,6 +1124,11 @@ class DSV41AttentionBackend(AttentionBackend):
                 candidates=meta.candidates if plan.mode == 2 else None,
                 out=meta.indices[r][: meta.rows, 0],
                 positions=getattr(meta, "query_positions", None),
+                reuse_union=(
+                    plan.mode == 2
+                    and r in meta.first_consumer_layer
+                    and layer.layer_id != meta.first_consumer_layer[r]
+                ),
             )
 
     def forward(

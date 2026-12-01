@@ -7,14 +7,17 @@
 namespace native_host {
 namespace {
 using namespace qli;
-int64_t query_tile_rows(int64_t rows, int64_t cores, int64_t heads) {
-    TORCH_CHECK_VALUE(rows >= 0 && cores > 0 && heads > 0 && heads <= kHeadCapacity,
+int64_t query_tile_rows(int64_t rows, int64_t cores, int64_t heads, int64_t batch, int64_t topk,
+                        int64_t mode) {
+    TORCH_CHECK_VALUE(rows >= 0 && batch >= 0 && cores > 0 && heads > 0 &&
+                          heads <= kHeadCapacity && topk > 0 && topk <= kKeyTileCapacity &&
+                          mode >= kSourceCandidates && mode <= kNoCandidates,
                       "invalid QLI scheduling extent");
-    return plan_query_rows(rows, cores, heads);
+    return plan_query_rows(rows, cores, heads, batch, topk, mode);
 }
 void validate_geometry(int64_t heads, int64_t depth) {
     TORCH_CHECK_VALUE(heads > 0 && heads % kCubeRows == 0 && heads <= kHeadCapacity,
-                      "QLI heads exceed the QK half-L0C budget or MMAD alignment");
+                      "QLI heads exceed the QK L0C budget or MMAD alignment");
     TORCH_CHECK_VALUE(depth > 0 && depth % kInt8DepthAlignment == 0 && depth <= kDepthCapacity,
                       "QLI depth exceeds the key L0B budget or INT8 C0 alignment");
 }
@@ -24,14 +27,17 @@ int64_t qli_cores(int64_t device, int64_t requested) {
     TORCH_CHECK_VALUE(cores > 0 && cores <= available, "invalid QLI core count");
     return cores;
 }
-int64_t key_splits(int64_t rows, int64_t cores, int64_t heads, int64_t key_capacity) {
-    TORCH_CHECK_VALUE(rows >= 0 && cores > 0 && heads > 0 && heads <= kHeadCapacity &&
-                          key_capacity >= 0,
+int64_t key_splits(int64_t rows, int64_t cores, int64_t heads, int64_t key_capacity, int64_t batch,
+                   int64_t topk, int64_t mode) {
+    TORCH_CHECK_VALUE(rows >= 0 && batch >= 0 && cores > 0 && heads > 0 &&
+                          heads <= kHeadCapacity && key_capacity >= 0 && topk > 0 &&
+                          topk <= kKeyTileCapacity && mode >= kSourceCandidates &&
+                          mode <= kNoCandidates,
                       "invalid QLI scheduling extent");
-    return plan_key_splits(rows, cores, heads, key_capacity);
+    return plan_key_splits(rows, cores, heads, key_capacity, batch, topk, mode);
 }
 int64_t workspace_size(int64_t device, int64_t requested, int64_t heads, int64_t rows, int64_t topk,
-                       int64_t mode, int64_t key_capacity) {
+                       int64_t mode, int64_t key_capacity, int64_t batch) {
     c10_npu::NPUGuard guard(at::Device(c10::DeviceType::PrivateUse1, device));
     TORCH_CHECK_VALUE(heads > 0 && heads <= kHeadCapacity && heads % kCubeRows == 0,
                       "QLI heads exceed pipeline capacity or Cube alignment");
@@ -40,11 +46,28 @@ int64_t workspace_size(int64_t device, int64_t requested, int64_t heads, int64_t
     c.cores = u32(cores);
     c.heads = u32(heads);
     c.rows = u32(rows);
+    c.batch = u32(batch);
     c.topk = u32(topk);
     c.candidate_mode = u32(mode);
-    c.query_tile_rows = u32(query_tile_rows(rows, cores, heads));
-    c.key_splits = u32(key_splits(rows, cores, heads, key_capacity));
+    c.query_tile_rows = u32(query_tile_rows(rows, cores, heads, batch, topk, mode));
+    c.key_splits = u32(key_splits(rows, cores, heads, key_capacity, batch, topk, mode));
     return workspace_bytes(c);
+}
+int64_t union_size(int64_t device, int64_t requested, int64_t heads, int64_t rows, int64_t topk,
+                   int64_t mode, int64_t page_rows, int64_t page_columns, int64_t batch) {
+    c10_npu::NPUGuard guard(at::Device(c10::DeviceType::PrivateUse1, device));
+    const auto cores = qli_cores(device, requested);
+    Config c{};
+    c.cores = u32(cores);
+    c.heads = u32(heads);
+    c.rows = u32(rows);
+    c.batch = u32(batch);
+    c.topk = u32(topk);
+    c.candidate_mode = u32(mode);
+    c.page_rows = u32(page_rows);
+    c.page_columns = u32(page_columns);
+    c.query_tile_rows = u32(query_tile_rows(rows, cores, heads, batch, topk, mode));
+    return int64_t(union_table_bytes(c));
 }
 void run_qli(const at::Tensor &q, const at::Tensor &k, const at::Tensor &w, const at::Tensor &qs,
              const at::Tensor &ks, const at::Tensor &cu, const at::Tensor &lengths,
@@ -53,7 +76,8 @@ void run_qli(const at::Tensor &q, const at::Tensor &k, const at::Tensor &w, cons
              const std::optional<at::Tensor> &candidate_out,
              const std::optional<at::Tensor> &workspace,
              int64_t ratio, int64_t mode, int64_t max_q, int64_t max_k, int64_t max_page,
-             int64_t requested, const std::optional<at::Tensor> &positions) {
+             int64_t requested, const std::optional<at::Tensor> &positions,
+             const std::optional<at::Tensor> &union_buffer, bool reuse_union) {
     const auto device = q.device();
     check(q, at::kChar, device);
     TORCH_CHECK_VALUE(q.dim() == 3 && q.size(1) > 0 && q.size(1) <= kHeadCapacity &&
@@ -115,29 +139,40 @@ void run_qli(const at::Tensor &q, const at::Tensor &k, const at::Tensor &w, cons
     tiling.topk = u32(topk);
     tiling.candidate_mode = u32(mode);
     tiling.cores = u32(cores);
-    tiling.query_tile_rows = u32(query_tile_rows(rows, cores, heads));
-    tiling.key_splits = u32(key_splits(rows, cores, heads, pages.size(1) * k.size(1)));
+    tiling.query_tile_rows = u32(query_tile_rows(rows, cores, heads, batch, topk, mode));
+    tiling.key_splits =
+        u32(key_splits(rows, cores, heads, pages.size(1) * k.size(1), batch, topk, mode));
     const auto bytes = int64_t(workspace_bytes(tiling));
+    const auto u_bytes = int64_t(union_table_bytes(tiling));
     if (workspace) {
         check(*workspace, at::kByte, device);
         TORCH_CHECK_VALUE(workspace->numel() >= bytes, "QLI workspace too small");
     }
-    disjoint({indices, candidate_out, workspace},
+    if (union_buffer) {
+        check(*union_buffer, at::kByte, device);
+        TORCH_CHECK_VALUE(union_buffer->numel() >= u_bytes, "QLI union_buffer too small");
+    }
+    TORCH_CHECK_VALUE(!reuse_union || bool(union_buffer),
+                      "reuse_union requires a caller-owned union_buffer");
+    disjoint({indices, candidate_out, workspace, union_buffer},
              {q, k, w, qs, ks, cu, lengths, residual, pages, candidates, positions});
     if (!rows)
         return;
     auto stream = c10_npu::getCurrentNPUStream(q.get_device());
     const auto acl_stream = stream.stream();
     const LaunchWorkspace scratch(workspace, bytes, acl_stream);
+    const LaunchWorkspace u_scratch(union_buffer, u_bytes, acl_stream);
     for (const auto &t : {q, k, w, qs, ks, cu, lengths, residual, pages, indices})
         record(t, stream);
     track(workspace, stream);
+    track(union_buffer, stream);
     track(candidates, stream);
     track(candidate_out, stream);
     track(positions, stream);
     dsv41_qli_launch(acl_stream, u32(cores), &tiling, ptr(q), ptr(k), ptr(w), ptr(qs), ptr(ks),
                      ptr(cu), ptr(lengths), ptr(residual), ptr(pages), ptr(candidates),
-                     ptr(indices), ptr(candidate_out), scratch.data(), ptr(positions));
+                     ptr(indices), ptr(candidate_out), scratch.data(), ptr(positions),
+                     u_bytes ? u_scratch.data() : nullptr, reuse_union);
 }
 void prepare_run_qli(const at::Tensor &q, const at::Tensor &k, const at::Tensor &w,
                      const at::Tensor &qs, const at::Tensor &ks, const at::Tensor &cu,
@@ -146,31 +181,42 @@ void prepare_run_qli(const at::Tensor &q, const at::Tensor &k, const at::Tensor 
                      const std::optional<at::Tensor> &candidate_out,
                      const std::optional<at::Tensor> &scratch,
                      int64_t ratio, int64_t mode, int64_t max_q, int64_t max_k, int64_t max_page,
-                     int64_t requested, const std::optional<at::Tensor> &positions) {
+                     int64_t requested, const std::optional<at::Tensor> &positions,
+                     const std::optional<at::Tensor> &union_buffer, bool reuse_union) {
     native_jit::PrepareOnlyScope scope;
     run_qli(q, k, w, qs, ks, cu, lengths, residual, pages, candidates, indices, candidate_out,
-            scratch, ratio, mode, max_q, max_k, max_page, requested, positions);
+            scratch, ratio, mode, max_q, max_k, max_page, requested, positions, union_buffer,
+            reuse_union);
 }
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("qli_geometry(int heads, int depth) -> ()", &validate_geometry);
-    m.def("qli_query_tile_rows(int rows, int cores, int heads=32) -> int", &query_tile_rows);
-    m.def("qli_key_splits(int rows, int cores, int heads, int key_capacity) -> int", &key_splits);
+    m.def("qli_query_tile_rows(int rows, int cores, int heads=32, int batch=0, int topk=512, int "
+          "mode=3) -> int",
+          &query_tile_rows);
+    m.def("qli_key_splits(int rows, int cores, int heads, int key_capacity, int batch=0, int "
+          "topk=512, int mode=3) -> int",
+          &key_splits);
     m.def("qli_workspace_bytes(int device, int cores, int heads=32, int rows=0, int topk=512, int "
-          "mode=3, int key_capacity=0) -> int",
+          "mode=3, int key_capacity=0, int batch=0) -> int",
           &workspace_size);
+    m.def("qli_union_bytes(int device, int cores, int heads=32, int rows=0, int topk=512, int "
+          "mode=2, int page_rows=128, int page_columns=1, int batch=0) -> int",
+          &union_size);
     m.def("qli(Tensor q, Tensor k, Tensor w, Tensor qs, Tensor ks, Tensor cu, Tensor lengths, "
           "Tensor residual, Tensor pages, Tensor? candidates, Tensor(a!) indices, Tensor(b!)? "
           "candidate_out, "
           "Tensor(c!)? workspace, int ratio, int mode, int max_q, int max_k, int max_page, int "
-          "cores, Tensor? positions=None) -> ()",
+          "cores, Tensor? positions=None, Tensor(d!)? union_buffer=None, bool reuse_union=False) "
+          "-> ()",
           &run_qli);
     m.def("prepare_run_qli(Tensor q, Tensor k, Tensor w, Tensor qs, Tensor ks, Tensor cu, Tensor "
           "lengths, "
           "Tensor residual, Tensor pages, Tensor? candidates, Tensor(a!) indices, Tensor(b!)? "
           "candidate_out, "
           "Tensor(c!)? workspace, int ratio, int mode, int max_q, int max_k, int max_page, int "
-          "cores, Tensor? positions=None) -> ()",
+          "cores, Tensor? positions=None, Tensor(d!)? union_buffer=None, bool reuse_union=False) "
+          "-> ()",
           &prepare_run_qli);
 }
 } // namespace native_host

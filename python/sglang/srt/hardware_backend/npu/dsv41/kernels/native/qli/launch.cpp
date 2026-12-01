@@ -6,13 +6,14 @@
 namespace {
 using Entries = native_jit::ActualEntries<14>;
 using qli::Config;
-native_jit::Kernel &entry(const Config &c, uint32_t score_workers, bool merge,
+// stage: 0 = qli_score (MIX AIC 1:2), 1 = qli_rank_merge (AIV), 2 = qli_build_union (AIV)
+native_jit::Kernel &entry(const Config &c, uint32_t score_workers, uint32_t stage,
                           bool explicit_positions) {
     static thread_local Entries entries;
-    const auto workers = merge ? 2 * score_workers : score_workers;
+    const auto workers = stage > 0 ? 2 * score_workers : score_workers;
     const Entries::Key key{c.heads, c.depth, c.topk, c.candidate_mode, c.page_rows,
         c.page_columns, c.key_page_stride, c.scale_page_stride, c.ratio, score_workers,
-        merge, c.query_tile_rows, c.key_splits, explicit_positions};
+        stage, c.query_tile_rows, c.key_splits, explicit_positions};
     return entries.get(key, [&] {
         static constexpr const char *names[]{
             "HEADS", "DEPTH", "TOPK", "MODE", "PAGE_ROWS", "PAGE_COLUMNS",
@@ -22,8 +23,10 @@ native_jit::Kernel &entry(const Config &c, uint32_t score_workers, bool merge,
         for (size_t i = 0; i < key.size(); ++i)
             flags.emplace_back(std::string("-DQLI_") + names[i] + "=" + std::to_string(key[i]));
         flags.emplace_back("-DQLI_WORKERS=" + std::to_string(workers));
-        return std::make_unique<native_jit::Kernel>(merge ? "qli_merge" : "qli_score",
-                                                    "qli/qli.asc", flags, workers);
+        const char *name = stage == 2 ? "qli_build_union"
+                         : stage == 1 ? "qli_rank_merge"
+                                      : "qli_score";
+        return std::make_unique<native_jit::Kernel>(name, "qli/qli.asc", flags, workers);
     });
 }
 } // namespace
@@ -31,16 +34,24 @@ extern "C" void dsv41_qli_launch(void *stream, uint32_t blocks, const qli::Confi
                                  uint8_t *q, uint8_t *k, uint8_t *w, uint8_t *qs, uint8_t *ks,
                                  uint8_t *cu, uint8_t *lengths, uint8_t *residual, uint8_t *pages,
                                  uint8_t *candidates, uint8_t *indices, uint8_t *candidate_out,
-                                 uint8_t *workspace, uint8_t *positions) {
+                                 uint8_t *workspace, uint8_t *positions, uint8_t *union_buffer,
+                                 bool reuse_union) {
     const qli::Sources sources{
-        uintptr_t(q),        uintptr_t(k),          uintptr_t(w),       uintptr_t(qs),
-        uintptr_t(ks),       uintptr_t(cu),         uintptr_t(lengths), uintptr_t(residual),
-        uintptr_t(pages),    uintptr_t(candidates), uintptr_t(indices), uintptr_t(candidate_out),
-        uintptr_t(workspace), config->rows, config->batch, uintptr_t(positions)};
-    entry(*config, blocks, false, positions != nullptr)
+        uintptr_t(q),         uintptr_t(k),          uintptr_t(w),         uintptr_t(qs),
+        uintptr_t(ks),        uintptr_t(cu),         uintptr_t(lengths),   uintptr_t(residual),
+        uintptr_t(pages),     uintptr_t(candidates), uintptr_t(indices),   uintptr_t(candidate_out),
+        uintptr_t(workspace), config->rows,          config->batch,        uintptr_t(positions),
+        uintptr_t(union_buffer)};
+    if (config->candidate_mode == qli::kConsumerCandidates && union_buffer && !reuse_union) {
+        const uint64_t groups =
+            qli::max_query_groups(config->rows, config->batch, config->query_tile_rows);
+        entry(*config, blocks, 2, positions != nullptr)
+            .launch_persistent(stream, groups, sources);
+    }
+    entry(*config, blocks, 0, positions != nullptr)
         .launch_persistent(stream, uint64_t(config->rows) * config->key_splits, sources);
     if (config->key_splits > 1)
-        entry(*config, blocks, true, positions != nullptr)
+        entry(*config, blocks, 1, positions != nullptr)
             .launch_persistent(stream, config->rows, sources);
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
@@ -80,10 +91,13 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
                        uint32_t(topk),
                        uint32_t(mode),
                        workers,
-                       plan_query_rows(rows, workers, heads),
-                       plan_key_splits(rows, workers, heads, uint64_t(page_rows) * page_columns)};
+                       plan_query_rows(rows, workers, heads, batch, topk, mode),
+                       plan_key_splits(rows, workers, heads, uint64_t(page_rows) * page_columns,
+                                       batch, topk, mode)};
               TORCH_CHECK(!merge || c.key_splits > 1,
                           "merge is used only with multiple K partitions");
-              entry(c, workers, merge, explicit_positions).prepare();
+              if (!merge && mode == kConsumerCandidates)
+                  entry(c, workers, 2, explicit_positions).prepare();
+              entry(c, workers, merge ? 1 : 0, explicit_positions).prepare();
           });
 }

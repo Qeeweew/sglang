@@ -14,5 +14,6 @@ struct Sources {
     uintptr_t candidates, indices, candidate_out, workspace;
     uint32_t rows, batch;
     uintptr_t positions = 0;
+    uintptr_t union_buffer = 0;
 };
 } // namespace qli

@@ -376,6 +376,138 @@ def prefill_cases(library_dir, rows):
                 )
 
 
+
+def sparse_union_contracts(library_dir):
+    device = torch.device("npu:0")
+
+    def union_counts(plan, n_groups):
+        raw = plan.union_buffer[: n_groups * 64].cpu().view(torch.int32)
+        return [int(raw[i * 16].item()) for i in range(n_groups)]
+
+    def synth(batch, q_per_req, lengths, *, page_size=128, heads=32, depth=64, seed=42):
+        g = torch.Generator().manual_seed(seed)
+        cu = [i * q_per_req for i in range(batch + 1)]
+        rows = cu[-1]
+        max_pages = max(max((l + page_size - 1) // page_size for l in lengths), 1)
+        total_phys = batch * max_pages + 7
+        pages = torch.randperm(total_phys, generator=g, dtype=torch.int32)[: batch * max_pages].view(
+            batch, max_pages
+        ).contiguous()
+        residual = [0] * batch
+        q = torch.randint(-120, 121, (rows, heads, depth), generator=g, dtype=torch.int8)
+        k = torch.randint(-120, 121, (total_phys, page_size, depth), generator=g, dtype=torch.int8)
+        w = (torch.randn((rows, heads), generator=g) * 0.5).to(torch.float16)
+        qs = (torch.rand((rows, heads), generator=g) * 0.8 + 0.1).to(torch.float16)
+        ks = (torch.rand((total_phys, page_size), generator=g) * 0.8 + 0.1).to(torch.float16)
+        return (q, k, w, qs, ks), cu, lengths, residual, pages
+
+    # 1. Strictly isolated blocks (rows=8 nd2nz) + partial last block + dirty inputs
+    inputs, cu, lengths, residual, pages = synth(1, 6, [32773], seed=501)
+    cands = torch.full((6, 2048), -1, dtype=torch.int32)
+    cands[:, :] = torch.arange(0, 4096, 2, dtype=torch.int32)
+    plan = QLIPlan(
+        cu, lengths, pages, ratio=1, residual=residual,
+        page_size=128, candidate_mode="consumer", heads=32, depth=64, topk=512,
+        library_dir=library_dir,
+    )
+    out, _ = plan.run(*[t.to(device) for t in inputs], candidates=cands.to(device))
+    torch.npu.synchronize()
+    assert union_counts(plan, 1) == [2048]
+    compare(out, *oracle(*inputs, pages, cu, lengths, residual, 1, mode="consumer", candidates=cands)[:2])
+
+    # 2. 4-layer reuse_union + NPU Graph dynamic sparse <-> dense replay
+    cap_lens = [49157, 45003]
+    in24, cu2, _, res2, pg2 = synth(2, 6, cap_lens, seed=510)
+    in28, _, _, _, _ = synth(2, 6, cap_lens, seed=511)
+    plan_g = QLIPlan(
+        cu2, cap_lens, pg2, ratio=1, residual=res2,
+        page_size=128, candidate_mode="consumer", heads=32, depth=64, topk=512,
+        library_dir=library_dir,
+    )
+    live_cu, live_len = plan_g.cu_q.clone(), plan_g.lengths.clone()
+    live_pg, live_res = plan_g.pages.clone(), plan_g.residual.clone()
+    plan_g.bind_metadata(live_cu, live_len, live_pg, residual=live_res, page_count=in24[1].shape[0])
+    d24, d28 = [t.to(device) for t in in24], [t.to(device) for t in in28]
+    dc = torch.full((12, 2048), -1, dtype=torch.int32, device=device)
+    o24 = torch.empty((12, 512), dtype=torch.int32, device=device)
+    o28 = torch.empty((12, 512), dtype=torch.int32, device=device)
+    plan_g.run(*d24, candidates=dc, out=o24, reuse_union=False)
+    plan_g.run(*d28, candidates=dc, out=o28, reuse_union=True)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        plan_g.run(*d24, candidates=dc, out=o24, reuse_union=False)
+        plan_g.run(*d28, candidates=dc, out=o28, reuse_union=True)
+
+    g = torch.Generator().manual_seed(520)
+    for glens, kind in (
+        ([49157, 45003], "dirty_sparse"),
+        ([12000, 32768], "too_few"),
+        ([40965, 45001], "isolated"),
+    ):
+        c = torch.full((12, 2048), -1, dtype=torch.int32)
+        for b, gl in enumerate(glens):
+            nb = (gl + 7) // 8
+            if kind == "too_few":
+                c[b * 6 : (b + 1) * 6, :30] = torch.arange(30, dtype=torch.int32)
+                c[b * 6 : (b + 1) * 6, 30] = -2147483648
+            elif kind == "isolated":
+                c[b * 6 : (b + 1) * 6, :] = torch.arange(0, 4096, 2, dtype=torch.int32)
+            else:
+                sh = torch.randperm(nb - 1, generator=g, dtype=torch.int32)[:1400]
+                for q in range(6):
+                    ex = torch.randperm(nb - 1, generator=g, dtype=torch.int32)[:250]
+                    v = torch.cat([sh, ex, sh[:50], torch.tensor([nb - 1, nb, -1, -7], dtype=torch.int32)])
+                    c[b * 6 + q, : len(v)] = v[torch.randperm(len(v), generator=g)]
+        dc.copy_(c)
+        live_len.copy_(torch.tensor(glens, dtype=torch.int32))
+        graph.replay()
+        torch.npu.synchronize()
+        uc = union_counts(plan_g, 2)
+        if kind == "too_few":
+            assert uc == [-1, -1], uc
+        else:
+            assert all(u > 0 for u in uc), uc
+        compare(o24, *oracle(*in24, pg2, cu2, glens, res2, 1, mode="consumer", candidates=c)[:2])
+        compare(o28, *oracle(*in28, pg2, cu2, glens, res2, 1, mode="consumer", candidates=c)[:2])
+
+    # 3. 1M context (1,048,579 tokens -> 3 bitmap windows) sparse + reuse_union + cross-window fallback
+    length_1m = 1048576 + 3
+    in1m, cu1m, len1m, res1m, pg1m = synth(1, 6, [length_1m], seed=530)
+    sh0 = torch.randperm(65536, generator=g, dtype=torch.int32)[:800]
+    sh1 = torch.randperm(65536, generator=g, dtype=torch.int32)[:800] + 65536
+    c1m = torch.full((6, 2048), -1, dtype=torch.int32)
+    for q in range(6):
+        ex0 = torch.randperm(65536, generator=g, dtype=torch.int32)[:200]
+        ex1 = torch.randperm(65536, generator=g, dtype=torch.int32)[:200] + 65536
+        sp = torch.tensor([0, 65535, 65536, 131071, 131072, 131073, -1, 65536], dtype=torch.int32)
+        v = torch.cat([sh0, sh1, ex0, ex1, sp])
+        c1m[q, : len(v)] = v[torch.randperm(len(v), generator=g)]
+    plan_1m = QLIPlan(
+        cu1m, len1m, pg1m, ratio=1, residual=res1m,
+        page_size=128, candidate_mode="consumer", heads=32, depth=64, topk=512,
+        library_dir=library_dir,
+    )
+    d1m, dc1m = [t.to(device) for t in in1m], c1m.to(device)
+    o1m, _ = plan_1m.run(*d1m, candidates=dc1m, reuse_union=False)
+    o1m_r, _ = plan_1m.run(*d1m, candidates=dc1m, reuse_union=True)
+    torch.npu.synchronize()
+    assert 2000 < union_counts(plan_1m, 1)[0] < 6000
+    assert torch.equal(o1m.cpu(), o1m_r.cpu())
+    compare(
+        o1m[[0, 3, 5]],
+        *oracle(*in1m, pg1m, cu1m, len1m, res1m, 1, mode="consumer", candidates=c1m, row_indices=[0, 3, 5])[:2],
+    )
+    # Cross-window <65 blocks (30 in win0 + 30 in win1 = 60 < 65) -> dense fallback
+    c_few = torch.full((6, 2048), -1, dtype=torch.int32)
+    c_few[:, :30] = torch.arange(0, 30, dtype=torch.int32)
+    c_few[:, 30:60] = torch.arange(65536, 65566, dtype=torch.int32)
+    plan_1m.run(*d1m, candidates=c_few.to(device), reuse_union=False)
+    torch.npu.synchronize()
+    assert union_counts(plan_1m, 1) == [-1]
+    print(json.dumps({"sparse_union": "isolated, graph reuse/fallback, 1M 3-window", "status": "pass"}), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--library-dir", type=Path, default=Path("build/dsv41"))
@@ -516,6 +648,7 @@ def main():
     empty_transition_graph(root)
     edge_contracts(root)
     runtime_geometry(root)
+    sparse_union_contracts(root)
     print(json.dumps({"cases": cases, "graph_modes": 3, "status": "pass"}), flush=True)
 
 
