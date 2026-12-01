@@ -101,7 +101,7 @@ docker compose -f examples/ascend/deepseek_v41/compose.yaml \
 
 ## 8×910B3 实测
 
-SGLang 两套权重均在提交 `e0e5de106` 上通过 smoke 并完成测试。硬件为单机八张 64 GiB 910B3。SGLang 使用 1017 原始 MXFP4 或免校准 QuaRot INT4 G32 checkpoint，以及默认 `DP4(CP2/DP2) + EP8` 拓扑。vLLM-Ascend 对照使用 vLLM v0.33.0、Eco-Tech W4A8 checkpoint 和两套单机 EP8 拓扑。
+SGLang 两套权重均在提交 `4c0a24b9e` 上通过 smoke 并完成测试（vLLM-Ascend 为同机 v0.33.0 基线对比）。硬件为单机八张 64 GiB 910B3。SGLang 使用 1017 原始 MXFP4 或免校准 QuaRot INT4 G32 checkpoint，以及默认 `DP4(CP2/DP2) + EP8` 拓扑。vLLM-Ascend 对照使用 vLLM v0.33.0、Eco-Tech W4A8 checkpoint 和两套单机 EP8 拓扑。
 
 SGLang 使用 32,768-token 全局 Prefill chunk、Radix、CED 和 bounded SWA replay。DSpark 使用五个草稿，Target Verify 和 Draft 都使用 NPU Graph，本地 batch 捕获至 32。用以下设置从仓库根目录启动受测配置，并按权重格式替换 `DSV41_MODEL_PATH`。
 
@@ -124,16 +124,16 @@ vLLM-Ascend 使用 DSpark 五草稿和 `FULL_DECODE_ONLY` ACL Graph，Draft 走 
 
 | 整机并发 | SGLang INT4 G32 | SGLang MXFP4 | vLLM-Ascend DP8/TP1 | vLLM-Ascend TP8/DP1 |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 28.12 · 21.12 | 29.55 · 20.09 | 59.22 · 10.03 | 66.08 · 8.98 |
-| 2 | 30.05 · 39.51 | 32.72 · 36.29 | 60.72 · 19.56 | 65.17 · 18.22 |
-| 4 | 32.57 · 72.92 | 36.65 · 64.81 | 61.37 · 38.70 | 61.65 · 38.52 |
-| 8 | 36.45 · 130.33 | 42.91 · 110.71 | 61.17 · 77.66 | 63.23 · 75.13 |
-| 16 | 41.91 · 226.70 | 51.31 · 185.15 | 63.61 · 149.35 | 65.80 · 144.38 |
-| 32 | 49.93 · 380.54 | 61.21 · 310.42 | 69.74 · 272.45 | 91.49 · 207.68 |
-| 64 | 60.89 · 624.04 | 73.27 · 518.63 | 71.99 · 527.88 | 114.94 · 330.59 |
-| 128 | 77.82 · 976.62 | 89.85 · 845.87 | 91.69 · 828.88 | 181.23 · 419.36 |
+| 1 | 26.57 · 22.35 | 27.93 · 21.26 | 59.22 · 10.03 | 66.08 · 8.98 |
+| 2 | 29.66 · 40.04 | 33.21 · 35.76 | 60.72 · 19.56 | 65.17 · 18.22 |
+| 4 | 32.11 · 73.96 | 37.05 · 64.10 | 61.37 · 38.70 | 61.65 · 38.52 |
+| 8 | 35.06 · 135.50 | 43.48 · 109.25 | 61.17 · 77.66 | 63.23 · 75.13 |
+| 16 | 42.94 · 221.22 | 51.03 · 186.18 | 63.61 · 149.35 | 65.80 · 144.38 |
+| 32 | 50.43 · 376.80 | 62.20 · 305.45 | 69.74 · 272.45 | 91.49 · 207.68 |
+| 64 | 62.14 · 611.47 | 74.22 · 511.96 | 71.99 · 527.88 | 114.94 · 330.59 |
+| 128 | 78.82 · 964.28 | 93.71 · 810.98 | 91.69 · 828.88 | 181.23 · 419.36 |
 
-并发 128 时，INT4 G32 为 77.82 ms/step，较 vLLM DP8/TP1 的 91.69 ms/step 低 13.87 ms；原生 MXFP4 为 89.85 ms/step，亦低于 vLLM DP8/TP1。四列在该档的实际草稿接受率分别为 41.6%、40.0%、38.3%、37.2%，实测整机输出吞吐分别为 5,065、4,276、4,070、2,019 tok/s。
+相比 `e0e5de106`，QLI 与 Attention 融合优化使并发 1 时单步分别从 28.12 / 29.55 ms 降至 26.57 / 27.93 ms（均提速约 5.5%）。并发 128 时，INT4 G32 为 78.82 ms/step（`step_gpu` 79.23 ms：Verify 70.13 + Draft 5.45），原生 MXFP4 为 93.71 ms/step（`step_gpu` 93.94 ms：Verify 84.85 + Draft 5.44）；本次随机 token 压测下两列实际草稿接受率分别为 78.5%、77.3%（每步接受约 4.9 token，高于此前实测的 41.6%/40.0% 场景），实测整机输出吞吐分别为 8,137、6,760 tok/s。
 
 ### 128K 单请求冷 Prefill
 
@@ -141,7 +141,28 @@ vLLM-Ascend 使用 DSpark 五草稿和 `FULL_DECODE_ONLY` ACL Graph，Draft 走 
 
 | 配置 | 单卡权重（GiB） | 首 token 中位数（s） | 两次测量（s） | 输入 tok/s |
 | --- | ---: | ---: | ---: | ---: |
-| SGLang INT4 G32 | 44.44 | 7.981 | 7.998 / 7.963 | 16,424 |
-| SGLang MXFP4 | 45.37 | 8.213 | 8.190 / 8.237 | 15,958 |
+| SGLang INT4 G32 | 44.44 | 7.985 | 7.989 / 7.981 | 16,414 |
+| SGLang MXFP4 | 45.37 | 8.322 | 8.324 / 8.320 | 15,750 |
 | vLLM-Ascend DP8/TP1 | 53.73 | 50.259 | 50.179 / 50.338 | 2,608 |
 | vLLM-Ascend TP8/DP1 | 42.76 | 15.766 | 15.768 / 15.764 | 8,314 |
+
+### 32K Decode 单步算子占比与瓶颈拆解
+
+通过 `torch_npu.profiler` 在稳态 32K Decode 期间按完整周期（1 次 Verify + 5 步 Draft，共 43 层 Attention、8 次 `qli_score`、86 次 MoE GroupedGEMM）采集 `kernel_details.csv`（统计单周期核函数累加耗时，含 profiler 微量气泡与边界延迟）：
+
+| 模块类别 | INT4 B=1 (ms · %) | MXFP4 B=1 (ms · %) | INT4 B=128 (ms · %) | MXFP4 B=128 (ms · %) |
+| --- | ---: | ---: | ---: | ---: |
+| Dense Linear + H32 Quant (`w8a16` / `QuantBMM` / `MatMulV2`) | 13.80 · 46.2% | 13.32 · 38.8% | 18.89 · 24.7% | 16.28 · 19.0% |
+| MoE Experts (`grouped_gemm_int4_g32` / `_mxfp4`) | 2.19 · 7.3% | 4.57 · 13.3% | 17.37 · 22.7% | 26.53 · 31.0% |
+| EP8 Peer Comm (`peer_moe_mhc` / `peer_group_gather`) | 2.94 · 9.8% | 3.76 · 10.9% | 11.82 · 15.5% | 14.47 · 16.9% |
+| HCCL Collectives (`allGather`) | 1.87 · 6.2% | 1.90 · 5.5% | 6.30 · 8.3% | 5.85 · 6.8% |
+| mHC (`mhc_project` / `mhc_stats` / `mhc_post`) | 2.98 · 10.0% | 4.46 · 13.0% | 5.22 · 6.8% | 5.58 · 6.5% |
+| Attention + RoPE + KV Cache (`attention_kernel` / `rope_tail` / `scatter`) | 1.95 · 6.5% | 2.00 · 5.8% | 5.67 · 7.4% | 5.53 · 6.5% |
+| MoE Router / Bucket / Gather / SwiGLU | 1.85 · 6.2% | 1.91 · 5.6% | 3.76 · 4.9% | 4.04 · 4.7% |
+| QLI Indexer (`qli_score` + `position_quant` + `rank_merge` + `build_union`) | 0.53 · 1.8% | 0.58 · 1.7% | 1.85 · 2.4% | 1.84 · 2.1% |
+| Other (`TopKV2` / `IndexPut` / `Scatter` / `Cast` / `Engram` / `Norm`) | 1.76 · 5.9% | 1.83 · 5.3% | 5.48 · 7.2% | 5.57 · 6.5% |
+| **单周期 Kernel 合计** | **29.86 · 100%** | **34.33 · 100%** | **76.36 · 100%** | **85.69 · 100%** |
+
+当前 Decode 瓶颈已明显从 Attention / QLI 转移至 MoE、通信与稠密矩阵：
+- **低并发（B=1）**：Attention（~6%）与 QLI（~1.7%）合计已不足 8%；第一大瓶颈为稠密投影（`w8a16_kernel` 等占 38.8%–46.2%，小 M 权重访存与启动开销主导，`aic_mac_ratio` 约 13%），其次为 `peer_moe_mhc` + HCCL + mHC（合计约 26%–29%）。
+- **高并发（B=128, local=32）**：MXFP4 第一瓶颈为 MoE `grouped_gemm_mxfp4_kernel`（31.0%，`aic_mte2` 80.0%、`aiv_vec` 68.4%）；INT4 G32 将 MoE GEMM 压低了 9.16 ms 至 22.7%，使第一瓶颈转移为稠密投影+H32（24.7%，含 `w8a16` + `QuantBatchMatmulV3` + `h32_quant`）。两套权重下跨卡通信（`peer_moe_mhc` + `HCCL allGather`）均稳定占 23.7%（约 18.1–20.3 ms，其中 `peer_moe_mhc` 吸收了 EP8 跨卡负载不均等待，8 卡极差约 1.5–2 ms）；QLI + Attention 在 B=128 下合计仅占约 8.6%–9.8%（`qli_score` 单步仅 1.35 ms）。
