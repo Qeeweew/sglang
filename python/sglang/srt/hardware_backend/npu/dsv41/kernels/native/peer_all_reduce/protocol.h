@@ -31,10 +31,20 @@ __aicore__ inline void await(__gm__ uint64_t *address, uint64_t epoch) {
         }
     }
 }
+__aicore__ inline void publish_with_mask(__gm__ uint64_t *address, uint64_t epoch, uint64_t mask) {
+    *reinterpret_cast<volatile __gm__ uint64_t *>(address + 1) = mask;
+    __asc_aicore::asc_dcci_single(address + 1);
+    publish(address, epoch);
+}
+__aicore__ inline uint64_t await_mask(__gm__ uint64_t *address, uint64_t epoch) {
+    await(address, epoch);
+    __asc_aicore::asc_dcci_single(address + 1);
+    return *reinterpret_cast<volatile __gm__ uint64_t *>(address + 1);
+}
 __aicore__ inline void aggregate(GM_ADDR local, uint32_t kind, uint64_t epoch,
                                  uint32_t workers = p::kWorkers) {
     if (AscendC::GetBlockIdx() == 0) {
-        for (uint32_t c = 0; c < workers; ++c)
+        for (uint32_t c = (kind == 2 ? 1u : 0u); c < workers; ++c)
             await(signal(local, kind, c), epoch);
         publish(global_signal(local, kind == 2 ? 0 : kind == 3 ? 2 : 1), epoch);
     }
@@ -55,10 +65,11 @@ __aicore__ inline uint64_t begin(GM_ADDR local, GM_ADDR table, uint32_t world,
             for (uint32_t rank = 0; rank < world; ++rank)
                 await(global_signal(reinterpret_cast<GM_ADDR>(peers[rank]), 0), epoch - 1);
         }
-        for (uint32_t c = 0; c < workers; ++c)
+        for (uint32_t c = 1; c < workers; ++c)
             publish(signal(local, 4, c), epoch);
     }
-    await(signal(local, 4, AscendC::GetBlockIdx()), epoch);
+    if (AscendC::GetBlockIdx() != 0)
+        await(signal(local, 4, AscendC::GetBlockIdx()), epoch);
     native_device::pipe_fence<PIPE_S, PIPE_MTE2, EVENT_ID0>();
     return epoch;
 }
@@ -66,7 +77,8 @@ __aicore__ inline void finish(GM_ADDR local, uint64_t epoch, uint32_t workers = 
     native_device::pipe_fence<PIPE_MTE2, PIPE_S, EVENT_ID0>();
     native_device::pipe_fence<PIPE_MTE3, PIPE_S, EVENT_ID0>();
     native_device::pipe_fence<PIPE_V, PIPE_S, EVENT_ID0>();
-    publish(signal(local, 2, AscendC::GetBlockIdx()), epoch);
+    if (AscendC::GetBlockIdx() != 0)
+        publish(signal(local, 2, AscendC::GetBlockIdx()), epoch);
     aggregate(local, 2, epoch, workers);
 }
 __aicore__ inline void loaded() {
