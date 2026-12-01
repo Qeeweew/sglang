@@ -125,29 +125,6 @@ def run(args):
             check_combine(actual_head, updated.cpu(), pre.cpu(), weight),
         )
         count += 1
-        op.post_combine(nx, nr, pre, post, comb, nw, updated=updated, out=out)
-        largest_relative = max(
-            largest_relative,
-            check_bf16(
-                updated,
-                post_reference(x, r, oracle.post, oracle.comb),
-                fp32=post_reference(x, r, post.cpu(), comb.cpu(), torch.float32),
-            ),
-            check_combine(out, updated.cpu(), pre.cpu(), weight),
-        )
-        count += 2
-        op.stats_post(nx, nr, nf, ns, nb, workspace=workspace, out=updated)
-        check_coeff(workspace.triplet, oracle)
-        check_coeff(workspace.triplet, oracle32)
-        largest_relative = max(
-            largest_relative,
-            check_bf16(
-                updated,
-                post_reference(x, r, oracle.post, oracle.comb),
-                fp32=post_reference(x, r, post.cpu(), comb.cpu(), torch.float32),
-            ),
-        )
-        count += 2
         check_guards(
             (
                 projection_storage,
@@ -234,17 +211,6 @@ def run(args):
                 torch.float32,
             ),
         )
-        fused, triplet = op.stats_post(nx, nr, nf, ns, nb)
-        check_coeff(triplet, oracle)
-        check_coeff(triplet, oracle32)
-        check_bf16(
-            fused,
-            post_reference(x, r, oracle.post, oracle.comb),
-            max(1.0, amplitude),
-            fp32=post_reference(
-                x, r, triplet.post.cpu(), triplet.comb.cpu(), torch.float32
-            ),
-        )
         count += 1
     # V4.1 lag: current pre must not replace the preceding connection's pre.
     r, fn, scale, base, previous, weight, x = data(1, generator)
@@ -304,16 +270,8 @@ def run(args):
 
     def chain():
         result = op.pre(nr, nf, ns, nb, nw, np, workspace=workspace, out=output)
-        op.post_combine(
-            nx,
-            nr,
-            result.triplet.pre,
-            result.triplet.post,
-            result.triplet.comb,
-            nw,
-            updated=updated,
-            out=head,
-        )
+        op.post(nx, nr, result.triplet.post, result.triplet.comb, out=updated)
+        op.head(updated, result.triplet.pre, nw, out=head)
 
     with torch.npu.stream(stream):
         for _ in range(3):
@@ -396,11 +354,13 @@ def run(args):
         pointers = [v.data_ptr() for v in tensors]
         stream.wait_stream(torch.npu.current_stream())
         with torch.npu.stream(stream):
-            op.stats_post(gx, gr, gf, gs, gb, workspace=gw, out=gu)
+            op.stats(gr, gf, gs, gb, workspace=gw)
+            op.post(gx, gr, gw.triplet.post, gw.triplet.comb, out=gu)
         stream.synchronize()
         mixed_graph = torch.npu.NPUGraph()
         with torch.npu.graph(mixed_graph, stream=stream):
-            op.stats_post(gx, gr, gf, gs, gb, workspace=gw, out=gu)
+            op.stats(gr, gf, gs, gb, workspace=gw)
+            op.post(gx, gr, gw.triplet.post, gw.triplet.comb, out=gu)
         for amplitude in (0.0, 1e-8, 1.0, 1e4):
             values = data(gm, generator, amplitude)
             if amplitude == 1.0:
@@ -516,32 +476,9 @@ def run(args):
     rejects(lambda: op.stats(nr1, nf, ns, nb, workspace=bad))
     rejects(lambda: op.stats(nr, nf.bfloat16(), ns, nb))
     rejects(lambda: op.head(nr, None, nw))
-    rejects(
-        lambda: op.post_combine(
-            nx,
-            nr,
-            workspace.triplet.pre,
-            workspace.triplet.post,
-            workspace.triplet.comb,
-            nw,
-            updated=nr,
-        )
-    )
-    rejects(
-        lambda: op.post_combine(
-            nx,
-            nr,
-            workspace.triplet.pre,
-            workspace.triplet.post,
-            workspace.triplet.comb,
-            nw,
-            out=nx,
-        )
-    )
-    rejects(lambda: op.stats_post(nx, nr, nf, ns, nb, out=nr))
-    rejects(lambda: op.stats_post(nx.float(), nr, nf, ns, nb))
-    count += 9
+    count += 5
     count += state_graph()
+    count += mega_tests()
     print(f"PASS {count} mHC cases; largest BF16 relative L2={largest_relative:.3g}")
 
 
@@ -639,6 +576,253 @@ def state_graph():
     print(f"PASS {count} direct mHC state Graph cases", flush=True)
     return count
 
+
+
+def mega_tests():
+    """Fused mega-mHC across all 6 split-K / Mode B2 regimes, extremes, lag chain and Graph replay."""
+    torch.npu.set_device(0)
+    torch.set_num_threads(1)
+    op = MHC()
+    rng = torch.Generator().manual_seed(4141799)
+    count = 0
+
+    # 1. All boundary shapes covering kSplits=20 (<=16), 10 (17..32), 5 BM=16 (33..64),
+    #    5 BM=32 (65..384), Mode B2 BM=32 (385..640, >1280) and BM=64 (641..1280), with canaries.
+    for m in (
+        0,
+        1,
+        6,
+        8,
+        9,
+        16,
+        17,
+        24,
+        32,
+        33,
+        48,
+        64,
+        65,
+        96,
+        128,
+        192,
+        256,
+        384,
+        385,
+        512,
+        640,
+        641,
+        1024,
+        1280,
+        1281,
+        2048,
+    ):
+        print(f"mHC mega M={m}", flush=True)
+        r, fn, scale, base, pre, weight, x = data(m, rng)
+        post = torch.rand((m, 4), generator=rng)
+        comb = torch.softmax(torch.randn((m, 4, 4), generator=rng), dim=-1)
+        nr, nf, ns, nb, npre, nw, nx, npost, ncomb = [
+            v.npu() for v in (r, fn, scale, base, pre, weight, x, post, comb)
+        ]
+        upd, upd_s = guarded((m, 4, 5120), torch.bfloat16)
+        out, out_s = guarded((m, 5120), torch.bfloat16)
+        n_pre, np_s = guarded((m, 4), torch.float32)
+        n_post, nq_s = guarded((m, 4), torch.float32)
+        n_comb, nc_s = guarded((m, 4, 4), torch.float32)
+        trip = Triplet(n_pre, n_post, n_comb)
+
+        res = op.mega(
+            nx, nr, npre, npost, ncomb, nw, nf, ns, nb, updated=upd, out=out, triplet=trip
+        )
+        assert res.updated.data_ptr() == upd.data_ptr()
+        assert res.output.data_ptr() == out.data_ptr()
+        check_guards((upd_s, out_s, np_s, nq_s, nc_s))
+        if m > 0:
+            upd_cpu = upd.cpu()
+            check_bf16(
+                upd_cpu,
+                post_reference(x, r, post, comb),
+                fp32=post_reference(x, r, post, comb, torch.float32),
+            )
+            check_combine(out, upd_cpu, pre, weight)
+            check_coeff(trip, stats_reference(upd_cpu, fn, scale, base))
+            check_coeff(trip, stats_reference(upd_cpu, fn, scale, base, torch.float32))
+        count += 1
+
+    # 2. Directed zero, tiny, large, and saturated inputs across every dispatch regime.
+    for m in (6, 24, 65, 512, 641):
+        for amplitude, saturated in (
+            (0.0, False),
+            (1e-8, False),
+            (1e4, False),
+            (1.0, True),
+        ):
+            r, fn, scale, base, pre, weight, x = data(m, rng, amplitude)
+            post = torch.rand((m, 4), generator=rng)
+            comb = torch.softmax(torch.randn((m, 4, 4), generator=rng), dim=-1)
+            if saturated:
+                base[:8] = torch.tensor(
+                    [-1000.0, 1000.0, -80.0, 80.0, -1000.0, 1000.0, -80.0, 80.0]
+                )
+                base[8:] = torch.tensor([1000.0, -1000.0, -1000.0, -1000.0] * 4)
+            res = op.mega(
+                *(v.npu() for v in (x, r, pre, post, comb, weight, fn, scale, base))
+            )
+            upd_cpu = res.updated.cpu()
+            check_bf16(
+                upd_cpu,
+                post_reference(x, r, post, comb),
+                max(1.0, amplitude),
+                fp32=post_reference(x, r, post, comb, torch.float32),
+            )
+            check_combine(res.output, upd_cpu, pre, weight)
+            check_coeff(res.triplet, stats_reference(upd_cpu, fn, scale, base))
+            check_coeff(
+                res.triplet, stats_reference(upd_cpu, fn, scale, base, torch.float32)
+            )
+            count += 1
+
+    # 3. Two-layer V4.1 lagged chain: layer 1 mega feeds updated + next_triplet into layer 2 mega.
+    r0, fn1, sc1, b1, pre0, w1, x0 = data(48, rng)
+    _, fn2, sc2, b2, _, w2, x1 = data(48, rng)
+    post0 = torch.rand((48, 4), generator=rng)
+    comb0 = torch.softmax(torch.randn((48, 4, 4), generator=rng), dim=-1)
+    r1_res = op.mega(
+        *(v.npu() for v in (x0, r0, pre0, post0, comb0, w1, fn1, sc1, b1))
+    )
+    r2_res = op.mega(
+        x1.npu(),
+        r1_res.updated,
+        r1_res.triplet.pre,
+        r1_res.triplet.post,
+        r1_res.triplet.comb,
+        w2.npu(),
+        fn2.npu(),
+        sc2.npu(),
+        b2.npu(),
+    )
+    u1_cpu = r1_res.updated.cpu()
+    t1_cpu = Triplet(*(v.cpu() for v in r1_res.triplet))
+    u2_cpu = r2_res.updated.cpu()
+    check_bf16(u2_cpu, post_reference(x1, u1_cpu, t1_cpu.post, t1_cpu.comb))
+    check_combine(r2_res.output, u2_cpu, t1_cpu.pre, w2)
+    check_coeff(r2_res.triplet, stats_reference(u2_cpu, fn2, sc2, b2))
+    count += 1
+
+    # 4. Large prefill (M=8192): full-output finiteness + 129-row independent oracle check.
+    lm = 8192
+    print(f"mHC mega large prefill M={lm}", flush=True)
+    r = torch.randn((lm, 4, 5120), generator=rng).bfloat16()
+    x = torch.randn((lm, 5120), generator=rng).bfloat16()
+    pre = torch.rand((lm, 4), generator=rng)
+    post = torch.rand((lm, 4), generator=rng)
+    comb = torch.softmax(torch.randn((lm, 4, 4), generator=rng), dim=-1)
+    _, fn, scale, base, _, weight, _ = data(1, rng)
+    lres = op.mega(
+        *(v.npu() for v in (x, r, pre, post, comb, weight, fn, scale, base))
+    )
+    assert torch.isfinite(lres.updated).all()
+    assert torch.isfinite(lres.output).all()
+    assert all(torch.isfinite(v).all() for v in lres.triplet)
+    idx = torch.linspace(0, lm - 1, 129).long()
+    u_sub = lres.updated.cpu()[idx]
+    check_bf16(u_sub, post_reference(x[idx], r[idx], post[idx], comb[idx]))
+    check_combine(lres.output.cpu()[idx], u_sub, pre[idx], weight)
+    check_coeff(
+        Triplet(*(v.cpu()[idx] for v in lres.triplet)),
+        stats_reference(u_sub, fn, scale, base),
+    )
+    del lres, r, x
+    count += 1
+
+    # 5. Non-default stream NPU Graph capture & replay with all inputs mutated across all regimes.
+    stream = torch.npu.Stream()
+    for gm in (6, 24, 48, 128, 512, 1024):
+        print(f"mHC mega Graph M={gm}", flush=True)
+        r, fn, scale, base, pre, weight, x = data(gm, rng)
+        post = torch.rand((gm, 4), generator=rng)
+        comb = torch.softmax(torch.randn((gm, 4, 4), generator=rng), dim=-1)
+        inputs = [
+            v.npu() for v in (x, r, pre, post, comb, weight, fn, scale, base)
+        ]
+        gx, gr, gpre, gpost, gcomb, gw, gfn, gsc, gb = inputs
+        gupd = torch.empty_like(gr)
+        gout = torch.empty_like(gx)
+        gtrip = Triplet(
+            torch.empty_like(gpre), torch.empty_like(gpost), torch.empty_like(gcomb)
+        )
+        tracked = (*inputs, gupd, gout, *gtrip)
+        pointers = [t.data_ptr() for t in tracked]
+        stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(stream):
+            op.mega(
+                gx, gr, gpre, gpost, gcomb, gw, gfn, gsc, gb,
+                updated=gupd, out=gout, triplet=gtrip,
+            )
+        stream.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            op.mega(
+                gx, gr, gpre, gpost, gcomb, gw, gfn, gsc, gb,
+                updated=gupd, out=gout, triplet=gtrip,
+            )
+        for _ in range(2):
+            nr, nfn, nsc, nb, npre, nw, nx = data(gm, rng)
+            npost = torch.rand((gm, 4), generator=rng)
+            ncomb = torch.softmax(torch.randn((gm, 4, 4), generator=rng), dim=-1)
+            with torch.npu.stream(stream):
+                for dst, src in zip(
+                    inputs, (nx, nr, npre, npost, ncomb, nw, nfn, nsc, nb)
+                ):
+                    dst.copy_(src)
+                graph.replay()
+            stream.synchronize()
+            u_cpu = gupd.cpu()
+            check_bf16(
+                u_cpu,
+                post_reference(nx, nr, npost, ncomb),
+                fp32=post_reference(nx, nr, npost, ncomb, torch.float32),
+            )
+            check_combine(gout, u_cpu, npre, nw)
+            check_coeff(gtrip, stats_reference(u_cpu, nfn, nsc, nb))
+            assert pointers == [t.data_ptr() for t in tracked]
+            count += 1
+        del graph
+
+    # 6. Forbidden alias and shape/dtype rejections.
+    def rejects(call):
+        try:
+            call()
+        except (ValueError, RuntimeError):
+            return
+        raise AssertionError("invalid mega call was accepted")
+
+    r, fn, scale, base, pre, weight, x = [v.npu() for v in data(6, rng)]
+    post = torch.rand((6, 4), device="npu")
+    comb = torch.softmax(torch.randn((6, 4, 4), device="npu"), dim=-1)
+    rejects(lambda: op.mega(x, r, pre, post, comb, weight, fn, scale, base, updated=r))
+    rejects(lambda: op.mega(x, r, pre, post, comb, weight, fn, scale, base, out=x))
+    rejects(
+        lambda: op.mega(
+            x, r, pre, post, comb, weight, fn, scale, base,
+            triplet=Triplet(pre, torch.empty_like(post), torch.empty_like(comb)),
+        )
+    )
+    rejects(
+        lambda: op.mega(
+            x[:, :2560].contiguous(),
+            r[:, :, :2560].contiguous(),
+            pre,
+            post,
+            comb,
+            weight[:2560].contiguous(),
+            fn[:, :10240].contiguous(),
+            scale,
+            base,
+        )
+    )
+    count += 4
+    print(f"PASS {count} fused mega-mHC cases", flush=True)
+    return count
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

@@ -425,10 +425,5 @@ __aicore__ inline void compute_statistics(GM_ADDR projection, GM_ADDR squares, G
                                  (b * b - b) * uint32_t(sizeof(float)));
         native_device::pipe_fence<PIPE_MTE3, PIPE_V, VectorEvents::stored>();
     }
-#if defined(MHC_STATS_POST)
-    // The fused post stage reads matrix/gate directly from this disjoint
-    // resident arena. Publish only the Vector -> Scalar dependency.
-    native_device::pipe_fence<PIPE_V, PIPE_S, VectorEvents::scalar_read>();
-#endif
 }
 } // namespace mhc

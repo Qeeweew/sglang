@@ -74,25 +74,15 @@ def run():
         ws.square_sum[:, computed_rows:].fill_(float("nan"))
         out = torch.empty_like(x)
         updated = torch.empty_like(r)
-        fused_updated = torch.empty_like(r)
         packed = torch.full((m, 5 * h), 17, dtype=torch.bfloat16, device="npu")
         stream = torch.npu.Stream()
         stream.wait_stream(torch.npu.current_stream())
 
         def invoke():
             op.stats(r, fn, scale, base, workspace=ws)
-            op.post_combine(
-                x,
-                r,
-                pre,
-                ws.triplet.post,
-                ws.triplet.comb,
-                weight,
-                updated=updated,
-                out=out,
-            )
+            op.post(x, r, ws.triplet.post, ws.triplet.comb, out=updated)
+            op.combine(updated, pre, weight, out=out)
             op.mean_packed(r, packed, 3)
-            op.stats_post(x, r, fn, scale, base, workspace=ws, out=fused_updated)
 
         with torch.npu.stream(stream):
             invoke()
@@ -110,7 +100,6 @@ def run():
                 *ws.triplet,
                 out,
                 updated,
-                fused_updated,
                 packed,
             )
         ]
@@ -129,7 +118,6 @@ def run():
                 *ws.triplet,
                 out,
                 updated,
-                fused_updated,
             ):
                 target.fill_(float("nan"))
             packed.fill_(17)
@@ -144,10 +132,6 @@ def run():
                 post_reference(cx, cr, ws.triplet.post.cpu(), ws.triplet.comb.cpu()),
             )
             check_combine(out, updated.cpu(), cp, cw)
-            check_bf16(
-                fused_updated,
-                post_reference(cx, cr, ws.triplet.post.cpu(), ws.triplet.comb.cpu()),
-            )
             check_bf16(packed[:, 3 * h : 4 * h], cr.double().mean(1).bfloat16())
             assert bool((packed[:, : 3 * h].cpu() == 17).all()) and bool(
                 (packed[:, 4 * h :].cpu() == 17).all()
@@ -161,8 +145,7 @@ def run():
                     *ws.triplet,
                     out,
                     updated,
-                    fused_updated,
-                    packed,
+                        packed,
                 )
             ]
             assert (

@@ -47,7 +47,7 @@ struct StateParams {
 struct StatsParams {
     uint64_t rows, padded_rows;
     uint32_t branches, hidden_width, projection_columns, projection_stride;
-    uint32_t splits, tile_rows, post_tile_columns, post_column_tiles;
+    uint32_t splits, tile_rows;
     float inverse_input_width, epsilon;
 };
 struct ProjectParams {
@@ -189,17 +189,6 @@ inline uint32_t post_tile(uint64_t rows, uint32_t b, uint32_t h, uint32_t cores,
             t = parallel;
     }
     return t;
-}
-inline uint32_t stats_post_tile(uint64_t rows, uint32_t branches, uint32_t width, uint32_t cores) {
-    uint32_t tile = post_tile(rows, branches, width, cores, false);
-    const uint32_t minimum = round_up((width + branches - 1) / branches, kRepeatFloats);
-    if (tile < minimum)
-        tile = minimum;
-    constexpr StatsLayout statistics;
-    constexpr uint32_t arena = round_up(statistics.bytes, kVectorRepeatBytes);
-    while (arena + PostLayout(branches, width, tile).bytes > arch2201::kUbBytes)
-        tile -= kRepeatFloats;
-    return tile;
 }
 inline ProjectParams project_plan(uint64_t rows, uint32_t branches, uint32_t width,
                                   uint32_t cube_cores, uint32_t vector_cores) {

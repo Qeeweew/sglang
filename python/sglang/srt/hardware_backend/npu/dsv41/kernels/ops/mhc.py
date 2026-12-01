@@ -44,6 +44,12 @@ class PreResult(NamedTuple):
     triplet: Triplet
 
 
+class MegaResult(NamedTuple):
+    updated: torch.Tensor
+    output: torch.Tensor
+    triplet: Triplet
+
+
 def _residual(value):
     if (
         not isinstance(value, torch.Tensor)
@@ -84,12 +90,11 @@ class MHC:
         self.vector_project_kernel = self._project_vector
         self.combine_kernel = self._combine_call
         self.post_kernel = self._post_call
-        self.post_combine_kernel = self._post_combine_call
         self.collapse_kernel = self._collapse_call
         self.mean_kernel = self._mean_call
         self.stats_kernel = self._stats_call
         self.batched_stats_kernel = self._stats_call
-        self.stats_post_kernel = self._stats_post_call
+        self.mega_kernel = self._mega_call
         self._prepared = set()
 
     def _call(self, operation, *args):
@@ -103,9 +108,9 @@ class MHC:
         # neither changes the device code or its physical output stride.
         if operation == "mhc_stats":
             geometry = geometry[:-1]
-        elif operation == "mhc_stats_post":
-            geometry = geometry[:7] + geometry[8:]
         elif operation == "mhc_mean":
+            geometry = geometry[:-1]
+        elif operation == "mhc_mega":
             geometry = geometry[:-1]
         key = (operation, geometry)
         if key not in self._prepared:
@@ -211,51 +216,42 @@ class MHC:
     def _mean_call(self, *, Residual, Packed, Column):
         self._call("mhc_mean", Residual, Packed, Column)
 
-    def _stats_post_call(
-        self, *, Projection, SquareSum, Scale, Base, X, Residual, Pre, Post, Comb, Out
-    ):
-        if X.shape[0] <= _BLOCK_ELEMENTS:
-            self._call(
-                "mhc_stats_post",
-                Projection,
-                SquareSum,
-                Scale,
-                Base,
-                Pre,
-                Post,
-                Comb,
-                self.rms_eps,
-                X,
-                Residual,
-                Out,
-            )
-        else:
-            self._stats_call(
-                Projection=Projection,
-                SquareSum=SquareSum,
-                Scale=Scale,
-                Base=Base,
-                Pre=Pre,
-                Post=Post,
-                Comb=Comb,
-                HiddenWidth=Residual.shape[2],
-            )
-            self._call("mhc_post", X, Residual, Post, Comb, Out)
-
-    def _post_combine_call(
-        self, *, X, Residual, Pre, Post, Comb, NormWeight, Updated, Out
+    def _mega_call(
+        self,
+        *,
+        X,
+        Residual,
+        Pre,
+        Post,
+        Comb,
+        NormWeight,
+        Fn,
+        Scale,
+        Base,
+        Updated,
+        Out,
+        NextPre,
+        NextPost,
+        NextComb,
     ):
         b = Residual.shape[1]
         self._call(
-            "mhc_post_combine",
+            "mhc_mega",
             X,
             Residual,
             Pre,
             Post,
             Comb.view(-1, b, b),
             NormWeight,
+            Fn,
+            Scale,
+            Base,
             Updated,
             Out,
+            NextPre,
+            NextPost,
+            NextComb,
+            self.rms_eps,
         )
 
     def _stats_workspace(self, residual, fn, scale, base, workspace):
@@ -312,34 +308,6 @@ class MHC:
                 HiddenWidth=residual.shape[2],
             )
         return triplet
-
-    def stats_post(self, x, residual, fn, scale, base, *, workspace=None, out=None):
-        projection, triplet, squares = self._stats_workspace(
-            residual, fn, scale, base, workspace
-        )
-        m, device = _residual(residual)
-        b, h = residual.shape[1:]
-        check_tensor(x, torch.bfloat16, (m, h), device, "x")
-        out = torch.empty_like(residual) if out is None else out
-        check_tensor(out, torch.bfloat16, (m, b, h), device, "out")
-        require_disjoint(
-            (projection, squares, *triplet, out), (x, residual, fn, scale, base)
-        )
-        if m:
-            self._project(residual, fn, projection, squares)
-            self.stats_post_kernel(
-                Projection=projection,
-                SquareSum=squares,
-                Scale=scale,
-                Base=base,
-                X=x,
-                Residual=residual,
-                Pre=triplet.pre,
-                Post=triplet.post,
-                Comb=triplet.comb,
-                Out=out,
-            )
-        return out, triplet
 
     def combine(self, residual, previous_pre, norm_weight, *, out=None):
         m, device = _residual(residual)
@@ -405,36 +373,75 @@ class MHC:
             raise ValueError("head requires the last connection's pre")
         return self.combine(residual, last_pre, norm_weight, out=out)
 
-    def post_combine(
-        self, x, residual, pre, post, comb, norm_weight, *, updated=None, out=None
+    def mega(
+        self,
+        x,
+        residual,
+        pre,
+        post,
+        comb,
+        norm_weight,
+        fn,
+        scale,
+        base,
+        *,
+        updated=None,
+        out=None,
+        triplet=None,
     ):
         m, device = _residual(residual)
         b, h = residual.shape[1:]
+        if (b, h) != (V41.mhc_streams, V41.hidden):
+            raise ValueError(
+                f"mhc_mega requires B={V41.mhc_streams}, H={V41.hidden}; got B={b}, H={h}"
+            )
+        cols = b * (b + 2)
         for value, dtype, shape, name in (
             (x, torch.bfloat16, (m, h), "x"),
             (pre, torch.float32, (m, b), "pre"),
             (post, torch.float32, (m, b), "post"),
             (comb, torch.float32, (m, b, b), "comb"),
             (norm_weight, torch.float32, (h,), "norm_weight"),
+            (fn, torch.float32, (cols, b * h), "fn"),
+            (scale, torch.float32, (3,), "scale"),
+            (base, torch.float32, (cols,), "base"),
         ):
             check_tensor(value, dtype, shape, device, name)
         updated = torch.empty_like(residual) if updated is None else updated
         out = x.new_empty((m, h)) if out is None else out
+        if triplet is None:
+            triplet = Triplet(
+                torch.empty((m, b), dtype=torch.float32, device=device),
+                torch.empty((m, b), dtype=torch.float32, device=device),
+                torch.empty((m, b, b), dtype=torch.float32, device=device),
+            )
         check_tensor(updated, torch.bfloat16, (m, b, h), device, "updated")
         check_tensor(out, torch.bfloat16, (m, h), device, "out")
-        require_disjoint((updated, out), (x, residual, pre, post, comb, norm_weight))
+        check_tensor(triplet.pre, torch.float32, (m, b), device, "next_pre")
+        check_tensor(triplet.post, torch.float32, (m, b), device, "next_post")
+        check_tensor(triplet.comb, torch.float32, (m, b, b), device, "next_comb")
+        require_disjoint(
+            (updated, out, *triplet),
+            (x, residual, pre, post, comb, norm_weight, fn, scale, base),
+        )
         if m:
-            self.post_combine_kernel(
+            self.mega_kernel(
                 X=x,
                 Residual=residual,
                 Pre=pre,
                 Post=post,
                 Comb=comb,
                 NormWeight=norm_weight,
+                Fn=fn,
+                Scale=scale,
+                Base=base,
                 Updated=updated,
                 Out=out,
+                NextPre=triplet.pre,
+                NextPost=triplet.post,
+                NextComb=triplet.comb,
             )
-        return updated, out
+        return MegaResult(updated, out, triplet)
 
     def mean_packed(self, residual, packed, column):
         m, device = _residual(residual)

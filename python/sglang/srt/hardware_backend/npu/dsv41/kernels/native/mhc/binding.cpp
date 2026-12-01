@@ -1,6 +1,7 @@
 #include "launch.h"
 #include "torch.h"
 #include "jit.h"
+#include "l2_bypass.h"
 #include "workspace.h"
 namespace native_host {
 namespace {
@@ -123,8 +124,6 @@ StatsParams stats_check(const at::Tensor &p, const at::Tensor &s, const at::Tens
             stride,
             u32(p.size(0)),
             r,
-            0,
-            0,
             1.0f / (b * width),
             f32(epsilon)};
 }
@@ -138,37 +137,8 @@ void stats(const at::Tensor &p, const at::Tensor &s, const at::Tensor &scale,
     auto stream = c10_npu::getCurrentNPUStream(p.get_device());
     for (auto &t : {p, s, scale, base, pre, post, comb})
         track(t, stream);
-    dsv41_mhc_stats_launch(stream.stream(),
-                           u32(core_count(p.get_device())), ptr(p),
-                           ptr(s), ptr(scale), ptr(base), ptr(pre), ptr(post), ptr(comb), nullptr,
-                           nullptr, nullptr, parameters, false);
-}
-void stats_post(const at::Tensor &p, const at::Tensor &s, const at::Tensor &scale,
-                const at::Tensor &base, const at::Tensor &pre, const at::Tensor &post,
-                const at::Tensor &comb, double epsilon, const at::Tensor &x, const at::Tensor &r,
-                const at::Tensor &out) {
-    const auto shape = residual(r);
-    auto parameters = stats_check(p, s, scale, base, pre, post, comb, shape.width, epsilon);
-    TORCH_CHECK_VALUE(parameters.rows == uint64_t(shape.rows) &&
-                          parameters.branches == shape.branches,
-                      "mHC stats/post rows differ");
-    check(x, at::kBFloat16, r.device(), {shape.rows, shape.width});
-    check(out, at::kBFloat16, r.device(), r.sizes());
-    disjoint({pre, post, comb, out}, {p, s, scale, base, x, r});
-    if (!shape.rows)
-        return;
-    parameters.post_tile_columns =
-        stats_post_tile(shape.rows, shape.branches, shape.width, u32(core_count(r.get_device())));
-    parameters.post_column_tiles =
-        (shape.width + parameters.post_tile_columns - 1) / parameters.post_tile_columns;
-    c10_npu::NPUGuard guard(r.device());
-    auto stream = c10_npu::getCurrentNPUStream(r.get_device());
-    for (auto &t : {p, s, scale, base, pre, post, comb, x, r, out})
-        track(t, stream);
-    dsv41_mhc_stats_launch(stream.stream(),
-                           u32(core_count(r.get_device())),
-                           ptr(p), ptr(s), ptr(scale), ptr(base), ptr(pre), ptr(post), ptr(comb),
-                           ptr(x), ptr(r), ptr(out), parameters, true);
+    dsv41_mhc_stats_launch(stream.stream(), u32(core_count(p.get_device())), ptr(p), ptr(s),
+                           ptr(scale), ptr(base), ptr(pre), ptr(post), ptr(comb), parameters);
 }
 void combine(const at::Tensor &r, const at::Tensor &pre, const std::optional<at::Tensor> &weight,
              const at::Tensor &out, bool initial) {
@@ -214,37 +184,60 @@ void post_call(const at::Tensor &x, const at::Tensor &r, const at::Tensor &post,
     auto stream = c10_npu::getCurrentNPUStream(r.get_device());
     for (auto &t : {x, r, post, comb, out})
         track(t, stream);
-    dsv41_mhc_post_launch(
-        stream.stream(),
-        u32(core_count(r.get_device())),
-        ptr(x), ptr(r), nullptr, ptr(post), ptr(comb), nullptr, ptr(out), nullptr, parameters,
-        false);
+    dsv41_mhc_post_launch(stream.stream(), u32(core_count(r.get_device())), ptr(x), ptr(r),
+                          ptr(post), ptr(comb), ptr(out), parameters);
 }
-void post_combine(const at::Tensor &x, const at::Tensor &r, const at::Tensor &pre,
-                  const at::Tensor &post, const at::Tensor &comb, const at::Tensor &weight,
-                  const at::Tensor &updated, const at::Tensor &out) {
+void mega(const at::Tensor &x, const at::Tensor &r, const at::Tensor &pre,
+          const at::Tensor &post, const at::Tensor &comb, const at::Tensor &weight,
+          const at::Tensor &fn, const at::Tensor &scale, const at::Tensor &base,
+          const at::Tensor &updated, const at::Tensor &out, const at::Tensor &next_pre,
+          const at::Tensor &next_post, const at::Tensor &next_comb, double epsilon) {
     const auto s = residual(r);
+    TORCH_CHECK_VALUE(s.branches == kMegaBranches && s.width == kMegaWidth,
+                      "mhc_mega requires B=4, H=5120");
     auto device = r.device();
     check(x, at::kBFloat16, device, {s.rows, s.width});
     check(pre, at::kFloat, device, {s.rows, s.branches});
     check(post, at::kFloat, device, {s.rows, s.branches});
     check(comb, at::kFloat, device, {s.rows, s.branches, s.branches});
     check(weight, at::kFloat, device, {s.width});
+    check(fn, at::kFloat, device, {kMegaProjCols, kMegaInputWidth});
+    check(scale, at::kFloat, device, {3});
+    check(base, at::kFloat, device, {kMegaProjCols});
     check(updated, at::kBFloat16, device, r.sizes());
     check(out, at::kBFloat16, device, {s.rows, s.width});
-    disjoint({updated, out}, {x, r, pre, post, comb, weight});
+    check(next_pre, at::kFloat, device, {s.rows, s.branches});
+    check(next_post, at::kFloat, device, {s.rows, s.branches});
+    check(next_comb, at::kFloat, device, {s.rows, s.branches, s.branches});
+    TORCH_CHECK_VALUE(std::isfinite(epsilon) && epsilon > 0,
+                      "mHC epsilon must be positive and finite");
+    disjoint({updated, out, next_pre, next_post, next_comb},
+             {x, r, pre, post, comb, weight, fn, scale, base});
     if (!s.rows)
         return;
-    auto parameters =
-        state(s, post_tile(s.rows, s.branches, s.width, u32(core_count(r.get_device())), true));
+    const int dev_idx = r.get_device();
+    const auto plan =
+        mega_plan(uint64_t(s.rows), u32(core_count(dev_idx, true)), u32(core_count(dev_idx)),
+                  f32(epsilon));
     c10_npu::NPUGuard guard(device);
-    auto stream = c10_npu::getCurrentNPUStream(r.get_device());
-    for (auto &t : {x, r, pre, post, comb, weight, updated, out})
+    auto stream = c10_npu::getCurrentNPUStream(dev_idx);
+    const auto acl_stream = stream.stream();
+    const LaunchWorkspace ws(std::nullopt, mega_workspace_bytes(plan), acl_stream);
+    for (auto &t : {x, r, pre, post, comb, weight, fn, scale, base, updated, out, next_pre,
+                    next_post, next_comb})
         track(t, stream);
-    dsv41_mhc_post_launch(stream.stream(),
-                          u32(core_count(r.get_device())), ptr(x),
-                          ptr(r), ptr(pre), ptr(post), ptr(comb), ptr(weight), ptr(updated),
-                          ptr(out), parameters, true);
+    const uint64_t updated_bytes = uint64_t(s.rows) * kMegaInputWidth * kBf16Bytes;
+    const uint64_t stream_alias =
+        (plan.splits == 1 || updated_bytes >= arch2201::kOutputBypassBytes)
+            ? l2_bypass_alias(dev_idx)
+            : 0;
+    auto *x_ptr = reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(ptr(x)) + stream_alias);
+    auto *r_ptr = reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(ptr(r)) + stream_alias);
+    auto *updated_ptr =
+        reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(ptr(updated)) + stream_alias);
+    dsv41_mhc_mega_launch(acl_stream, x_ptr, r_ptr, ptr(pre), ptr(post), ptr(comb), ptr(weight),
+                          ptr(fn), ptr(scale), ptr(base), updated_ptr, ptr(out), ptr(next_pre),
+                          ptr(next_post), ptr(next_comb), ws.data(), plan);
 }
 void mean(const at::Tensor &r, const at::Tensor &out, int64_t column) {
     const auto s = residual(r);
@@ -295,9 +288,7 @@ void precompile(const std::string &stage, int64_t rows, int64_t branches, int64_
         dsv41_mhc_project_launch(nullptr, vector ? selected.vector_groups : selected.cube_groups,
                                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, selected,
                                  vector);
-    } else if (stage == "stats" || stage == "stats_post") {
-        const bool fused = stage == "stats_post";
-        const uint32_t tile = fused ? stats_post_tile(rows, branches, width, workers) : 0;
+    } else if (stage == "stats") {
         StatsParams selected{uint64_t(rows),
                              project_plan.padded_rows,
                              u32(branches),
@@ -306,13 +297,10 @@ void precompile(const std::string &stage, int64_t rows, int64_t branches, int64_
                              project_plan.projection_stride,
                              project_plan.splits,
                              rows >= kCubeRowCapacity ? kStatsRowCapacity : 1,
-                             tile,
-                             tile ? (u32(width) + tile - 1) / tile : 0,
                              1.0f / (branches * width),
                              1e-20f};
-        dsv41_mhc_stats_launch(nullptr, workers, nullptr, nullptr,
-                               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                               nullptr, selected, fused);
+        dsv41_mhc_stats_launch(nullptr, workers, nullptr, nullptr, nullptr, nullptr, nullptr,
+                               nullptr, nullptr, selected);
     } else if (stage == "combine" || stage == "collapse") {
         const bool collapse = stage == "collapse";
         uint32_t tile = combine_tile(branches, width);
@@ -327,12 +315,18 @@ void precompile(const std::string &stage, int64_t rows, int64_t branches, int64_
         dsv41_mhc_combine_launch(nullptr, workers, nullptr, nullptr,
                                  nullptr, nullptr, selected, collapse ? false : initial,
                                  collapse ? false : normalize);
-    } else if (stage == "post" || stage == "post_combine") {
-        const bool fused = stage == "post_combine";
-        const auto selected = state(shape, post_tile(rows, branches, width, workers, fused));
-        dsv41_mhc_post_launch(nullptr, workers, nullptr, nullptr,
-                              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, selected,
-                              fused);
+    } else if (stage == "post") {
+        const auto selected = state(shape, post_tile(rows, branches, width, workers, false));
+        dsv41_mhc_post_launch(nullptr, workers, nullptr, nullptr, nullptr, nullptr, nullptr,
+                              selected);
+    } else if (stage == "mega") {
+        TORCH_CHECK_VALUE(branches == kMegaBranches && width == kMegaWidth,
+                          "mhc_mega precompile requires B=4, H=5120");
+        const auto selected = mega_plan(uint64_t(rows), u32(core_count(device, true)), workers,
+                                        1e-20f);
+        dsv41_mhc_mega_launch(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                              nullptr, nullptr, selected);
     } else {
         TORCH_CHECK_VALUE(stage == "mean" && output_columns > 0 && output_columns <= UINT32_MAX,
                           "supply an actual mHC stage and positive packed output columns");
@@ -373,21 +367,6 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
               native_jit::PrepareOnlyScope scope;
               stats(p, s, scale, base, pre, post, comb, width, epsilon);
           });
-    m.def("mhc_stats_post(Tensor projection, Tensor squares, Tensor scale, Tensor base, Tensor(a!) "
-          "pre, Tensor(a!) post, Tensor(a!) comb, float epsilon, Tensor x, Tensor residual, "
-          "Tensor(a!) out) -> ()",
-          &stats_post);
-    m.def("prepare_mhc_stats_post(Tensor projection, Tensor squares, Tensor scale, Tensor base, "
-          "Tensor(a!) "
-          "pre, Tensor(a!) post, Tensor(a!) comb, float epsilon, Tensor x, Tensor residual, "
-          "Tensor(a!) out) -> ()",
-          [](const at::Tensor &p, const at::Tensor &s, const at::Tensor &scale,
-             const at::Tensor &base, const at::Tensor &pre, const at::Tensor &post,
-             const at::Tensor &comb, double epsilon, const at::Tensor &x, const at::Tensor &r,
-             const at::Tensor &out) {
-              native_jit::PrepareOnlyScope scope;
-              stats_post(p, s, scale, base, pre, post, comb, epsilon, x, r, out);
-          });
     m.def("mhc_combine(Tensor residual, Tensor pre, Tensor? weight, Tensor(a!) out, bool initial) "
           "-> ()",
           &combine);
@@ -408,18 +387,24 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
               native_jit::PrepareOnlyScope scope;
               post_call(x, r, post, comb, out);
           });
-    m.def("mhc_post_combine(Tensor x, Tensor residual, Tensor pre, Tensor post, Tensor comb, "
-          "Tensor weight, Tensor(a!) updated, Tensor(a!) out) -> ()",
-          &post_combine);
-    m.def(
-        "prepare_mhc_post_combine(Tensor x, Tensor residual, Tensor pre, Tensor post, Tensor comb, "
-        "Tensor weight, Tensor(a!) updated, Tensor(a!) out) -> ()",
-        [](const at::Tensor &x, const at::Tensor &r, const at::Tensor &pre, const at::Tensor &post,
-           const at::Tensor &comb, const at::Tensor &weight, const at::Tensor &updated,
-           const at::Tensor &out) {
-            native_jit::PrepareOnlyScope scope;
-            post_combine(x, r, pre, post, comb, weight, updated, out);
-        });
+    m.def("mhc_mega(Tensor x, Tensor residual, Tensor pre, Tensor post, Tensor comb, "
+          "Tensor weight, Tensor fn, Tensor scale, Tensor base, Tensor(a!) updated, Tensor(a!) "
+          "out, Tensor(a!) next_pre, Tensor(a!) next_post, Tensor(a!) next_comb, float epsilon) "
+          "-> ()",
+          &mega);
+    m.def("prepare_mhc_mega(Tensor x, Tensor residual, Tensor pre, Tensor post, Tensor comb, "
+          "Tensor weight, Tensor fn, Tensor scale, Tensor base, Tensor(a!) updated, Tensor(a!) "
+          "out, Tensor(a!) next_pre, Tensor(a!) next_post, Tensor(a!) next_comb, float epsilon) "
+          "-> ()",
+          [](const at::Tensor &x, const at::Tensor &r, const at::Tensor &pre,
+             const at::Tensor &post, const at::Tensor &comb, const at::Tensor &weight,
+             const at::Tensor &fn, const at::Tensor &scale, const at::Tensor &base,
+             const at::Tensor &updated, const at::Tensor &out, const at::Tensor &next_pre,
+             const at::Tensor &next_post, const at::Tensor &next_comb, double epsilon) {
+              native_jit::PrepareOnlyScope scope;
+              mega(x, r, pre, post, comb, weight, fn, scale, base, updated, out, next_pre,
+                   next_post, next_comb, epsilon);
+          });
     m.def("mhc_mean(Tensor residual, Tensor(a!) packed, int column) -> ()", &mean);
     m.def("prepare_mhc_mean(Tensor residual, Tensor(a!) packed, int column) -> ()",
           [](const at::Tensor &r, const at::Tensor &out, int64_t column) {

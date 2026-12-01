@@ -190,6 +190,17 @@ def adapt_post(original_post):
     return post
 
 
+def _can_mega(cfg, residual, next):
+    return (
+        _supported(cfg, residual)
+        and next is not None
+        and (next.hc is not None)
+        and next.hc.cfg.pre_from_prev
+        and next.norm_fusable
+        and residual.shape[0] > 0
+    )
+
+
 def adapt_post_fusion(original_post_fusion):
     if not enabled():
         return original_post_fusion
@@ -198,26 +209,25 @@ def adapt_post_fusion(original_post_fusion):
     def post_fusion(hc, y, residual, coefficients, next):
         from sglang.srt.models import deepseek_v4_mhc as mhc
 
-        if (
-            _supported(hc.cfg, residual)
-            and next is not None
-            and (next.hc is not None)
-            and next.hc.cfg.pre_from_prev
-            and next.norm_fusable
-            and (y.shape[0] >= 16)
-        ):
+        if _can_mega(hc.cfg, residual, next):
             _validate_config(hc.cfg)
             _validate_config(next.hc.cfg)
             pre, post_mix, comb = coefficients
-            updated, normalized = operator().post_combine(
+            next_hc = next.hc
+            updated, normalized, next_stats = operator().mega(
                 y.contiguous(),
                 residual.contiguous(),
                 pre.contiguous(),
                 post_mix.contiguous(),
                 comb.contiguous(),
                 _norm_weight(next.norm),
+                next_hc.fn,
+                next_hc.scale,
+                next_hc.base,
             )
-            return mhc.HcState(updated, pre, mhc.HcNormed(normalized))
+            return mhc.HcState(
+                updated, pre, mhc.HcNormed(normalized), tuple(next_stats)
+            )
         return original_post_fusion(hc, y, residual, coefficients, next)
 
     return post_fusion
@@ -349,17 +359,6 @@ def adapt_post_runner(original):
                 mhc.HcNormed(normalized) if normalized is not None else None,
             )
 
-        if (
-            _supported(hc.cfg, residual)
-            and isinstance(out, torch.Tensor)
-            and (precomputed is None)
-            and (0 < residual.shape[0] <= 10)
-        ):
-            _validate_config(hc.cfg)
-            updated, triplet = operator().stats_post(
-                out.contiguous(), residual.contiguous(), hc.fn, hc.scale, hc.base
-            )
-            return mhc.HcState(updated, triplet.pre)
         return original(
             hc,
             out,

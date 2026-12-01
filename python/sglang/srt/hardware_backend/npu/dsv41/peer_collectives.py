@@ -335,22 +335,34 @@ def try_draft_stage(stage, positions, hidden_states, batch, previous_pre):
         y = stage.self_attn(positions, x, batch)
     pre, post_mix, comb = mhc.mix_stats(stage.attn_hc, hidden_states, None)
     weight = _norm_weight(stage.post_attention_layernorm)
+    ffn_precomputed = None
     if isinstance(y, DeferredAttention):
         residual, normalized = post(y, hidden_states, pre, post_mix, comb, weight)
     else:
-        residual, normalized = operator().post_combine(
-            y, hidden_states, pre, post_mix, comb, weight
+        residual, normalized, ffn_precomputed = operator().mega(
+            y.contiguous(),
+            hidden_states.contiguous(),
+            pre.contiguous(),
+            post_mix.contiguous(),
+            comb.contiguous(),
+            weight,
+            stage.ffn_hc.fn,
+            stage.ffn_hc.scale,
+            stage.ffn_hc.base,
         )
     from . import mhc as _dsv41_mhc
 
+    stats_residual = residual[:0] if ffn_precomputed is not None else residual
     with (
         get_forward().scoped(npu_defer_moe_post=True),
-        _dsv41_mhc.moe_stats_scope(stage.ffn_hc, residual) as _draft_stats_box,
+        _dsv41_mhc.moe_stats_scope(stage.ffn_hc, stats_residual) as _draft_stats_box,
     ):
         y = stage._run_moe_ffn_dp_sync(
             normalized, batch, input_ids=None, input_ids_global=None
         )
-    if _draft_stats_box is not None and _draft_stats_box[2] is not None:
+    if ffn_precomputed is not None:
+        pre, post_mix, comb = ffn_precomputed
+    elif _draft_stats_box is not None and _draft_stats_box[2] is not None:
         pre, post_mix, comb = _draft_stats_box[2]
     else:
         pre, post_mix, comb = mhc.mix_stats(stage.ffn_hc, residual, None)

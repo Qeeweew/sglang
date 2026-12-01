@@ -28,7 +28,6 @@ inline constexpr ProjectParams kProjectPlan{0,
                                             0};
 #elif defined(MHC_STATS_PLAN)
 inline constexpr uint32_t kStatsRows = MHC_TILE_ROWS;
-inline constexpr uint32_t kPostTile = MHC_COLUMN_TILE;
 inline constexpr StatsParams kStatsPlan{0,
                                         0,
                                         kBranches,
@@ -37,8 +36,6 @@ inline constexpr StatsParams kStatsPlan{0,
                                         kProjectionStride,
                                         MHC_SPLITS,
                                         kStatsRows,
-                                        kPostTile,
-                                        kPostTile ? (kWidth + kPostTile - 1) / kPostTile : 0,
                                         1.0f / kInputWidth,
                                         0};
 #else

@@ -10,12 +10,11 @@ enum class Flow : uint32_t {
     ProjectMixed,
     StatsScalar,
     StatsBlock,
-    StatsPost,
     Combine,
     Collapse,
     Mean,
     Post,
-    PostCombine
+    MegaMixed
 };
 using Entries = native_jit::ActualEntries<12>;
 // Flags are built inside the cache miss creator, never on hot launch.
@@ -62,29 +61,17 @@ Kernel &project_entry(const ProjectParams &p, uint32_t workers, bool vector) {
                             return flags;
                         });
 }
-Kernel &stats_entry(const StatsParams &p, uint32_t workers, bool fused) {
-    const Entries::Key key{uint64_t(fused              ? Flow::StatsPost
-                                    : p.tile_rows == 1 ? Flow::StatsScalar
-                                                       : Flow::StatsBlock),
-                           p.branches,
-                           p.hidden_width,
-                           p.splits,
-                           p.post_tile_columns,
-                           workers};
-    return actual_entry(key,
-                        fused              ? "mhc_stats_post"
-                        : p.tile_rows == 1 ? "mhc_stats_scalar"
-                                           : "mhc_stats_block",
+Kernel &stats_entry(const StatsParams &p, uint32_t workers) {
+    const Entries::Key key{uint64_t(p.tile_rows == 1 ? Flow::StatsScalar : Flow::StatsBlock),
+                           p.branches, p.hidden_width, p.splits, workers};
+    return actual_entry(key, p.tile_rows == 1 ? "mhc_stats_scalar" : "mhc_stats_block",
                         "mhc/stats.asc", workers, [&] {
                             auto flags = common(p.branches, p.hidden_width, workers);
                             flags.emplace_back("-DMHC_STATS_PLAN=1");
-                            if (fused) {
-                                flags.emplace_back("-DMHC_STATS_POST=1");
-                            } else if (p.tile_rows == 1)
+                            if (p.tile_rows == 1)
                                 flags.emplace_back("-DMHC_STATS_SCALAR=1");
-                            field(flags, "TILE_ROWS", fused ? 1 : p.tile_rows);
+                            field(flags, "TILE_ROWS", p.tile_rows);
                             field(flags, "SPLITS", p.splits);
-                            field(flags, "COLUMN_TILE", p.post_tile_columns);
                             return flags;
                         });
 }
@@ -102,8 +89,7 @@ Kernel &state_entry(const StateParams &p, uint32_t workers, Flow flow, bool init
     const char *tag = flow == Flow::Combine    ? "mhc_combine"
                       : flow == Flow::Collapse ? "mhc_collapse"
                       : flow == Flow::Mean     ? "mhc_mean"
-                      : flow == Flow::Post     ? "mhc_post"
-                                               : "mhc_post_combine";
+                                               : "mhc_post";
     return actual_entry(key, tag, "mhc/state.asc", workers, [&] {
         auto flags = common(p.branches, p.width, workers);
         field(flags, "COLUMN_TILE", p.column_tile);
@@ -118,10 +104,30 @@ Kernel &state_entry(const StateParams &p, uint32_t workers, Flow flow, bool init
             flags.emplace_back("-DMHC_MEAN=1");
             if (single_mean)
                 flags.emplace_back("-DMHC_MEAN_SINGLE_TILE=1");
-        } else if (flow == Flow::PostCombine)
-            flags.emplace_back("-DMHC_POST_COMBINE=1");
+        }
         return flags;
     });
+}
+Kernel &mega_entry(const MegaParams &p) {
+    const uint32_t workers = p.splits * p.row_groups;
+    const Entries::Key key{uint64_t(Flow::MegaMixed),
+                           kMegaBranches,
+                           kMegaWidth,
+                           p.tile_rows,
+                           p.l1_tile_k,
+                           p.splits,
+                           p.row_groups,
+                           workers};
+    return actual_entry(
+        key, p.splits > 1 ? "mhc_mega_mixed_split" : "mhc_mega_mixed", "mhc/mega_mixed.asc",
+        workers, [&] {
+            auto flags = common(kMegaBranches, kMegaWidth, workers);
+            field(flags, "TILE_ROWS", p.tile_rows);
+            field(flags, "L1_TILE_K", p.l1_tile_k);
+            field(flags, "SPLITS", p.splits);
+            field(flags, "ROW_GROUPS", p.row_groups);
+            return flags;
+        });
 }
 } // namespace
 extern "C" void dsv41_mhc_project_launch(void *stream, uint32_t blocks, uint8_t *r, uint8_t *fn,
@@ -139,17 +145,11 @@ extern "C" void dsv41_mhc_project_launch(void *stream, uint32_t blocks, uint8_t 
 }
 extern "C" void dsv41_mhc_stats_launch(void *stream, uint32_t blocks, uint8_t *p, uint8_t *s,
                                        uint8_t *scale, uint8_t *base, uint8_t *pre, uint8_t *post,
-                                       uint8_t *comb, uint8_t *x, uint8_t *r, uint8_t *out,
-                                       mhc::StatsParams plan, bool fused) {
-    auto &kernel = stats_entry(plan, blocks, fused);
-    const uint64_t jobs = fused ? plan.rows * plan.post_column_tiles
-                                : (plan.rows + plan.tile_rows - 1) / plan.tile_rows;
-    if (fused)
-        kernel.launch_persistent(stream, jobs, p, s, scale, base, pre, post, comb, x, r, out,
-                      plan.epsilon, plan.rows, plan.padded_rows);
-    else
-        kernel.launch_persistent(stream, jobs, p, s, scale, base, pre, post, comb,
-                      plan.epsilon, plan.rows, plan.padded_rows);
+                                       uint8_t *comb, mhc::StatsParams plan) {
+    auto &kernel = stats_entry(plan, blocks);
+    const uint64_t jobs = (plan.rows + plan.tile_rows - 1) / plan.tile_rows;
+    kernel.launch_persistent(stream, jobs, p, s, scale, base, pre, post, comb, plan.epsilon,
+                             plan.rows, plan.padded_rows);
 }
 extern "C" void dsv41_mhc_combine_launch(void *stream, uint32_t blocks, uint8_t *r, uint8_t *pre,
                                          uint8_t *weight, uint8_t *out,
@@ -164,17 +164,27 @@ extern "C" void dsv41_mhc_combine_launch(void *stream, uint32_t blocks, uint8_t 
         kernel.launch_persistent(stream, jobs, r, pre, weight, out, plan.rows);
 }
 extern "C" void dsv41_mhc_post_launch(void *stream, uint32_t blocks, uint8_t *x, uint8_t *r,
-                                      uint8_t *pre, uint8_t *postp, uint8_t *comb, uint8_t *weight,
-                                      uint8_t *updated, uint8_t *out, mhc::StateParams plan,
-                                      bool fused) {
-    auto &kernel = state_entry(plan, blocks, fused ? Flow::PostCombine : Flow::Post);
-    const uint64_t jobs = fused ? plan.rows : plan.rows * plan.column_tiles;
-    if (fused)
-        kernel.launch_persistent(stream, jobs, x, r, pre, postp, comb, weight, updated, out, plan.rows);
-    else
-        kernel.launch_persistent(stream, jobs, x, r, postp, comb, updated, plan.rows);
+                                      uint8_t *postp, uint8_t *comb, uint8_t *updated,
+                                      mhc::StateParams plan) {
+    auto &kernel = state_entry(plan, blocks, Flow::Post);
+    const uint64_t jobs = plan.rows * plan.column_tiles;
+    kernel.launch_persistent(stream, jobs, x, r, postp, comb, updated, plan.rows);
 }
 extern "C" void dsv41_mhc_mean_launch(void *stream, uint32_t blocks, uint8_t *r, uint8_t *out,
                                       mhc::StateParams plan) {
     state_entry(plan, blocks, Flow::Mean).launch_persistent(stream, plan.rows * plan.column_tiles, r, out, plan.column, plan.rows);
+}
+
+extern "C" void dsv41_mhc_mega_launch(void *stream, uint8_t *x, uint8_t *residual, uint8_t *pre,
+                                      uint8_t *post, uint8_t *comb, uint8_t *weight, uint8_t *fn,
+                                      uint8_t *scale, uint8_t *base, uint8_t *updated, uint8_t *out,
+                                      uint8_t *next_pre, uint8_t *next_post, uint8_t *next_comb,
+                                      uint8_t *workspace, mhc::MegaParams plan) {
+    auto &kernel = mega_entry(plan);
+    const uint64_t workers = uint64_t(plan.splits) * plan.row_groups;
+    const uint64_t jobs =
+        plan.rows == 0 ? 0 : (plan.splits > 1 ? workers : std::min<uint64_t>(workers, plan.rows));
+    kernel.launch_persistent(stream, jobs, x, residual, pre, post, comb, weight, fn, scale, base,
+                             updated, out, next_pre, next_post, next_comb, workspace, plan.epsilon,
+                             plan.rows, plan.padded_rows);
 }
