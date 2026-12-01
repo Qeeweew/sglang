@@ -582,5 +582,9 @@ if __name__ == "__main__":
         print(json.dumps({name: info for name, _, info in witnesses}, indent=2))
     else:
         if args.library_dir is None:
-            parser.error("--library-dir is required for device checks")
+            from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import (
+                native_library_path,
+            )
+
+            args.library_dir = native_library_path().parent
         run(args, witnesses)

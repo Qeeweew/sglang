@@ -33,7 +33,7 @@ def numeric(op):
                     weights_out=wg,
                 )
                 compare(ids, w, reference(x, bias))
-                assert not op._last, "eager router retained logits"
+                assert not getattr(op, "_last", None), "eager router retained logits"
                 assert bool((is_[m * k :].cpu() == -1234).all())
                 assert bool((ws[m * k :].cpu() == -1234).all())
                 cases += 1

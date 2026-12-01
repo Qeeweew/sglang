@@ -493,9 +493,10 @@ class CheckpointNPUTest(unittest.TestCase):
         import torch_npu  # noqa: F401
         from safetensors import safe_open
 
+        from dsv41.kernels.references.w8a16 import quantize_g256, reference as w8a16_reference
+        from sglang.srt.hardware_backend.npu.dsv41.linear import W8A16LinearMethod
         from sglang.srt.layers.linear import ReplicatedLinear
         from sglang.srt.layers.quantization.fp8 import Fp8Config
-        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
         torch.npu.set_device(0)
         directory = Path(
@@ -530,6 +531,7 @@ class CheckpointNPUTest(unittest.TestCase):
                     torch.testing.assert_close(
                         decoded[start:stop].cpu(), expected, rtol=0, atol=0
                     )
+                expected_q, expected_scale = quantize_g256(decoded.cpu())
                 config = Fp8Config(
                     True, "dynamic", weight_block_size=[32, 32], scale_fmt="ue8m0"
                 )
@@ -543,10 +545,11 @@ class CheckpointNPUTest(unittest.TestCase):
                         quant_config=config,
                         prefix=prefix,
                     )
-                self.assertIsInstance(layer.quant_method, UnquantizedLinearMethod)
+                self.assertIsInstance(layer.quant_method, W8A16LinearMethod)
                 self.assertFalse(hasattr(layer, "weight_scale_inv"))
                 layer.weight.weight_loader(layer.weight, decoded)
                 del decoded
+                layer.quant_method.process_weights_after_loading(layer)
                 for tokens in (1, 6):
                     x = torch.randn(
                         tokens, weight.shape[1], dtype=torch.bfloat16, device="npu:0"
@@ -563,9 +566,11 @@ class CheckpointNPUTest(unittest.TestCase):
                         torch.npu.synchronize()
                         graph.replay()
                         torch.npu.synchronize()
-                        expected = torch.nn.functional.linear(x, layer.weight)
-                        torch.testing.assert_close(output, expected, rtol=0, atol=0)
-                del layer, pair, weight, scale
+                        expected = w8a16_reference(x.cpu(), expected_q, expected_scale)
+                        torch.testing.assert_close(
+                            output.cpu().float(), expected.float(), rtol=0.01, atol=0.004
+                        )
+                del layer, pair, weight, scale, expected_q, expected_scale
                 torch.npu.synchronize()
 
 

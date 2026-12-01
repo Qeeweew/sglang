@@ -12,7 +12,9 @@ from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.projection import (
 
 
 def main():
-    assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == "6"
+    visibility = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
+    if not visibility or "," in visibility:
+        raise ValueError("bind exactly one physical NPU with ASCEND_RT_VISIBLE_DEVICES")
     torch.npu.set_device(0)
     torch.set_num_threads(4)
     torch.manual_seed(1641)
@@ -26,7 +28,7 @@ def main():
         for m in (0, 1, 6, 33, 128, 257)
         for k, n, g in ((16, 16, 3), (272, 144, 3), (256, 256, 8))
     ]
-    cases += [(True, 6, 1280, 144, 65, False), (False, 1025, 272, 512, 1, True)]
+    cases += [(True, 6, 960, 144, 65, False), (False, 1025, 272, 512, 1, True)]
     pending = []
     for grouped, m, k, n, groups, fp32 in cases:
         x = (torch.randn((m, groups, k) if grouped else (m, k)) * 0.1).bfloat16()
@@ -113,6 +115,15 @@ def main():
             len(pending),
             flush=True,
         )
+    bad_x = torch.zeros(6, 65, 1280, dtype=torch.bfloat16, device="npu")
+    bad_w = torch.zeros(65, 144, 1280, dtype=torch.bfloat16, device="npu")
+    bad_out = torch.empty(6, 65, 144, dtype=torch.bfloat16, device="npu")
+    try:
+        WoAProjection(k=1280, groups=65, rank=144).bind(bad_x, bad_w, out=bad_out)
+    except ValueError as exc:
+        assert "exceeds hardware fields" in str(exc), exc
+    else:
+        raise AssertionError("expected ValueError for g*k > UINT16_MAX")
     print("PASS projection DeepJIT", len(cases), flush=True)
 
 

@@ -216,11 +216,19 @@ def main():
                 "PASS TP2 peer gather eager and 8 changing-input graph replays",
                 flush=True,
             )
-        with (
-            get_parallel().override(attn_tp_rank=rank, attn_tp_group=group),
-            envs.SGLANG_OPT_DSV41_NPU_PEER_COMM.override(True),
-        ):
-            _inject_parity(device)
+        prev_dsv41 = os.environ.get("SGLANG_DSV41_910B")
+        os.environ["SGLANG_DSV41_910B"] = "1"
+        try:
+            with (
+                get_parallel().override(attn_tp_rank=rank, attn_tp_group=group),
+                envs.SGLANG_OPT_DSV41_NPU_PEER_COMM.override(True),
+            ):
+                _inject_parity(device)
+        finally:
+            if prev_dsv41 is None:
+                os.environ.pop("SGLANG_DSV41_910B", None)
+            else:
+                os.environ["SGLANG_DSV41_910B"] = prev_dsv41
         if rank == 0:
             print("PASS sharded draft KV injection parity", flush=True)
     finally:

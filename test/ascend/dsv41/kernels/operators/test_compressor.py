@@ -16,7 +16,7 @@ from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.compressor import (
     CompressorState,
     ProjectedCompressor,
 )
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import ROOT
+from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import ROOT, native_library_path
 from dsv41.kernels.references.compressor import (
     oracle_commit,
     oracle_prepare,
@@ -392,47 +392,53 @@ def rejection_and_guards(library, records):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--physical", type=int, default=4)
-    parser.add_argument(
-        "--library", type=Path, default=ROOT / "build/native/libdsv41_kernels.so"
-    )
+    parser.add_argument("--physical", type=int, default=None)
+    parser.add_argument("--library", type=Path, default=None)
     parser.add_argument("--build", action="store_true")
-    parser.add_argument(
-        "--report", type=Path, default=ROOT / "runs/compressor-agent/validation.json"
-    )
+    parser.add_argument("--report", type=Path, default=None)
     args = parser.parse_args()
-    assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
+    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    if args.physical is not None:
+        assert visible == str(args.physical), f"expected NPU {args.physical}, got {visible!r}"
+    target_npu = visible if args.physical is None else str(args.physical)
     if args.build:
-        build_native(args.library.parent, components=["compressor"])
+        build_lib = args.library or Path("build/checks/compressor/libdsv41_kernels.so")
+        build_native(build_lib.parent, components=["compressor"])
+        library = native_library_path(build_lib)
+    else:
+        library = native_library_path(args.library)
     health = subprocess.check_output(["npu-smi", "info"], text=True)
     assert health.count("OK") >= 8
-    assert f"No running processes found in NPU {args.physical}" in health
+    assert f"No running processes found in NPU {target_npu}" in health
     torch.npu.set_device(0)
     torch.set_num_threads(4)
     torch.manual_seed(87463)
     records = []
-    eager(args.library, records)
+    eager(library, records)
     print("PASS eager", len(records), flush=True)
-    split_invariance(args.library, records)
+    split_invariance(library, records)
     print("PASS split-invariance", len(records), flush=True)
-    graph_and_isolation(args.library, records)
-    rejection_and_guards(args.library, records)
+    graph_and_isolation(library, records)
+    rejection_and_guards(library, records)
     torch.npu.synchronize()
-    report = {
-        "status": "passed",
-        "physical": args.physical,
-        "cases": records,
-        "library": str(args.library.resolve()),
-        "library_sha256": hashlib.sha256(args.library.read_bytes()).hexdigest(),
-        "source_sha256": hashlib.sha256(
-            (ROOT / "native/compressor/compressor.asc").read_bytes()
-        ).hexdigest(),
-        "health": health,
-    }
-    target = args.report
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(report, indent=2) + "\n")
-    print(f"PASS {len(records)} compressor checks: {target}", flush=True)
+    if args.report:
+        report = {
+            "status": "passed",
+            "physical": target_npu,
+            "cases": records,
+            "library": str(library),
+            "library_sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
+            "source_sha256": hashlib.sha256(
+                (ROOT / "native/compressor/compressor.asc").read_bytes()
+            ).hexdigest(),
+            "health": health,
+        }
+        target = args.report
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"PASS {len(records)} compressor checks: {target}", flush=True)
+    else:
+        print(f"PASS {len(records)} compressor checks", flush=True)
 
 
 if __name__ == "__main__":

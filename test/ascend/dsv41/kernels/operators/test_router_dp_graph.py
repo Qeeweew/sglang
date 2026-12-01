@@ -31,8 +31,14 @@ def run(args):
             bias_cpu = torch.randn(experts) * 0.1
             logits, bias = logits_cpu.npu(), bias_cpu.npu()
             counts = torch.tensor([stride, stride], dtype=dtype, device="npu")
+            workspace = router.workspace(logits)
             invoke = router.bind(
-                logits, bias, plan=True, dp_counts=counts, dp_stride=stride
+                logits,
+                bias,
+                plan=True,
+                workspace=workspace,
+                dp_counts=counts,
+                dp_stride=stride,
             )
             result = invoke()
             torch.npu.synchronize()

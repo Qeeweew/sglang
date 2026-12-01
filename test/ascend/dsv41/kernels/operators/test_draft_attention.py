@@ -11,7 +11,6 @@ import torch
 import torch_npu  # noqa: F401
 from sglang.srt.hardware_backend.npu.dsv41.kernels.builders.native import build_native
 from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.attention import DraftAttention
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import ROOT
 from dsv41.kernels.references.draft import oracle_attention, oracle_window
 
 
@@ -120,18 +119,19 @@ def run_case(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--physical", type=int, default=6)
+    parser.add_argument("--physical", type=int, default=None)
     parser.add_argument("--heads", type=int, nargs="+", default=[64, 32])
     parser.add_argument("--build", action="store_true")
     parser.add_argument(
-        "--build-output", type=Path, default=ROOT / "build/tests/draft-attention"
+        "--build-output", type=Path, default=Path("build/checks/draft-attention")
     )
     parser.add_argument("--large-window", action="store_true")
-    parser.add_argument(
-        "--report", type=Path, default=ROOT / "runs/draft-attention/validation.json"
-    )
+    parser.add_argument("--report", type=Path, default=None)
     args = parser.parse_args()
-    assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
+    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    if args.physical is not None:
+        assert visible == str(args.physical), f"expected NPU {args.physical}, got {visible!r}"
+    target_npu = visible if args.physical is None else str(args.physical)
     if args.build:
         build_native(args.build_output, components=["attention"])
         os.environ["DSV41_NATIVE_DIR"] = str(args.build_output)
@@ -166,19 +166,20 @@ def main():
                 capacity=capacity,
                 heads=heads,
             )
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(
-        json.dumps(
-            dict(
-                status="passed",
-                physical_device=args.physical,
-                paged_kv=True,
-                cases=records,
-            ),
-            indent=2,
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(
+            json.dumps(
+                dict(
+                    status="passed",
+                    physical_device=target_npu,
+                    paged_kv=True,
+                    cases=records,
+                ),
+                indent=2,
+            )
+            + "\n"
         )
-        + "\n"
-    )
     print(f"PASS {len(records)} direct paged draft attention cases", flush=True)
 
 

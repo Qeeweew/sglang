@@ -18,11 +18,10 @@ from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.projection import (
     repack_linear,
     repack_wo_a,
 )
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import ROOT
+from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_path
 from dsv41.kernels.references.projection import (
     compare,
     output_canary,
-    shared_reference_checks,
 )
 
 CASES = {
@@ -172,53 +171,50 @@ def wo_a(base, records):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--physical", type=int, default=4)
+    parser.add_argument("--physical", type=int, default=None)
     parser.add_argument("--build", action="store_true")
-    parser.add_argument(
-        "--only", choices=("all", "dense", "wo-a", "shared"), default="all"
-    )
-    parser.add_argument(
-        "--report", type=Path, default=ROOT / "runs/projection-agent/validation.json"
-    )
-    parser.add_argument("--output", type=Path, default=ROOT / "build/tests/projection")
+    parser.add_argument("--only", choices=("all", "dense", "wo-a"), default="all")
+    parser.add_argument("--report", type=Path, default=None)
+    parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
-    assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
+    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    if args.physical is not None:
+        assert visible == str(args.physical), f"expected NPU {args.physical}, got {visible!r}"
+    target_npu = visible if args.physical is None else str(args.physical)
     if args.build:
-        build_native(args.output, components=["projection", "elementwise"])
-    os.environ["DSV41_NATIVE_DIR"] = str(args.output)
+        build_dir = args.output or Path("build/checks/projection")
+        build_native(build_dir, components=["projection", "elementwise"])
+        os.environ["DSV41_NATIVE_DIR"] = str(build_dir)
+    else:
+        build_dir = args.output
     health = subprocess.check_output(["npu-smi", "info"], text=True)
     assert health.count("OK") >= 8
-    assert f"No running processes found in NPU {args.physical}" in health
+    assert f"No running processes found in NPU {target_npu}" in health
     torch.npu.set_device(0)
     torch.set_num_threads(4)
     torch.manual_seed(4325)
     torch.npu.config.allow_internal_format = False
     records = []
     if args.only in ("all", "dense"):
-        dense(args.output, records)
+        dense(build_dir, records)
     if args.only in ("all", "wo-a"):
-        wo_a(args.output, records)
-    if args.only in ("all", "shared"):
-        for seed in (4325, 7193, 15401):
-            torch.manual_seed(seed)
-            first = len(records)
-            for record in records[first:]:
-                record["seed"] = seed
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_path
-
-    path = native_library_path(directory=args.output)
-    report = {
-        "status": "passed",
-        "physical": args.physical,
-        "cases": records,
-        "library": str(path),
-        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-        "health": health,
-    }
-    target = args.report
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(report, indent=2) + "\n")
-    print(f"PASS {len(records)} comparisons; {target}", flush=True)
+        wo_a(build_dir, records)
+    path = native_library_path(directory=build_dir)
+    if args.report:
+        report = {
+            "status": "passed",
+            "physical": target_npu,
+            "cases": records,
+            "library": str(path),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "health": health,
+        }
+        target = args.report
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"PASS {len(records)} comparisons; {target}", flush=True)
+    else:
+        print(f"PASS {len(records)} comparisons", flush=True)
 
 
 if __name__ == "__main__":

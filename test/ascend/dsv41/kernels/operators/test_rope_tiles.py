@@ -6,10 +6,10 @@ import os
 from pathlib import Path
 
 import torch
+import torch_npu  # noqa: F401
 from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.position_quant import (
     PositionQuant,
 )
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import ROOT
 from dsv41.kernels.references.position_quant import rope_reference
 
 
@@ -28,10 +28,12 @@ def check_prefix(x, y):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--library-dir", type=Path, default=ROOT / "build/native")
-    p.add_argument("--physical", type=int, required=True)
+    p.add_argument("--library-dir", type=Path, default=None)
+    p.add_argument("--physical", type=int, default=None)
     a = p.parse_args()
-    assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(a.physical)
+    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    if a.physical is not None:
+        assert visible == str(a.physical), f"expected NPU {a.physical}, got {visible!r}"
     torch.npu.set_device(0)
     torch.set_num_threads(4)
     torch.manual_seed(104728)
@@ -106,7 +108,7 @@ def main():
             flush=True,
         )
     print(
-        json.dumps({"status": "passed", "cases": cases, "physical": a.physical}),
+        json.dumps({"status": "passed", "cases": cases, "physical": visible if a.physical is None else a.physical}),
         flush=True,
     )
 

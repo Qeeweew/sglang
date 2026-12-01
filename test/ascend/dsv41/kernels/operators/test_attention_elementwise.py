@@ -24,10 +24,7 @@ from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.elementwise import (
     PackedClippedSwiGLU,
     RMSNorm,
 )
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import (
-    ROOT,
-    native_library_path,
-)
+from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_path
 from dsv41.kernels.references.attention import (
     attention_data,
     attention_oracle,
@@ -573,12 +570,10 @@ def prefill_attention(directory, records, *, tokens, capacity):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--physical", type=int, default=4)
+    p.add_argument("--physical", type=int, default=None)
     p.add_argument("--build", action="store_true")
-    p.add_argument("--output", type=Path, default=ROOT / "build/native")
-    p.add_argument(
-        "--report-dir", type=Path, default=ROOT / "runs/native-attention-elementwise"
-    )
+    p.add_argument("--output", type=Path, default=None)
+    p.add_argument("--report-dir", type=Path, default=None)
     p.add_argument("--only", choices=("all", "elementwise", "attention"), default="all")
     p.add_argument("--variant", action="store_true")
     p.add_argument("--dynamic-shapes", action="store_true")
@@ -593,7 +588,10 @@ def main():
         "--batch", type=int, default=8, help="request capacity for --production-prefill"
     )
     args = p.parse_args()
-    assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(args.physical)
+    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    if args.physical is not None:
+        assert visible == str(args.physical), f"expected NPU {args.physical}, got {visible!r}"
+    target_npu = visible if args.physical is None else str(args.physical)
     if args.production_prefill and (
         args.only != "attention" or args.large_tokens < args.batch
     ):
@@ -601,16 +599,17 @@ def main():
             "--production-prefill requires --only attention and --large-tokens >= --batch"
         )
     if args.build:
+        build_dir = args.output or Path("build/checks/native-attention-elementwise")
         components = []
         if args.only in {"all", "attention"}:
             components.append("attention")
         if args.only in {"all", "elementwise"}:
             components.append("elementwise")
-        build_native(args.output, components=components)
-        os.environ["DSV41_NATIVE_DIR"] = str(args.output)
+        build_native(build_dir, components=components)
+        os.environ["DSV41_NATIVE_DIR"] = str(build_dir)
     health = subprocess.check_output(["npu-smi", "info"], text=True)
     assert health.count("OK") >= 8, health
-    assert "No running processes found in NPU " + str(args.physical) in health, health
+    assert f"No running processes found in NPU {target_npu}" in health, health
     torch.npu.set_device(0)
     torch.set_num_threads(4)
     torch.manual_seed(2394)
@@ -635,28 +634,31 @@ def main():
                 args.large_tokens,
                 args.max_seq,
             )
-    out = args.report_dir
-    out.mkdir(parents=True, exist_ok=True)
-    report = out / (
-        args.only
-        + ("-var" if args.variant else "")
-        + (f"-t{args.large_tokens}" if args.large_tokens else "")
-        + (f"-s{args.max_seq}" if args.max_seq else "")
-        + ".json"
-    )
-    report.write_text(
-        json.dumps(
-            {
-                "physical_device": args.physical,
-                "status": "passed",
-                "cases": records,
-                "health": health,
-            },
-            indent=2,
+    if args.report_dir:
+        out = args.report_dir
+        out.mkdir(parents=True, exist_ok=True)
+        report = out / (
+            args.only
+            + ("-var" if args.variant else "")
+            + (f"-t{args.large_tokens}" if args.large_tokens else "")
+            + (f"-s{args.max_seq}" if args.max_seq else "")
+            + ".json"
         )
-        + "\n"
-    )
-    print(f"PASS {len(records)} comparisons; {report}", flush=True)
+        report.write_text(
+            json.dumps(
+                {
+                    "physical_device": target_npu,
+                    "status": "passed",
+                    "cases": records,
+                    "health": health,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        print(f"PASS {len(records)} comparisons; {report}", flush=True)
+    else:
+        print(f"PASS {len(records)} comparisons", flush=True)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ import torch_npu  # noqa: F401
 from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.dspark_schedule import (
     DSparkSchedule,
 )
+from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_path
 from dsv41.kernels.references.dspark import (
     ROOT,
     SOURCE,
@@ -207,7 +208,7 @@ def graphs(op, scope, records, shapes=None):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--physical", type=int, default=2)
+    p.add_argument("--physical", type=int, default=None)
     p.add_argument("--phase", choices=("all", "numeric", "graph"), default="all")
     p.add_argument(
         "--graph-shapes",
@@ -215,38 +216,36 @@ def main():
         metavar="B:G",
         help="extra request/gamma specializations for Graph qualification",
     )
-    p.add_argument(
-        "--library",
-        type=Path,
-        default=ROOT / "build/native/libdsv41_kernels.so",
-    )
-    p.add_argument(
-        "--report", type=Path, default=ROOT / "runs/integration/dspark_native.json"
-    )
+    p.add_argument("--library", type=Path, default=None)
+    p.add_argument("--report", type=Path, default=None)
     a = p.parse_args()
-    assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == str(a.physical)
+    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    if a.physical is not None:
+        assert visible == str(a.physical), f"expected NPU {a.physical}, got {visible!r}"
+    target_npu = visible if a.physical is None else str(a.physical)
     health = _HEALTH or subprocess.check_output(["npu-smi", "info"], text=True)
     assert (
         health.count("OK") >= 8
-        and f"No running processes found in NPU {a.physical}" in health
+        and f"No running processes found in NPU {target_npu}" in health
     ), health
     torch.npu.set_device(0)
     torch.npu.config.allow_internal_format = False
     torch.set_num_threads(4)
     torch.manual_seed(772619)
     scope = load_official()
-    op = DSparkSchedule(library=a.library)
+    library = native_library_path(a.library)
+    op = DSparkSchedule(library=library)
     records = []
     report = {
-        "physical_device": a.physical,
+        "physical_device": target_npu,
         "phase": a.phase,
         "cases": records,
         "official_source_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
         "native_sha256": hashlib.sha256(
             (ROOT / "native/dspark_schedule/dspark_schedule.asc").read_bytes()
         ).hexdigest(),
-        "library": str(a.library.resolve()),
-        "library_sha256": hashlib.sha256(a.library.read_bytes()).hexdigest(),
+        "library": str(library),
+        "library_sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
     }
     try:
         if a.phase in ("all", "numeric"):
@@ -266,9 +265,10 @@ def main():
         report["traceback"] = traceback.format_exc()
         raise
     finally:
-        a.report.parent.mkdir(parents=True, exist_ok=True)
-        a.report.write_text(json.dumps(report, indent=2) + "\n")
-    print(f"PASS {len(records)} native records; {a.report}", flush=True)
+        if a.report:
+            a.report.parent.mkdir(parents=True, exist_ok=True)
+            a.report.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"PASS {len(records)} native records", flush=True)
 
 
 if __name__ == "__main__":

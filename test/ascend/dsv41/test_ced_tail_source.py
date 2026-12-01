@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
-from sglang.test.test_utils import CustomTestCase
 
 
 def _prepared_backend(device, *, bounded, request_window):
@@ -206,7 +205,7 @@ def _source_layer(device):
     os.environ.get("SGLANG_DSV41_TEST_NPU") == "1",
     "requires the native 910B publication and a visible NPU",
 )
-class TestCEDTailSource(CustomTestCase):
+class TestCEDTailSource(unittest.TestCase):
     def test_replay_and_distinct_request_pages_match_full_source_attention(self):
         self._compare_with_full_attention(request_window=True)
 
@@ -325,6 +324,21 @@ class TestCEDTailSource(CustomTestCase):
             self._compare_verify(baseline, optimized, baseline_x, run)
 
     def _compare_verify(self, baseline, optimized, x, run):
+        from sglang.srt.runtime_context import get_parallel
+
+        with get_parallel().override(
+            tp_size=1,
+            tp_rank=0,
+            attn_dp_size=1,
+            attn_tp_size=1,
+            attn_cp_size=1,
+            moe_ep_size=1,
+            tp_group=None,
+            attn_tp_group=None,
+        ):
+            return self._compare_verify_with_parallel(baseline, optimized, x, run)
+
+    def _compare_verify_with_parallel(self, baseline, optimized, x, run):
         from sglang.srt.model_executor.forward_mode import ForwardMode
 
         device = x.device
@@ -383,7 +397,7 @@ class TestCEDTailSource(CustomTestCase):
                 torch.testing.assert_close(outputs[0], outputs[1], atol=0.01, rtol=0.01)
 
 
-class TestCEDTailSourceConfiguration(CustomTestCase):
+class TestCEDTailSourceConfiguration(unittest.TestCase):
     def test_only_a_self_contained_c1_source_moves_into_the_tail(self):
         from sglang.srt.hardware_backend.npu.dsv41.prefill.replay import (
             can_split_tail_source,
