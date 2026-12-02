@@ -21,7 +21,7 @@ _EXPORTS = {
     "Provisional": "compressor",
     "MHC": "mhc",
     "Triplet": "mhc",
-    "Workspace": "mhc",
+    "MegaResult": "mhc",
     "PreResult": "mhc",
     "EngramTable": "engram",
     "HostBuffer": "engram",

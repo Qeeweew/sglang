@@ -98,14 +98,13 @@ def adapt_run(original):
                             ids, _ = group_cp2_dp2.interleave_shard(
                                 ids, role="mixed_moe_ids"
                             )
-                        with get_forward().scoped(npu_defer_moe_post=False):
-                            result = _run_group_shards(
-                                layer,
-                                shard,
-                                forward_batch,
-                                layout,
-                                input_ids=ids,
-                            )
+                        result = _run_group_shards(
+                            layer,
+                            shard,
+                            forward_batch,
+                            layout,
+                            input_ids=ids,
+                        )
                         return group_cp2_dp2.interleave_gather(
                             result, rows, role="mixed_moe_output"
                         )
@@ -229,34 +228,23 @@ def _reduce_scatter(group, output, partial, shared, owned_rows):
 
 
 def _prepare_aux_overlap(shared_input, *, can_overlap, has_shared):
-    from . import mhc as _dsv41_mhc
-
-    overlap_shared = can_overlap and has_shared
-    overlap_stats = can_overlap and _dsv41_mhc.has_pending_moe_stats()
-    if not (overlap_shared or overlap_stats):
+    if not (can_overlap and has_shared):
         return None
     main_stream = torch.npu.current_stream(shared_input.device)
     aux_stream = _moe_aux_stream(shared_input.device)
     ev_fork = torch.npu.Event()
     ev_fork.record(main_stream)
     aux_stream.wait_event(ev_fork)
-    if overlap_shared:
-        shared_input.record_stream(aux_stream)
-    return main_stream, aux_stream, overlap_shared, overlap_stats
+    shared_input.record_stream(aux_stream)
+    return main_stream, aux_stream
 
 
 def _launch_aux_overlap(plan, layer, shared_input):
-    from . import mhc as _dsv41_mhc
-
-    main_stream, aux_stream, overlap_shared, overlap_stats = plan
-    shared = None
+    main_stream, aux_stream = plan
     with torch.npu.stream(aux_stream):
-        if overlap_shared:
-            shared = layer.mlp._forward_shared_experts(shared_input)
-            if shared is not None:
-                shared.record_stream(main_stream)
-        if overlap_stats:
-            _dsv41_mhc.compute_pending_moe_stats(main_stream)
+        shared = layer.mlp._forward_shared_experts(shared_input)
+        if shared is not None:
+            shared.record_stream(main_stream)
         aux_done = torch.npu.Event()
         aux_done.record(aux_stream)
     return shared, aux_done
@@ -391,7 +379,7 @@ def _run_group_shards(
         tp_group.all_gather_into_tensor(global_ids, ids_shard)
         layout.global_input_ids = global_ids
 
-    if has_shared and (aux_plan is None or not aux_plan[2]):
+    if has_shared and aux_plan is None:
         shared = layer.mlp._forward_shared_experts(local)
     if active is not None:
         partial = _run_compacted_group_shards(

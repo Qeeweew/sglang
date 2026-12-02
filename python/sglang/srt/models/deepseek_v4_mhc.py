@@ -839,7 +839,6 @@ def _post_fusion(
     return HcState(post(cfg, y, residual, post_mix, comb), pre)
 
 
-@_dsv41_mhc.adapt_post_runner
 def run_attn_post(
     hc: HcSubLayer,
     out: Union[torch.Tensor, AttnOutput],
@@ -875,7 +874,6 @@ def run_attn_post(
     return _post_fusion(hc, out, residual, coefficients, next)
 
 
-@_dsv41_mhc.adapt_post_runner
 def run_moe_post(
     hc: HcSubLayer,
     out: Union[torch.Tensor, MoEOutput],

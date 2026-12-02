@@ -46,41 +46,6 @@ __aicore__ inline void reduce_r64(__ubuf__ float *dst, __ubuf__ float *src, __ub
     };
     pipe_barrier(PIPE_V);
 }
-template <ReduceType type>
-__aicore__ inline void reduce_blocks(__ubuf__ float *dst, __ubuf__ float *src, uint32_t count) {
-    // The repeat field is eight bits. A VR8 x K2048 panel has256 repeats;
-    // split it without changing the per-block FP32 addition tree.
-    constexpr uint32_t max_elements = 255 * kRepeatFloats;
-    for (uint32_t start = 0; start < count; start += max_elements) {
-        const uint32_t n = count - start < max_elements ? count - start : max_elements;
-        {
-            asc_set_vector_mask(
-                0, (int32_t(n < kRepeatFloats ? n : kRepeatFloats)) >= kRepeatFloats
-                       ? UINT64_MAX
-                       : (uint64_t(1) << (int32_t(n < kRepeatFloats ? n : kRepeatFloats))) - 1);
-            asc_datablock_reduce_sum((dst + (start / kBlockFloats)), (src + (start)),
-                                     uint8_t(int32_t((n + kRepeatFloats - 1) / kRepeatFloats)), 1,
-                                     1, kRepeatBlocks);
-        };
-    }
-}
-// Projection's block8 -> block8 -> r32 tree matches the former AF schedule.
-__aicore__ inline void panel_sum(__ubuf__ float *dst, __ubuf__ float *src, __ubuf__ float *scratch,
-                                 uint32_t r, uint32_t panel) {
-    reduce_blocks<ReduceType::SUM>(scratch, src, r * panel);
-    pipe_barrier(PIPE_V);
-    reduce_blocks<ReduceType::SUM>((scratch + (r * panel / kBlockFloats)), scratch,
-                                   r * panel / kBlockFloats);
-    pipe_barrier(PIPE_V);
-    {
-        asc_set_vector_mask(0, (int32_t(panel / 64)) >= kRepeatFloats
-                                   ? UINT64_MAX
-                                   : (uint64_t(1) << (int32_t(panel / 64))) - 1);
-        asc_repeat_reduce_sum(dst, (scratch + (r * panel / kBlockFloats)), uint8_t(int32_t(r)), 1,
-                              1, panel / 512);
-    };
-    pipe_barrier(PIPE_V);
-}
 __aicore__ inline float inverse_rms(__ubuf__ float *stat, float inverse_width, VectorEvents &ev) {
     const uint32_t scalar_elements = 1;
     const uint64_t scalar_mask =

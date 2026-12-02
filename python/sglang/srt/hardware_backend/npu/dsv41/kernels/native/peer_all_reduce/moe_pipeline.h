@@ -5,36 +5,20 @@
 namespace peer_moe {
 namespace p = peer_all_reduce;
 namespace s = peer_protocol;
-// Attention TP is a finite layout choice; protocol and exported capacity are
-// identical for DP4/TP2 and DP8/TP1 (at most 1024 global token rows).
-#ifndef PEER_ATTN_TP
-#define PEER_ATTN_TP 2
-#endif
 #ifndef PEER_MOE_WORKERS
 #define PEER_MOE_WORKERS peer_all_reduce::kMoeReturnWorkers
 #endif
-constexpr uint32_t H = 5120, T = p::kMoeTile, R = H / 2, TP = PEER_ATTN_TP, DP = 8 / TP,
-                   W = PEER_MOE_WORKERS;
-static_assert(TP == 1 || TP == 2);
-static_assert(H == 2 * R);
+constexpr uint32_t H = 5120, T = p::kMoeTile, DP = 8, W = PEER_MOE_WORKERS;
 struct View {
     GM_ADDR local;
     GM_ADDR table;
-    uint32_t rank, rows, shard_rows, owned;
+    uint32_t rank, rows;
     uint64_t epoch;
     __aicore__ View(GM_ADDR l, GM_ADDR peers, uint32_t r, uint32_t n)
-        : local(l), table(peers), rank(r), rows(n), shard_rows((n + TP - 1) / TP),
-          owned(n - r % TP * shard_rows < shard_rows ? n - r % TP * shard_rows : shard_rows),
+        : local(l), table(peers), rank(r), rows(n),
           epoch(s::begin(l, peers, 8, nullptr, W)) {}
     __aicore__ uint32_t first_row(uint32_t r) const {
-        return r / TP * rows + r % TP * shard_rows;
-    }
-    __aicore__ uint32_t owned_rows(uint32_t r) const {
-        const uint32_t left = rows - r % TP * shard_rows;
-        return left < shard_rows ? left : shard_rows;
-    }
-    __aicore__ uint32_t owner(uint32_t row) const {
-        return rank / TP * TP + row / shard_rows;
+        return r * rows;
     }
     __aicore__ GM_ADDR region(uint32_t r) const {
         return reinterpret_cast<GM_ADDR>(reinterpret_cast<__gm__ uint64_t *>(table)[r]);
@@ -42,19 +26,9 @@ struct View {
     __aicore__ __gm__ bfloat16_t *payload(uint32_t r) const {
         return reinterpret_cast<__gm__ bfloat16_t *>(region(r) + p::kControlBytes);
     }
-    __aicore__ __gm__ bfloat16_t *returned(uint32_t r) const {
-        return reinterpret_cast<__gm__ bfloat16_t *>(region(r) + p::kMoeReturnOffset);
-    }
-    __aicore__ void ready(uint32_t kind) const {
-        native_device::pipe_fence<PIPE_MTE2, PIPE_S, EVENT_ID0>();
-        s::publish(s::signal(local, kind, AscendC::GetBlockIdx()), epoch);
-    }
     __aicore__ void ready_with_mask(uint32_t kind, uint64_t mask) const {
         native_device::pipe_fence<PIPE_MTE2, PIPE_S, EVENT_ID0>();
         s::publish_with_mask(s::signal(local, kind, AscendC::GetBlockIdx()), epoch, mask);
-    }
-    __aicore__ void all_ready(uint32_t kind) const {
-        s::aggregate(local, kind, epoch, W);
     }
     __aicore__ void finish() const {
         s::finish(local, epoch, W);
@@ -363,7 +337,7 @@ __aicore__ inline uint32_t issue_reduce_row_load(
     return active_bits;
 }
 
-__aicore__ inline void reduce_owned(const View &v, GM_ADDR shared) {
+__aicore__ inline void reduce_owned(const View &v, GM_ADDR shared, GM_ADDR output) {
     // Whole-row (T=5120) 8-peer rotated DMA + double-buffered shared/output (160 KiB <= 192 KiB).
     auto raw = reinterpret_cast<__ubuf__ bfloat16_t *>(uint64_t(0));
     auto sh0 = reinterpret_cast<__ubuf__ bfloat16_t *>(uint64_t(16 * T));
@@ -374,12 +348,12 @@ __aicore__ inline void reduce_owned(const View &v, GM_ADDR shared) {
     auto sum = reinterpret_cast<__ubuf__ float *>(uint64_t(28 * T));
     __ubuf__ bfloat16_t *sh[2] = {sh0, sh1};
     __ubuf__ bfloat16_t *out[2] = {out0, out1};
+    auto out_gm = reinterpret_cast<__gm__ bfloat16_t *>(output);
 
     const uint32_t channel = AscendC::GetBlockIdx();
     const uint32_t first_row_idx = v.first_row(v.rank);
     const uint64_t first = uint64_t(first_row_idx) * H;
-    const uint32_t owned = v.owned < v.shard_rows ? v.owned : v.shard_rows;
-    const uint32_t tasks = owned > channel ? (owned - channel + W - 1) / W : 0;
+    const uint32_t tasks = v.rows > channel ? (v.rows - channel + W - 1) / W : 0;
 
     uint64_t masks[8];
     if (tasks) {
@@ -451,7 +425,7 @@ __aicore__ inline void reduce_owned(const View &v, GM_ADDR shared) {
             sh_free[slot] = true;
         }
         native_device::pipe_fence<PIPE_V, PIPE_MTE3, EVENT_ID0>();
-        asc_copy_ub2gm(v.returned(v.rank) + uint64_t(row) * H, out[slot], T * 2);
+        asc_copy_ub2gm(out_gm + uint64_t(row) * H, out[slot], T * 2);
         set_flag(PIPE_MTE3, PIPE_V, ::event_t(5 + slot));
         out_inflight[slot] = true;
     }
@@ -461,47 +435,5 @@ __aicore__ inline void reduce_owned(const View &v, GM_ADDR shared) {
     }
     native_device::pipe_fence<PIPE_MTE3, PIPE_S, EVENT_ID0>();
     native_device::pipe_fence<PIPE_V, PIPE_S, EVENT_ID0>();
-    v.ready(3);
-}
-
-__aicore__ inline void restore(const View &v, GM_ADDR output) {
-    auto raw0 = reinterpret_cast<__ubuf__ bfloat16_t *>(uint64_t(0));
-    auto raw1 = reinterpret_cast<__ubuf__ bfloat16_t *>(uint64_t(2 * T));
-    __ubuf__ bfloat16_t *raw[2] = {raw0, raw1};
-    const uint32_t channel = AscendC::GetBlockIdx();
-    for (uint32_t rank = v.rank / TP * TP; rank < v.rank / TP * TP + TP; ++rank) {
-        const uint32_t count = v.owned_rows(rank);
-        s::await(s::signal(v.region(rank), 3, channel), v.epoch);
-        native_device::pipe_fence<PIPE_S, PIPE_MTE2, EVENT_ID0>();
-        auto out = reinterpret_cast<__gm__ bfloat16_t *>(output) + rank % TP * v.shard_rows * H;
-        const uint32_t tasks = count > channel ? (count - channel + W - 1) / W : 0;
-        if (tasks) {
-            asc_copy_gm2ub(raw[0], v.returned(rank) + uint64_t(channel) * H, T * 2);
-            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-        }
-        bool store_free[2] = {false, false};
-        for (uint32_t i = 0; i < tasks; ++i) {
-            const uint32_t slot = i & 1, nslot = slot ^ 1;
-            const uint64_t offset = uint64_t(channel + i * W) * H;
-            wait_flag(PIPE_MTE2, PIPE_MTE3, ::event_t(slot));
-            asc_copy_ub2gm(out + offset, raw[slot], T * 2);
-            if (i + 1 < tasks) {
-                set_flag(PIPE_MTE3, PIPE_MTE2, ::event_t(slot + 2));
-                store_free[slot] = true;
-                if (store_free[nslot]) {
-                    wait_flag(PIPE_MTE3, PIPE_MTE2, ::event_t(nslot + 2));
-                    store_free[nslot] = false;
-                }
-                const uint64_t noffset = uint64_t(channel + (i + 1) * W) * H;
-                asc_copy_gm2ub(raw[nslot], v.returned(rank) + noffset, T * 2);
-                set_flag(PIPE_MTE2, PIPE_MTE3, ::event_t(nslot));
-            }
-        }
-        for (int s_id = 0; s_id < 2; ++s_id) {
-            if (store_free[s_id])
-                wait_flag(PIPE_MTE3, PIPE_MTE2, ::event_t(s_id + 2));
-        }
-        native_device::pipe_fence<PIPE_MTE3, PIPE_S, EVENT_ID0>();
-    }
 }
 } // namespace peer_moe

@@ -1,4 +1,4 @@
-"""EP8 and fused mHC checks used by bench_npu_peer_all_reduce.py."""
+"""EP8 TP1 PeerMoE and decoupled mega_mhc checks used by bench_npu_peer_all_reduce.py."""
 
 import gc
 import time
@@ -6,88 +6,30 @@ import time
 import torch
 import torch.distributed as dist
 
-from sglang.kernels.ops.communication.npu_peer_collectives import (
-    npu_peer_moe_return,
-    npu_peer_post,
-)
+from sglang.kernels.ops.communication.npu_peer_collectives import npu_peer_moe_return
 from sglang.srt.hardware_backend.npu.dsv41.peer_collectives import PeerMoE
 
 
-def validate_ep8(comm2, device, rank, stress, attention_tp=2):
-    tp, dp = attention_tp, 8 // attention_tp
-    comm = PeerMoE(dist.group.WORLD, device, tp)
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.mhc import MHC
+def validate_ep8(device, rank, stress):
+    comm = PeerMoE(dist.group.WORLD, device)
+    assert comm.handle is not None
+    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.mhc import MHC, Triplet
 
     mhc = MHC()
 
     def exact(out, expected):
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0, equal_nan=True)
 
-    def coefficients(rows):
-        g = torch.Generator().manual_seed(1234 + rank // tp)
-        residual = torch.randn((rows, 4, 5120), generator=g).bfloat16().to(device)
-        pre = torch.rand((rows, 4), generator=g).to(device)
-        post = torch.rand((rows, 4), generator=g).to(device)
-        comb = torch.rand((rows, 4, 4), generator=g).to(device)
-        weight = torch.rand((5120,), generator=g).to(device)
-        return residual, pre, post, comb, weight
-
-    def compare_post(
-        input, expected_x, coeff, handle, route=None, normalize=True, shared=None
-    ):
-        residual, pre, post, comb, weight = coeff
-        updated = torch.empty_like(residual)
-        normalized = (
-            residual.new_empty((residual.shape[0], 5120)) if normalize else None
-        )
-        inverse, ids, weights = route or (None, None, None)
-        npu_peer_post(
-            input,
-            residual,
-            pre,
-            post,
-            comb,
-            weight if normalize else None,
-            updated,
-            normalized,
-            handle,
-            inverse=inverse,
-            ids=ids,
-            weights=weights,
-            shared=shared,
-        )
-        if normalize:
-            eu, en = mhc.post_combine(
-                expected_x.to(device), residual, pre, post, comb, weight
-            )
-        else:
-            eu = mhc.post(expected_x.to(device), residual, post, comb)
-        exact(updated, eu.cpu())
-        if normalize:
-            exact(normalized, en.cpu())
-
-    for rows in [1, 3, 5, 6, 10, 12, 20, 24, 40, 48] + (
-        [80, 96, 127, 128] if tp == 2 else [63, 64, 96, 128]
-    ):
-        base_input = torch.arange(rows * 5120).reshape(rows, 5120) % 97 / 32
-        source = (base_input + rank // tp).bfloat16()
+    for rows in [1, 3, 5, 6, 10, 12, 20, 24, 40, 48, 63, 64, 96, 127, 128]:
         base = (
-            (torch.arange(dp * rows * 5120).reshape(dp * rows, 5120) % 17 - 8) / 32
+            (torch.arange(8 * rows * 5120).reshape(8 * rows, 5120) % 17 - 8) / 32
         ).bfloat16()
         partial = (base.float() + rank / 8).bfloat16()
         summed = (base.float() * 8 + 3.5).bfloat16()
-        own = rows if tp == 1 else ((rows + 1) // 2 if rank % 2 == 0 else rows // 2)
-        shared = torch.full((own, 5120), (rank + 1) / 32, dtype=torch.bfloat16)
-        expected_local = summed[rank // tp * rows : (rank // tp + 1) * rows]
-        shared_full = torch.cat(
-            [
-                torch.full(((rows + 1) // 2, 5120), (rank // tp * 2 + 1) / 32),
-                torch.full((rows // 2, 5120), (rank // tp * 2 + 2) / 32),
-            ]
+        shared = torch.full((rows, 5120), (rank + 1) / 32, dtype=torch.bfloat16)
+        expected_local = (
+            summed[rank * rows : (rank + 1) * rows].float() + shared.float()
         ).bfloat16()
-        if tp == 1:
-            shared_full = shared
-        expected_local = (expected_local.float() + shared_full.float()).bfloat16()
         guard = torch.full(
             (rows * 5120 + 32,), 123, dtype=torch.bfloat16, device=device
         )
@@ -98,20 +40,7 @@ def validate_ep8(comm2, device, rank, stress, attention_tp=2):
         exact(out, expected_local)
         exact(guard[:16], torch.full((16,), 123, dtype=torch.bfloat16))
         exact(guard[-16:], torch.full((16,), 123, dtype=torch.bfloat16))
-        # Independent attention operands, including BF16 SUM rounding.
-        a = (source.float() + rank % 2 / 8).bfloat16()
-        b = (source.float() + (1 - rank % 2) / 8).bfloat16()
-        if tp == 2:
-            compare_post(
-                a.to(device),
-                (a.float() + b.float()).bfloat16(),
-                coefficients(rows),
-                comm2.handle,
-            )
-    print(
-        f"rank {rank}: EP8 TP{tp} owner SUM/shared and applicable attention mHC passed",
-        flush=True,
-    )
+    print(f"rank {rank}: EP8 TP1 direct owner SUM/shared and canaries passed", flush=True)
 
     special = (
         torch.tensor(
@@ -121,7 +50,7 @@ def validate_ep8(comm2, device, rank, stress, attention_tp=2):
         .repeat(640)
         .view(1, 5120)
     )
-    partial = special.repeat(dp, 1).to(device)
+    partial = special.repeat(8, 1).to(device)
     out = torch.empty((1, 5120), dtype=torch.bfloat16, device=device)
     total = torch.zeros_like(special, dtype=torch.float32)
     for _ in range(8):
@@ -134,49 +63,49 @@ def validate_ep8(comm2, device, rank, stress, attention_tp=2):
         npu_peer_moe_return(partial, out, comm.handle)
         exact(out, total.bfloat16())
 
-    invalid_rows = 128 * tp + 1
-    bad = torch.empty((dp * invalid_rows, 5120), dtype=torch.bfloat16, device=device)
-    bad_out = torch.empty((invalid_rows, 5120), dtype=torch.bfloat16, device=device)
+    bad = torch.empty((8 * 129, 5120), dtype=torch.bfloat16, device=device)
+    bad_out = torch.empty((129, 5120), dtype=torch.bfloat16, device=device)
     try:
         npu_peer_moe_return(bad, bad_out, comm.handle)
     except (ValueError, RuntimeError):
         pass
     else:
         raise AssertionError("out-of-capacity EP8 input was accepted")
-    alias = torch.empty((dp, 5120), dtype=torch.bfloat16, device=device)
-    for op in [
-        lambda: npu_peer_moe_return(alias, alias[:1], comm.handle),
-    ]:
-        try:
-            op()
-        except (ValueError, RuntimeError):
-            pass
-        else:
-            raise AssertionError("aliased EP8 tensors were accepted")
+    alias = torch.empty((8, 5120), dtype=torch.bfloat16, device=device)
+    try:
+        npu_peer_moe_return(alias, alias[:1], comm.handle)
+    except (ValueError, RuntimeError):
+        pass
+    else:
+        raise AssertionError("aliased EP8 tensors were accepted")
+
     route_fixtures = []
     for rows, values_dtype in [
-        (n, torch.float16) for n in (1, 5, 6, 24, 48 if tp == 1 else 96)
-    ] + [(1, torch.bfloat16), (5, torch.bfloat16)]:
-        topk, total = 6, dp * rows
+        (n, torch.float16) for n in (1, 5, 6, 24, 48, 128)
+    ] + [(1, torch.bfloat16), (6, torch.bfloat16), (48, torch.bfloat16)]:
+        topk, total_rows = 6, 8 * rows
         generator = torch.Generator().manual_seed(500 + rank)
-        values = torch.randn((total * topk, 5120), generator=generator).to(values_dtype)
-        inverse = torch.randperm(total * topk, generator=generator).int()
-        ids = torch.arange(total * topk).reshape(total, topk).remainder(8)
+        values = torch.randn((total_rows * topk, 5120), generator=generator).to(
+            values_dtype
+        )
+        inverse = torch.randperm(total_rows * topk, generator=generator).int()
+        ids = torch.arange(total_rows * topk).reshape(total_rows, topk).remainder(8)
         ids = torch.where(ids == rank, 0, -1).int()
         weights = (
-            torch.arange(total * topk).reshape(total, topk).remainder(7).float() / 8
+            torch.arange(total_rows * topk).reshape(total_rows, topk).remainder(7).float()
+            / 8
         )
-        partial = torch.zeros((total, 5120))
+        partial_ref = torch.zeros((total_rows, 5120))
         for k in range(topk):
             active = ids[:, k] >= 0
-            partial[active] += (
-                values[inverse.reshape(total, topk)[active, k].long()].float()
+            partial_ref[active] += (
+                values[inverse.reshape(total_rows, topk)[active, k].long()].float()
                 * weights[active, k, None]
             )
-        partial = partial.bfloat16().float()
-        dist.all_reduce(partial)  # Gloo FP32 reference, outside device collective.
-        partial = partial.bfloat16()
-        expected = partial[rank // tp * rows : (rank // tp + 1) * rows]
+        partial_ref = partial_ref.bfloat16().float()
+        dist.all_reduce(partial_ref)
+        partial_ref = partial_ref.bfloat16()
+        expected = partial_ref[rank * rows : (rank + 1) * rows]
         fixture = tuple(t.to(device) for t in (values, inverse, ids, weights))
         out = torch.empty_like(expected, device=device)
         npu_peer_moe_return(
@@ -188,36 +117,25 @@ def validate_ep8(comm2, device, rank, stress, attention_tp=2):
             weights=fixture[3],
         )
         exact(out, expected)
-        coeff = coefficients(rows)
-        compare_post(fixture[0], expected, coeff, comm.handle, route=fixture[1:])
-        compare_post(
-            fixture[0], expected, coeff, comm.handle, route=fixture[1:], normalize=False
-        )
-        shared = torch.full(
-            (
-                rows if tp == 1 else ((rows + 1) // 2 if rank % 2 == 0 else rows // 2),
-                5120,
-            ),
-            0.125,
-            dtype=torch.bfloat16,
-            device=device,
-        )
-        compare_post(
+        shared = torch.full((rows, 5120), 0.125, dtype=torch.bfloat16, device=device)
+        npu_peer_moe_return(
             fixture[0],
-            (expected.float() + 0.125).bfloat16(),
-            coeff,
+            out,
             comm.handle,
-            route=fixture[1:],
             shared=shared,
+            inverse=fixture[1],
+            ids=fixture[2],
+            weights=fixture[3],
         )
-        route_fixtures.append((fixture, coeff, expected))
-    print(f"rank {rank}: route finalize + return + mHC/norm passed", flush=True)
+        exact(out, (expected.float() + 0.125).bfloat16())
+        route_fixtures.append((fixture, shared, expected))
+    print(f"rank {rank}: route finalize + direct return passed", flush=True)
 
     graphs = []
     stream = torch.npu.Stream()
-    for rows in [5, 96]:
+    for rows in [6, 96]:
         local = torch.zeros((rows, 5120), dtype=torch.bfloat16, device=device)
-        partial = torch.zeros((dp * rows, 5120), dtype=torch.bfloat16, device=device)
+        partial = torch.zeros((8 * rows, 5120), dtype=torch.bfloat16, device=device)
         returned = torch.empty_like(local)
         torch.npu.synchronize()
         graph = torch.npu.NPUGraph()
@@ -240,69 +158,64 @@ def validate_ep8(comm2, device, rank, stress, attention_tp=2):
         )
     graphs.clear()
     del graph
-    fixture, coeff, expected = route_fixtures[1]
-    residual, pre, post, comb, weight = coeff
-    updated, norm = (
-        torch.empty_like(residual),
-        torch.empty_like(expected, device=device),
+
+    # Verify decoupled Graph replay: peer_moe_finalize_return -> mega_mhc.
+    fixture, shared, expected = route_fixtures[2]  # rows=6
+    rows = expected.shape[0]
+    g = torch.Generator().manual_seed(1234 + rank)
+    residual = torch.randn((rows, 4, 5120), generator=g).bfloat16().to(device)
+    pre = torch.rand((rows, 4), generator=g).to(device)
+    post = torch.rand((rows, 4), generator=g).to(device)
+    comb = torch.rand((rows, 4, 4), generator=g).to(device)
+    weight = torch.rand((5120,), generator=g).to(device)
+    fn = (torch.randn((24, 20480), generator=g) * 0.02).to(device)
+    scale = torch.tensor([0.5, 0.5, 0.5], dtype=torch.float32, device=device)
+    base = torch.randn((24,), generator=g).to(device)
+    y_buf = torch.empty((rows, 5120), dtype=torch.bfloat16, device=device)
+    updated = torch.empty_like(residual)
+    norm = torch.empty_like(y_buf)
+    next_stats = Triplet(
+        torch.empty_like(pre),
+        torch.empty_like(post),
+        torch.empty_like(comb),
+    )
+    # Warm up mega_mhc before capture.
+    mhc.mega(
+        y_buf, residual, pre, post, comb, weight, fn, scale, base,
+        updated=updated, out=norm, triplet=next_stats,
     )
     base_values = fixture[0].clone()
-    attn_input = torch.zeros_like(norm)
-    attn_updated, attn_norm = torch.empty_like(updated), torch.empty_like(norm)
     graph = torch.npu.NPUGraph()
     torch.npu.synchronize()
     with torch.npu.graph(graph, stream=stream, auto_dispatch_capture=True):
-        if tp == 2:
-            npu_peer_post(
-                attn_input,
-                residual,
-                pre,
-                post,
-                comb,
-                weight,
-                attn_updated,
-                attn_norm,
-                comm2.handle,
-            )
-        npu_peer_post(
+        npu_peer_moe_return(
             fixture[0],
-            residual,
-            pre,
-            post,
-            comb,
-            weight,
-            updated,
-            norm,
+            y_buf,
             comm.handle,
+            shared=shared,
             inverse=fixture[1],
             ids=fixture[2],
             weights=fixture[3],
         )
+        mhc.mega(
+            y_buf, residual, pre, post, comb, weight, fn, scale, base,
+            updated=updated, out=norm, triplet=next_stats,
+        )
     for phase in range(32):
         sign = -1 if phase % 2 else 1
         fixture[0].copy_(base_values * sign)
-        attn_input.fill_(phase % 8 + rank / 8)
         residual.fill_((phase % 13 - 6) / 16)
         pre.fill_((phase % 4 + 1) / 8)
         post.fill_((phase % 5 + 1) / 8)
         graph.replay()
-        eu, en = mhc.post_combine(
-            (expected * sign).to(device), residual, pre, post, comb, weight
-        )
+        expected_y = ((expected * sign).float() + 0.125).bfloat16().to(device)
+        eu, en, es = mhc.mega(expected_y, residual, pre, post, comb, weight, fn, scale, base)
         exact(updated, eu.cpu())
         exact(norm, en.cpu())
-        attn_sum = torch.full_like(expected, 2 * (phase % 8) + (rank + (rank ^ 1)) / 8)
-        eu, en = mhc.post_combine(
-            attn_sum.to(device), residual, pre, post, comb, weight
-        )
-        if tp == 2:
-            exact(attn_updated, eu.cpu())
-            exact(attn_norm, en.cpu())
-    torch.npu.synchronize()
+        for actual_t, expected_t in zip(next_stats, es):
+            exact(actual_t, expected_t.cpu())
     del graph
+    torch.npu.synchronize()
     gc.collect()
     comm.close()
-    print(
-        f"rank {rank}: EP8 mixed-shape replay and fused changed-input replay passed",
-        flush=True,
-    )
+    print(f"rank {rank}: decoupled peer_moe_finalize_return -> mega_mhc graph replay passed", flush=True)

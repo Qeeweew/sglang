@@ -14,7 +14,7 @@
 
 在 910B 上，paged attention 的 QK/PV 由矩阵核计算，向量核处理 softmax、mask 和稀疏位置。主 KV 和滑窗 KV 用 BF16，Indexer 用 INT8 key 选择稀疏位置。CED 使用因果 encoder 的输出构建 decoder 的 global KV。Radix 命中时复用已缓存的全局状态，bounded SWA replay 恢复滑窗所需的局部状态。
 
-Decode 使用 DSpark，每步最多提出五个草稿 token。Target Verify 和 Draft 都使用 NPU Graph，Prefill 走 eager。MoE 预填充按最多 8,192-token 窗口推进，设备端直接读取本卡命中的专家行数，免去逐层同步。Decode 的 EP8 输入使用 HCCL 聚合 BF16 token。固定几何下，本卡 shared expert 和 MoE `mhc_stats` 在辅助流上与聚合及路由专家计算重叠，在 MoE 返回前汇合。启用 [Peer 通信](peer-communication.md) 后，符合容量的 Decode 使用 TP2 组内聚合及融合 EP8 返回。
+Decode 使用 DSpark，每步最多提出五个草稿 token。Target Verify 和 Draft 都使用 NPU Graph，Prefill 走 eager。MoE 预填充按最多 8,192-token 窗口推进，设备端直接读取本卡命中的专家行数，免去逐层同步。Decode 的 EP8 输入使用 HCCL 聚合 BF16 token。固定几何下，本卡 shared expert 在辅助流上与聚合及路由专家计算重叠，在 MoE 返回前汇合；层间 mHC 统一走闭环 `mega_mhc`。启用 [Peer 通信](peer-communication.md) 后，符合容量的 Decode 使用 TP2 组内聚合及 EP8 Peer MoE 返回。
 
 ### Attention 和 MoE 分开并行
 

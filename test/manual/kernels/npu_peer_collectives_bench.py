@@ -1,4 +1,4 @@
-"""Matched Graph benchmarks for the complete 910B MoE communication paths."""
+"""Matched Graph benchmarks for the 910B EP8 TP1 MoE return + mega_mhc path."""
 
 import gc
 import statistics
@@ -6,18 +6,14 @@ import statistics
 import torch
 import torch.distributed as dist
 
-from sglang.kernels.ops.communication.npu_peer_collectives import (
-    npu_peer_moe_return,
-    npu_peer_post,
-)
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.mhc import MHC
+from sglang.kernels.ops.communication.npu_peer_collectives import npu_peer_moe_return
+from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.mhc import MHC, Triplet
 from sglang.srt.hardware_backend.npu.dsv41.peer_collectives import PeerMoE
 
 
-def benchmark_ep8(comm2, pair_group, device, rank, iterations, attention_tp=2):
-    tp, dp = attention_tp, 8 // attention_tp
+def benchmark_ep8(device, rank, iterations):
     world_group = dist.new_group(list(range(8)), backend="hccl")
-    comm = PeerMoE(dist.group.WORLD, device, tp)
+    comm = PeerMoE(dist.group.WORLD, device)
     mhc = MHC()
     stream = torch.npu.Stream()
     measurements = []
@@ -45,67 +41,34 @@ def benchmark_ep8(comm2, pair_group, device, rank, iterations, attention_tp=2):
         del graph
         return statistics.median(samples)
 
-    for rows in [5, 6, 10, 12, 20, 24, 40, 48] + ([80, 96] if tp == 2 else [64]):
-        shards = (rows + tp - 1) // tp
-        owned = min(rows - rank % tp * shards, shards)
-        local = torch.zeros((rows, 5120), dtype=torch.bfloat16, device=device)
-        gathered = torch.empty((dp * rows, 5120), dtype=torch.bfloat16, device=device)
-        shard = torch.empty((shards, 5120), dtype=torch.bfloat16, device=device)
-        padded_gather = torch.empty(
-            (8 * shards, 5120), dtype=torch.bfloat16, device=device
-        )
+    fn = torch.randn((24, 20480), dtype=torch.float32, device=device) * 0.02
+    scale = torch.full((3,), 0.5, dtype=torch.float32, device=device)
+    base = torch.zeros((24,), dtype=torch.float32, device=device)
+    weight = torch.ones((5120,), dtype=torch.float32, device=device)
 
-        def hccl_gather():
-            if rows % tp:
-                shard[:owned].copy_(
-                    local[rank % tp * shards : rank % tp * shards + owned]
-                )
-                shard[owned:].zero_()
-                dist.all_gather_into_tensor(padded_gather, shard, group=world_group)
-                gathered.view(dp, rows, 5120).copy_(
-                    padded_gather.view(dp, tp * shards, 5120)[:, :rows]
-                )
-            else:
-                dist.all_gather_into_tensor(
-                    gathered,
-                    local[rank % tp * shards : (rank % tp + 1) * shards],
-                    group=world_group,
-                )
+    for rows in [6, 12, 24, 48, 64, 96]:
+        local = torch.zeros((rows, 5120), dtype=torch.bfloat16, device=device)
+        gathered = torch.empty((8 * rows, 5120), dtype=torch.bfloat16, device=device)
+        partial = torch.zeros_like(gathered)
+        output = torch.empty_like(local)
+        shared = torch.ones((rows, 5120), dtype=torch.bfloat16, device=device)
 
         record = {"rows": rows}
-        record["gather_hccl_us"] = time_op(hccl_gather)
-        partial = torch.zeros_like(gathered)
-        padded_partial = torch.zeros_like(padded_gather)
-        shard_output, output = torch.empty_like(shard), torch.empty_like(local)
-        padded_output = torch.empty(
-            (tp * shards, 5120), dtype=torch.bfloat16, device=device
+        record["gather_hccl_us"] = time_op(
+            lambda: dist.all_gather_into_tensor(gathered, local, group=world_group)
         )
-        shared = torch.ones((owned, 5120), dtype=torch.bfloat16, device=device)
-
-        def hccl_return():
-            if rows % tp:
-                padded_partial.view(dp, tp * shards, 5120)[:, :rows].copy_(
-                    partial.view(dp, rows, 5120)
-                )
-                padded_partial.view(dp, tp * shards, 5120)[:, rows:].zero_()
-                source = padded_partial
-            else:
-                source = partial
-            dist.reduce_scatter_tensor(shard_output, source, group=world_group)
-            shard_output[:owned].add_(shared)
-            if tp == 2:
-                dist.all_gather_into_tensor(
-                    padded_output, shard_output, group=pair_group
-                )
-            else:
-                padded_output.copy_(shard_output)
-
         record["return_peer_us"] = time_op(
             lambda: npu_peer_moe_return(partial, output, comm.handle, shared=shared)
         )
+
+        def hccl_return():
+            dist.reduce_scatter_tensor(output, partial, group=world_group)
+            output.add_(shared)
+
         record["return_hccl_us"] = time_op(hccl_return)
-        total, topk = dp * rows, 6
-        values = torch.zeros((total * topk, 5120), dtype=torch.float16, device=device)
+
+        total, topk = 8 * rows, 6
+        values = torch.zeros((total * topk, 5120), dtype=torch.bfloat16, device=device)
         inverse = torch.arange(total * topk, dtype=torch.int32, device=device)
         ids_cpu = torch.arange(total * topk).reshape(total, topk).remainder(8)
         ids = torch.where(ids_cpu == rank, 0, -1).int().to(device)
@@ -114,74 +77,50 @@ def benchmark_ep8(comm2, pair_group, device, rank, iterations, attention_tp=2):
         pre = torch.full((rows, 4), 0.25, device=device)
         post = torch.full((rows, 4), 0.5, device=device)
         comb = torch.eye(4, device=device).expand(rows, 4, 4).contiguous()
-        weight = torch.ones((5120,), device=device)
         updated, normalized = torch.empty_like(residual), torch.empty_like(local)
+        next_stats = Triplet(
+            torch.empty_like(pre),
+            torch.empty_like(post),
+            torch.empty_like(comb),
+        )
 
-        def peer_finalized_post():
-            npu_peer_post(
+        def peer_finalize_only():
+            npu_peer_moe_return(
                 values,
-                residual,
-                pre,
-                post,
-                comb,
-                weight,
-                updated,
-                normalized,
+                output,
                 comm.handle,
+                shared=shared,
                 inverse=inverse,
                 ids=ids,
                 weights=weights,
-                shared=shared,
             )
 
-        def hccl_finalized_post():
+        def peer_finalize_plus_mega():
+            peer_finalize_only()
+            mhc.mega(
+                output, residual, pre, post, comb, weight, fn, scale, base,
+                updated=updated, out=normalized, triplet=next_stats,
+            )
+
+        def hccl_finalize_plus_mega():
             torch.ops.dsv41.route_combine(values, inverse, ids, weights, partial)
             hccl_return()
-            mhc.post_combine(
-                padded_output[:rows],
-                residual,
-                pre,
-                post,
-                comb,
-                weight,
-                updated=updated,
-                out=normalized,
+            mhc.mega(
+                output, residual, pre, post, comb, weight, fn, scale, base,
+                updated=updated, out=normalized, triplet=next_stats,
             )
 
-        record["finalize_return_post_peer_us"] = time_op(peer_finalized_post)
-        record["finalize_return_post_hccl_us"] = time_op(hccl_finalized_post)
-
-        def peer_attention_post():
-            npu_peer_post(
-                local,
-                residual,
-                pre,
-                post,
-                comb,
-                weight,
-                updated,
-                normalized,
-                comm2.handle,
-            )
-
-        def hccl_attention_post():
-            dist.all_reduce(local, group=pair_group)
-            mhc.post_combine(
-                local,
-                residual,
-                pre,
-                post,
-                comb,
-                weight,
-                updated=updated,
-                out=normalized,
-            )
-
-        if tp == 2:
-            record["attention_post_peer_us"] = time_op(peer_attention_post)
-            record["attention_post_hccl_us"] = time_op(hccl_attention_post)
+        record["finalize_return_peer_us"] = time_op(peer_finalize_only)
+        record["finalize_return_plus_mega_peer_us"] = time_op(peer_finalize_plus_mega)
+        record["finalize_return_plus_mega_hccl_us"] = time_op(hccl_finalize_plus_mega)
         measurements.append(record)
-        print(f"rank {rank}: EP8/mHC benchmark rows={rows} complete", flush=True)
+        if rank == 0:
+            print(
+                f"rows={rows:3d} peer_ret={record['finalize_return_peer_us']:6.2f}us "
+                f"peer+mega={record['finalize_return_plus_mega_peer_us']:6.2f}us "
+                f"hccl+mega={record['finalize_return_plus_mega_hccl_us']:6.2f}us",
+                flush=True,
+            )
     torch.npu.synchronize()
     gc.collect()
     comm.close()

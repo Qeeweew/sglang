@@ -14,41 +14,6 @@ from sglang.srt.hardware_backend.npu.dsv41.kernels.config import V41
 
 logger = logging.getLogger(__name__)
 _prefill_fusions = ContextVar("dsv41_prefill_fusions", default=None)
-_pending_moe_stats = ContextVar("dsv41_pending_moe_stats", default=None)
-
-
-@contextmanager
-def moe_stats_scope(hc, residual):
-    """Allow the MoE auxiliary stream to compute mHC stats during PeerMoE/Routed MoE."""
-    if not _supported(hc.cfg, residual) or residual.shape[0] <= 0:
-        yield None
-        return
-    box = [hc, residual, None]
-    token = _pending_moe_stats.set(box)
-    try:
-        yield box
-    finally:
-        _pending_moe_stats.reset(token)
-
-
-def has_pending_moe_stats():
-    box = _pending_moe_stats.get()
-    return box is not None and box[2] is None
-
-
-def compute_pending_moe_stats(main_stream):
-    """Run pending MoE mHC stats on the current (auxiliary) stream."""
-    box = _pending_moe_stats.get()
-    if box is None or box[2] is not None:
-        return
-    hc, residual, _ = box
-    _validate_config(hc.cfg)
-    aux_stream = torch.npu.current_stream(residual.device)
-    residual.record_stream(aux_stream)
-    triplet = tuple(operator().stats(residual.contiguous(), hc.fn, hc.scale, hc.base))
-    for tensor in triplet:
-        tensor.record_stream(main_stream)
-    box[2] = triplet
 
 
 @contextmanager
@@ -233,6 +198,54 @@ def adapt_post_fusion(original_post_fusion):
     return post_fusion
 
 
+def try_draft_stage(stage, positions, hidden_states, batch, previous_pre):
+    """Run one DSpark draft stage using mega_mhc between attention and FFN.
+
+    DSpark uses its own plain stage runner rather than the target HcState runner.
+    Its attention post fuses FFN input norm and FFN mHC stats via mega_mhc; its
+    FFN returns a plain BF16 tensor (via PeerMoE or HCCL) and closes with mhc_post.
+    """
+    if (
+        not _supported(stage.hc_cfg, hidden_states)
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.ndim != 3
+        or hidden_states.shape[0] <= 0
+        or hidden_states.shape[1:] != (4, V41.hidden)
+        or stage.hc_stats_stream is not None
+    ):
+        return None
+    from sglang.srt.models import deepseek_v4_mhc as mhc
+
+    _validate_config(stage.hc_cfg)
+    x = mhc.combine(stage.attn_hc, mhc.HcState(hidden_states, previous_pre))
+    with stage.self_attn.maybe_use_decode_attn_tp(batch):
+        y = stage.self_attn(positions, x, batch)
+    pre, post_mix, comb = mhc.mix_stats(stage.attn_hc, hidden_states, None)
+    weight = _norm_weight(stage.post_attention_layernorm)
+    residual, normalized, ffn_stats = operator().mega(
+        y.contiguous(),
+        hidden_states.contiguous(),
+        pre.contiguous(),
+        post_mix.contiguous(),
+        comb.contiguous(),
+        weight,
+        stage.ffn_hc.fn,
+        stage.ffn_hc.scale,
+        stage.ffn_hc.base,
+    )
+    y = stage._run_moe_ffn_dp_sync(
+        normalized, batch, input_ids=None, input_ids_global=None
+    )
+    ffn_pre, ffn_post_mix, ffn_comb = ffn_stats
+    updated = operator().post(
+        y.contiguous(),
+        residual,
+        ffn_post_mix.contiguous(),
+        ffn_comb.contiguous(),
+    )
+    return updated, ffn_pre
+
+
 def adapt_boundary(original_boundary):
     if not enabled():
         return original_boundary
@@ -323,50 +336,3 @@ def adapt_broadcast(original_broadcast):
         return original_broadcast(x, hc_mult)
 
     return broadcast
-
-
-def adapt_post_runner(original):
-    if not enabled():
-        return original
-
-    @wraps(original)
-    def run(hc, out, residual, *, stats_stream, next, world_size, precomputed=None):
-        from sglang.srt.models import deepseek_v4_mhc as mhc
-
-        from .peer_collectives import DeferredAttention, DeferredMoE
-        from .peer_collectives import post as peer_post
-
-        if isinstance(out, (DeferredAttention, DeferredMoE)):
-            _validate_config(hc.cfg)
-            pre, post_mix, comb = mhc._compute_triplet(
-                hc, residual, stats_stream, precomputed
-            )
-            norm_weight = None
-            if (
-                next is not None
-                and next.hc is not None
-                and next.hc.cfg.pre_from_prev
-                and next.norm_fusable
-            ):
-                _validate_config(next.hc.cfg)
-                norm_weight = _norm_weight(next.norm)
-            updated, normalized = peer_post(
-                out, residual, pre, post_mix, comb, norm_weight
-            )
-            return mhc.HcState(
-                updated,
-                pre,
-                mhc.HcNormed(normalized) if normalized is not None else None,
-            )
-
-        return original(
-            hc,
-            out,
-            residual,
-            stats_stream=stats_stream,
-            next=next,
-            world_size=world_size,
-            precomputed=precomputed,
-        )
-
-    return run

@@ -14,7 +14,7 @@ weights only; evaluation prompts never participate in fitting.
 With EP8 sequence-parallel dispatch, the first collective uses default HCCL
 `all_gather_into_tensor` to gather BF16 tokens. On fixed-size decode/verify
 batches (`SGLANG_OPT_DSV41_NPU_MOE_OVERLAP=1`, default), the local shared
-expert (`_forward_shared_experts`) and pending MoE `mhc_stats` run on an
+expert (`_forward_shared_experts`) runs on an
 auxiliary NPU stream concurrently with HCCL gather and routed experts, then
 join before `PeerMoE.finish` / reduce-scatter.
 

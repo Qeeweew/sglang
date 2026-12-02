@@ -1,4 +1,4 @@
-"""Runtime row tiles, stable workspaces and interleaved Graph replay."""
+"""Runtime row tiles, caller-owned Triplets and interleaved Graph replay."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import os
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.mhc import MHC, Workspace
+from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.mhc import MHC, Triplet
 from dsv41.kernels.references.mhc import (
     check_bf16,
     check_coeff,
@@ -14,6 +14,14 @@ from dsv41.kernels.references.mhc import (
     post_reference,
     stats_reference,
 )
+
+
+def _alloc_triplet(m, device="npu"):
+    return Triplet(
+        torch.empty((m, 4), dtype=torch.float32, device=device),
+        torch.empty((m, 4), dtype=torch.float32, device=device),
+        torch.empty((m, 4, 4), dtype=torch.float32, device=device),
+    )
 
 
 def run():
@@ -45,35 +53,31 @@ def run():
     stream = torch.npu.Stream()
     stream.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(stream):
-        for m in (6, 9, 48, 64, 65, 96, 128, 257):
+        for m in (6, 9, 17, 33, 48, 64, 65, 96, 128, 257, 385, 641):
             cpu = data(m, rng)[:4]
             dev = [v.npu() for v in cpu]
-            workspace = op.workspace(dev[0])
-            bm, rows, splits = op.project_geometry(m)
-            assert workspace.projection.shape == (splits, rows, 32)
-            assert workspace.square_sum.shape == (splits, rows)
-            op.stats(*dev, workspace=workspace)
+            triplet = _alloc_triplet(m)
+            out = op.stats(*dev, triplet=triplet)
+            assert out is triplet
             stream.synchronize()
             for dtype in (torch.float64, torch.float32):
-                check_coeff(workspace.triplet, stats_reference(*cpu, dtype))
-            cases[m] = dict(cpu=cpu, dev=dev, workspace=workspace, bm=bm)
+                check_coeff(triplet, stats_reference(*cpu, dtype))
+            cases[m] = dict(cpu=cpu, dev=dev, triplet=triplet)
 
-        # Caller-owned buffers must match the same geometry as allocation.
-        for m, wrong_rows in ((48, 128), (65, 64)):
+        # Caller-owned triplet buffers must match exact (m, 4) / (m, 4, 4) shapes.
+        for m, wrong_rows in ((48, 64), (65, 64)):
             c = cases[m]
-            w = c["workspace"]
-            bad_projection = torch.empty(
-                (10, wrong_rows, 32), dtype=torch.float32, device="npu"
-            )
-            bad_squares = torch.empty(
-                (10, wrong_rows), dtype=torch.float32, device="npu"
+            t = c["triplet"]
+            bad_pre = torch.empty((wrong_rows, 4), dtype=torch.float32, device="npu")
+            bad_comb = torch.empty(
+                (wrong_rows, 4, 4), dtype=torch.float32, device="npu"
             )
             for bad, name in (
-                (Workspace(bad_projection, w.triplet, w.square_sum), "projection"),
-                (Workspace(w.projection, w.triplet, bad_squares), "square_sum"),
+                (Triplet(bad_pre, t.post, t.comb), "pre"),
+                (Triplet(t.pre, t.post, bad_comb), "comb"),
             ):
                 try:
-                    op.stats(*c["dev"], workspace=bad)
+                    op.stats(*c["dev"], triplet=bad)
                 except ValueError as error:
                     assert name in str(error), str(error)
                 else:
@@ -84,26 +88,18 @@ def run():
             c = cases[m]
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph, stream=stream):
-                op.stats(*c["dev"], workspace=c["workspace"])
+                op.stats(*c["dev"], triplet=c["triplet"])
             graphs[m] = graph
         stream.synchronize()
         addresses = {
-            m: [
-                t.data_ptr()
-                for t in (
-                    *c["dev"],
-                    *c["workspace"].triplet,
-                    c["workspace"].projection,
-                    c["workspace"].square_sum,
-                )
-            ]
+            m: [t.data_ptr() for t in (*c["dev"], *c["triplet"])]
             for m, c in cases.items()
         }
 
         # Mutate every stats input, interleave eager shapes, then alternate
         # graphs that own different runtime ring geometries on the same stream.
-        for generation in range(2):
-            for m in (48, 96, 9, 65, 64, 48, 96):
+        for _ in range(2):
+            for m in (48, 96, 9, 17, 65, 64, 385, 48, 96):
                 c = cases[m]
                 c["cpu"] = data(m, rng)[:4]
                 for target, source in zip(c["dev"], c["cpu"]):
@@ -111,24 +107,16 @@ def run():
                 if m in graphs:
                     graphs[m].replay()
                 else:
-                    op.stats(*c["dev"], workspace=c["workspace"])
+                    op.stats(*c["dev"], triplet=c["triplet"])
                 stream.synchronize()
                 for dtype in (torch.float64, torch.float32):
-                    check_coeff(
-                        c["workspace"].triplet, stats_reference(*c["cpu"], dtype)
-                    )
+                    check_coeff(c["triplet"], stats_reference(*c["cpu"], dtype))
                 assert addresses[m] == [
-                    t.data_ptr()
-                    for t in (
-                        *c["dev"],
-                        *c["workspace"].triplet,
-                        c["workspace"].projection,
-                        c["workspace"].square_sum,
-                    )
+                    t.data_ptr() for t in (*c["dev"], *c["triplet"])
                 ]
     stream.synchronize()
     print(
-        "PASS mHC compact geometry: 8 eager shapes, caller workspaces, "
+        "PASS mHC compact geometry: 12 eager shapes, caller triplets, "
         "2 mixed Graphs and changed inputs"
     )
     _check_state_tiles(op)

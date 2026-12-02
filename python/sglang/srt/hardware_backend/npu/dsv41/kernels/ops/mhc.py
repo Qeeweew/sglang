@@ -7,7 +7,6 @@ remain IEEE FP32; state handoffs explicitly round to BF16.
 from __future__ import annotations
 
 import math
-from functools import lru_cache
 from typing import NamedTuple
 
 import torch
@@ -31,12 +30,6 @@ class Triplet(NamedTuple):
     pre: torch.Tensor
     post: torch.Tensor
     comb: torch.Tensor
-
-
-class Workspace(NamedTuple):
-    projection: torch.Tensor
-    triplet: Triplet
-    square_sum: torch.Tensor
 
 
 class PreResult(NamedTuple):
@@ -74,9 +67,23 @@ def _residual(value):
     return m, value.device
 
 
-@lru_cache(maxsize=128)
-def _geometry(m, b, h, device):
-    return tuple(load_library().mhc_geometry(m, b, h, device))
+def _require_v41(residual, op_name):
+    b, h = residual.shape[1:]
+    if (b, h) != (V41.mhc_streams, V41.hidden):
+        raise ValueError(
+            f"{op_name} requires B={V41.mhc_streams}, H={V41.hidden}; got B={b}, H={h}"
+        )
+    return b, h
+
+
+def _make_triplet(m, b, device, triplet):
+    if triplet is None:
+        return Triplet(
+            torch.empty((m, b), dtype=torch.float32, device=device),
+            torch.empty((m, b), dtype=torch.float32, device=device),
+            torch.empty((m, b, b), dtype=torch.float32, device=device),
+        )
+    return triplet
 
 
 class MHC:
@@ -85,15 +92,11 @@ class MHC:
         if not math.isfinite(self.rms_eps) or self.rms_eps <= 0:
             raise ValueError("mHC RMS epsilon must be positive and finite")
         self.native = load_library()
-        self.project_kernel = self._project_mixed
-        self.compact_project_kernel = self._project_mixed
-        self.vector_project_kernel = self._project_vector
         self.combine_kernel = self._combine_call
         self.post_kernel = self._post_call
         self.collapse_kernel = self._collapse_call
         self.mean_kernel = self._mean_call
         self.stats_kernel = self._stats_call
-        self.batched_stats_kernel = self._stats_call
         self.mega_kernel = self._mega_call
         self._prepared = set()
 
@@ -106,11 +109,7 @@ class MHC:
         )
         # epsilon is numerical policy and mean column a per-call selector;
         # neither changes the device code or its physical output stride.
-        if operation == "mhc_stats":
-            geometry = geometry[:-1]
-        elif operation == "mhc_mean":
-            geometry = geometry[:-1]
-        elif operation == "mhc_mega":
+        if operation in ("mhc_stats", "mhc_mean", "mhc_mega"):
             geometry = geometry[:-1]
         key = (operation, geometry)
         if key not in self._prepared:
@@ -122,85 +121,16 @@ class MHC:
             self._prepared.add(key)
         getattr(self.native, operation)(*args)
 
-    @staticmethod
-    def geometry(residual):
-        m, device = _residual(residual)
-        return _geometry(m, residual.shape[1], residual.shape[2], device.index)
-
-    @staticmethod
-    def project_geometry(m, branches=V41.mhc_streams, width=V41.hidden, device=None):
-        """Compatibility view: row tile, padded rows, runtime K partitions."""
-        index = (
-            torch.npu.current_device() if device is None else torch.device(device).index
-        )
-        return _geometry(m, branches, width, index)[:3]
-
-    @staticmethod
-    def k_splits(m):
-        return MHC.project_geometry(m)[2]
-
-    @staticmethod
-    def workspace(residual):
-        m, device = _residual(residual)
-        b = residual.shape[1]
-        _, rows, splits, _, stride, *_ = MHC.geometry(residual)
-        return Workspace(
-            torch.empty((splits, rows, stride), dtype=torch.float32, device=device),
-            Triplet(
-                torch.empty((m, b), dtype=torch.float32, device=device),
-                torch.empty((m, b), dtype=torch.float32, device=device),
-                torch.empty((m, b, b), dtype=torch.float32, device=device),
-            ),
-            torch.empty((splits, rows), dtype=torch.float32, device=device),
-        )
-
-    def _project_mixed(
-        self, *, Residual, Fn, Projection, SquareSum, Inputs=None, Products=None
-    ):
-        bm = self.geometry(Residual)[0]
-        self._call(
-            "mhc_project",
-            Residual,
-            Fn,
-            Projection,
-            SquareSum,
-            Inputs,
-            Products,
-            bm,
-            False,
-        )
-
-    def _project_vector(self, *, Residual, Fn, Projection, SquareSum):
-        if Residual.ndim == 2:
-            branches = math.isqrt(Fn.shape[0] + 1) - 1
-            Residual = Residual.view(Residual.shape[0], branches, -1)
-        bm = self.geometry(Residual)[0]
-        self._call(
-            "mhc_project", Residual, Fn, Projection, SquareSum, None, None, bm, True
-        )
-
-    def _stats_call(
-        self,
-        *,
-        Projection,
-        SquareSum,
-        Scale,
-        Base,
-        Pre,
-        Post,
-        Comb,
-        HiddenWidth=V41.hidden,
-    ):
+    def _stats_call(self, *, Residual, Fn, Scale, Base, Pre, Post, Comb):
         self._call(
             "mhc_stats",
-            Projection,
-            SquareSum,
+            Residual,
+            Fn,
             Scale,
             Base,
             Pre,
             Post,
             Comb,
-            HiddenWidth,
             self.rms_eps,
         )
 
@@ -254,58 +184,30 @@ class MHC:
             self.rms_eps,
         )
 
-    def _stats_workspace(self, residual, fn, scale, base, workspace):
+    def stats(self, residual, fn, scale, base, *, triplet=None):
         m, device = _residual(residual)
-        b, h = residual.shape[1:]
-        check_tensor(fn, torch.float32, (b * (b + 2), b * h), device, "fn")
+        b, h = _require_v41(residual, "mhc_stats")
+        cols = b * (b + 2)
+        check_tensor(fn, torch.float32, (cols, b * h), device, "fn")
         check_tensor(scale, torch.float32, (3,), device, "scale")
-        check_tensor(base, torch.float32, (b * (b + 2),), device, "base")
-        workspace = self.workspace(residual) if workspace is None else workspace
-        projection, triplet, squares = workspace
-        _, rows, splits, _, stride, *_ = self.geometry(residual)
-        check_tensor(
-            projection, torch.float32, (splits, rows, stride), device, "projection"
-        )
-        check_tensor(squares, torch.float32, (splits, rows), device, "square_sum")
+        check_tensor(base, torch.float32, (cols,), device, "base")
+        triplet = _make_triplet(m, b, device, triplet)
         for value, shape, name in (
             (triplet.pre, (m, b), "pre"),
             (triplet.post, (m, b), "post"),
             (triplet.comb, (m, b, b), "comb"),
         ):
             check_tensor(value, torch.float32, shape, device, name)
-        require_disjoint((projection, squares, *triplet), (residual, fn, scale, base))
-        return workspace
-
-    def _project(self, residual, fn, projection, squares):
-        if not residual.shape[0]:
-            return
-        if residual.shape[0] <= _BLOCK_ELEMENTS:
-            self.vector_project_kernel(
-                Residual=residual, Fn=fn, Projection=projection, SquareSum=squares
-            )
-        else:
-            self.project_kernel(
+        require_disjoint((*triplet,), (residual, fn, scale, base))
+        if m:
+            self.stats_kernel(
                 Residual=residual,
                 Fn=fn,
-                Projection=projection,
-                SquareSum=squares,
-            )
-
-    def stats(self, residual, fn, scale, base, *, workspace=None):
-        projection, triplet, squares = self._stats_workspace(
-            residual, fn, scale, base, workspace
-        )
-        if residual.shape[0]:
-            self._project(residual, fn, projection, squares)
-            self.stats_kernel(
-                Projection=projection,
-                SquareSum=squares,
                 Scale=scale,
                 Base=base,
                 Pre=triplet.pre,
                 Post=triplet.post,
                 Comb=triplet.comb,
-                HiddenWidth=residual.shape[2],
             )
         return triplet
 
@@ -344,12 +246,12 @@ class MHC:
         norm_weight,
         previous_pre=None,
         *,
-        workspace=None,
+        triplet=None,
         out=None,
     ):
         return PreResult(
             self.combine(residual, previous_pre, norm_weight, out=out),
-            self.stats(residual, fn, scale, base, workspace=workspace),
+            self.stats(residual, fn, scale, base, triplet=triplet),
         )
 
     def post(self, x, residual, post, comb, *, out=None):
@@ -390,11 +292,7 @@ class MHC:
         triplet=None,
     ):
         m, device = _residual(residual)
-        b, h = residual.shape[1:]
-        if (b, h) != (V41.mhc_streams, V41.hidden):
-            raise ValueError(
-                f"mhc_mega requires B={V41.mhc_streams}, H={V41.hidden}; got B={b}, H={h}"
-            )
+        b, h = _require_v41(residual, "mhc_mega")
         cols = b * (b + 2)
         for value, dtype, shape, name in (
             (x, torch.bfloat16, (m, h), "x"),
@@ -409,12 +307,7 @@ class MHC:
             check_tensor(value, dtype, shape, device, name)
         updated = torch.empty_like(residual) if updated is None else updated
         out = x.new_empty((m, h)) if out is None else out
-        if triplet is None:
-            triplet = Triplet(
-                torch.empty((m, b), dtype=torch.float32, device=device),
-                torch.empty((m, b), dtype=torch.float32, device=device),
-                torch.empty((m, b, b), dtype=torch.float32, device=device),
-            )
+        triplet = _make_triplet(m, b, device, triplet)
         check_tensor(updated, torch.bfloat16, (m, b, h), device, "updated")
         check_tensor(out, torch.bfloat16, (m, h), device, "out")
         check_tensor(triplet.pre, torch.float32, (m, b), device, "next_pre")

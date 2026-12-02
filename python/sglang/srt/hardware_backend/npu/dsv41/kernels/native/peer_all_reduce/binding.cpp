@@ -8,7 +8,7 @@ namespace {
 using OptionalTensor = std::optional<at::Tensor>;
 using CloseImport = int (*)(void *);
 class PeerCommunicator : public torch::CustomClassHolder {
-    int device_, rank_, world_, attention_tp_;
+    int device_, rank_, world_;
     void *local_ = nullptr;
     std::vector<void *> peers_;
     at::Tensor table_;
@@ -21,7 +21,7 @@ class PeerCommunicator : public torch::CustomClassHolder {
         TORCH_CHECK(local_ && table_.defined(), "peer communicator is not connected");
     }
     void rows(int64_t count) const {
-        TORCH_CHECK(count > 0 && count <= (world_ == 2 ? 128 : 128 * attention_tp_),
+        TORCH_CHECK(count > 0 && count <= 128,
                     "peer communication exceeds its local row capacity");
     }
     void matrix(const at::Tensor &x, int64_t n, at::ScalarType dtype = at::kBFloat16) const {
@@ -29,14 +29,14 @@ class PeerCommunicator : public torch::CustomClassHolder {
     }
     void shared_input(const OptionalTensor &shared, int64_t n) const {
         if (shared)
-            matrix(*shared, attention_tp_ == 1 ? n : (rank_ % 2 ? n / 2 : (n + 1) / 2));
+            matrix(*shared, n);
     }
     int64_t routes(const at::Tensor &values, const at::Tensor &inverse, const at::Tensor &ids,
                    const at::Tensor &weights, int64_t n) const {
         check(ids, at::kInt, device());
-        TORCH_CHECK(ids.dim() == 2 && ids.size(0) == (8 / attention_tp_) * n && ids.size(1) > 0 &&
+        TORCH_CHECK(ids.dim() == 2 && ids.size(0) == 8 * n && ids.size(1) > 0 &&
                         ids.size(1) <= 16,
-                    "expected global token route IDs [DP*rows,topk<=16]");
+                    "expected global token route IDs [8*rows,topk<=16]");
         check(inverse, at::kInt, device(), {ids.numel()});
         check(weights, at::kFloat, device(), ids.sizes());
         check(values, values.scalar_type() == at::kBFloat16 ? at::kBFloat16 : at::kHalf, device());
@@ -51,21 +51,17 @@ class PeerCommunicator : public torch::CustomClassHolder {
     }
 
   public:
-    PeerCommunicator(int64_t device, int64_t rank, int64_t world, int64_t attention_tp)
-        : device_(device), rank_(rank), world_(world), attention_tp_(attention_tp),
-          peers_(world, nullptr) {
+    PeerCommunicator(int64_t device, int64_t rank, int64_t world)
+        : device_(device), rank_(rank), world_(world), peers_(world, nullptr) {
         TORCH_CHECK((world == 2 || world == 8) && rank >= 0 && rank < world,
                     "peer communicator requires a TP2 or EP8 group");
-        TORCH_CHECK(attention_tp == 1 || attention_tp == 2, "attention TP must be 1 or 2");
-        TORCH_CHECK(world != 2 || attention_tp == 2, "SUM requires attention TP2");
         c10_npu::NPUGuard guard(this->device());
         close_import_ = reinterpret_cast<CloseImport>(dlsym(RTLD_DEFAULT, "rtIpcCloseMemory"));
         TORCH_CHECK(close_import_, "CANN rtIpcCloseMemory is required");
         if (world == 2)
-            prepare_peer_all_reduce();
+            prepare_peer_group_gather();
         else
-            prepare_peer_moe(attention_tp_);
-        prepare_peer_mhc(world, attention_tp_);
+            prepare_peer_moe();
         const auto bytes =
             world == 2 ? peer_all_reduce::kAllocationBytes : peer_all_reduce::kMoeAllocationBytes;
         acl_check(aclrtMalloc(&local_, bytes, ACL_MEM_MALLOC_HUGE_FIRST), "allocate peer region");
@@ -127,20 +123,6 @@ class PeerCommunicator : public torch::CustomClassHolder {
                               ACL_MEMCPY_HOST_TO_DEVICE),
                   "initialize immutable peer address table");
     }
-    void reduce(const at::Tensor &input, const at::Tensor &output) {
-        connected();
-        TORCH_CHECK(world_ == 2 && input.dim() == 2, "expected TP2 matrix");
-        rows(input.size(0));
-        matrix(input, input.size(0));
-        matrix(output, input.size(0));
-        disjoint({output}, {input});
-        c10_npu::NPUGuard guard(device());
-        auto current = stream();
-        record(input, current);
-        record(output, current);
-        launch_peer_all_reduce(current.stream(), input.data_ptr(), output.data_ptr(), local_,
-                               peers_[1 - rank_], table_.data_ptr(), input.numel());
-    }
     void group_gather(const at::Tensor &in_a, const OptionalTensor &in_b, const at::Tensor &out_a,
                       const OptionalTensor &out_b, int64_t valid_rows, bool skip_own_output) {
         connected();
@@ -189,7 +171,7 @@ class PeerCommunicator : public torch::CustomClassHolder {
         TORCH_CHECK(world_ == 8 && output.dim() == 2, "expected EP8 output matrix");
         const int64_t n = output.size(0);
         rows(n);
-        matrix(partial, (8 / attention_tp_) * n);
+        matrix(partial, 8 * n);
         matrix(output, n);
         shared_input(shared, n);
         disjoint({output}, {partial, shared});
@@ -200,7 +182,7 @@ class PeerCommunicator : public torch::CustomClassHolder {
         record(output, current);
         launch_peer_moe(current.stream(), partial.data_ptr(), nullptr, nullptr, nullptr,
                         ptr(shared), output.data_ptr(), local_, table_.data_ptr(), rank_, n, 0,
-                        false, attention_tp_);
+                        false);
     }
     void finalize_return(const at::Tensor &values, const at::Tensor &inverse, const at::Tensor &ids,
                          const at::Tensor &weights, const OptionalTensor &shared,
@@ -220,51 +202,7 @@ class PeerCommunicator : public torch::CustomClassHolder {
         track(shared, current);
         launch_peer_moe(current.stream(), values.data_ptr(), inverse.data_ptr(), ids.data_ptr(),
                         weights.data_ptr(), ptr(shared), output.data_ptr(), local_,
-                        table_.data_ptr(), rank_, n, topk, true, attention_tp_, values.scalar_type() == at::kBFloat16);
-    }
-    void post(const at::Tensor &input, const at::Tensor &residual, const at::Tensor &pre,
-              const at::Tensor &post_mix, const at::Tensor &comb, const OptionalTensor &weight,
-              const at::Tensor &updated, const OptionalTensor &normalized,
-              const OptionalTensor &inverse, const OptionalTensor &ids,
-              const OptionalTensor &weights, const OptionalTensor &shared) {
-        connected();
-        TORCH_CHECK(residual.dim() == 3 && residual.size(1) == 4 && residual.size(2) == 5120,
-                    "expected BF16 residual [rows,4,5120]");
-        const int64_t n = residual.size(0);
-        rows(n);
-        check(residual, at::kBFloat16, device());
-        check(updated, at::kBFloat16, device(), residual.sizes());
-        check(pre, at::kFloat, device(), {n, 4});
-        check(post_mix, at::kFloat, device(), {n, 4});
-        check(comb, at::kFloat, device(), {n, 4, 4});
-        TORCH_CHECK(bool(weight) == bool(normalized),
-                    "normalization requires weight and output together");
-        if (weight) {
-            check(*weight, at::kFloat, device(), {5120});
-            matrix(*normalized, n);
-        }
-        int64_t topk = 0;
-        if (world_ == 2) {
-            matrix(input, n);
-            TORCH_CHECK(weight, "attention boundary requires normalization");
-        } else {
-            TORCH_CHECK(inverse && ids && weights, "MoE post requires deferred route data");
-            topk = routes(input, *inverse, *ids, *weights, n);
-            shared_input(shared, n);
-        }
-        disjoint({updated, normalized},
-                 {input, residual, pre, post_mix, comb, weight, inverse, ids, weights, shared});
-        c10_npu::NPUGuard guard(device());
-        auto current = stream();
-        for (auto &x : {input, residual, pre, post_mix, comb, updated})
-            record(x, current);
-        for (auto &x : {weight, normalized, inverse, ids, weights, shared})
-            track(x, current);
-        launch_peer_mhc(current.stream(), input.data_ptr(), residual.data_ptr(), pre.data_ptr(),
-                        post_mix.data_ptr(), comb.data_ptr(), ptr(weight), updated.data_ptr(),
-                        ptr(normalized), local_, table_.data_ptr(), ptr(inverse), ptr(ids),
-                        ptr(weights), ptr(shared), rank_, n, topk, world_, bool(weight),
-                        attention_tp_, world_ == 8 && input.scalar_type() == at::kBFloat16);
+                        table_.data_ptr(), rank_, n, topk, true, values.scalar_type() == at::kBFloat16);
     }
     void disconnect() {
         if (!local_)
@@ -292,16 +230,14 @@ class PeerCommunicator : public torch::CustomClassHolder {
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.class_<PeerCommunicator>("PeerCommunicator")
-        .def(torch::init<int64_t, int64_t, int64_t, int64_t>())
+        .def(torch::init<int64_t, int64_t, int64_t>())
         .def("key", &PeerCommunicator::key)
         .def("pid", &PeerCommunicator::pid)
         .def("allow", &PeerCommunicator::allow)
         .def("connect", &PeerCommunicator::connect)
-        .def("reduce", &PeerCommunicator::reduce)
         .def("group_gather", &PeerCommunicator::group_gather)
         .def("return_sum", &PeerCommunicator::return_sum)
         .def("finalize_return", &PeerCommunicator::finalize_return)
-        .def("post", &PeerCommunicator::post)
         .def("disconnect", &PeerCommunicator::disconnect)
         .def("close", &PeerCommunicator::close);
 }

@@ -101,10 +101,11 @@ Engram backing details, and checkpoint read timings.
 With the source checkpoint, target/draft dense and shared expert weights use W8A16 G256. Checkpoint FP8
 weights are converted to INT8 at load time, then repacked with raw FP16
 scales into N16 layout. Dense layers and the model boundary stay BF16. MoE EP8 input gather uses
-default HCCL `all_gather_into_tensor`, while the local shared expert and
-pending MoE `mhc_stats` run independently on an auxiliary NPU stream during
-decode/verify (`SGLANG_OPT_DSV41_NPU_MOE_OVERLAP=1`, default) and join before
-the 40-worker `PeerMoE` return/mHC boundary. Source MXFP4 routed experts use
+default HCCL `all_gather_into_tensor`, while the local shared expert runs
+independently on an auxiliary NPU stream during decode/verify
+(`SGLANG_OPT_DSV41_NPU_MOE_OVERLAP=1`, default) and joins before the 40-worker
+TP1 `PeerMoE` return boundary (`peer_moe_finalize_return`), which writes the
+combined BF16 output directly for the decoupled closed-loop `mega_mhc` kernel. Source MXFP4 routed experts use
 FP16 activations for both target and draft projections and write FP16 for
 FP32 weighted combine; shared is added once on its owner at the return boundary.
 
@@ -205,7 +206,7 @@ snapshots under immutable version directories. Keep the whole publication,
 not just the shared library. `DSV41_NATIVE_DIR` chooses a publication;
 `DSV41_JIT_CACHE_DIR` chooses a cache shared by the ranks on the node.
 
-Native ABI 36 adds QLI group-union sparse consumer indexing (`qli_union_bytes`, `union_buffer`, `reuse_union`) with 1M+ windowed bitmap support, asymmetric L0C `kQueries=6` packing, and zero-loss threshold TopK (ABI 35 added fused KV norm+RoPE+store, dual BF16 scatter, compressor prepare+RoPE+scatter, and fused index K norm+RoPE+quant+scatter). The library
+Native ABI 38 decouples `peer_all_reduce` (`peer_moe_finalize_return` TP1 EP8 direct-write return) from `mhc` so all target layers run closed-loop `mega_mhc`, and unifies `mhc_stats` onto the shared V4.1 mixed AIC+AIV Cube+Sinkhorn pipeline. Native ABI 36 adds QLI group-union sparse consumer indexing (`qli_union_bytes`, `union_buffer`, `reuse_union`) with 1M+ windowed bitmap support, asymmetric L0C `kQueries=6` packing, and zero-loss threshold TopK (ABI 35 added fused KV norm+RoPE+store, dual BF16 scatter, compressor prepare+RoPE+scatter, and fused index K norm+RoPE+quant+scatter). The library
 also exposes TP2 Peer Group Gather with 8 MiB IPC regions (added in ABI 33)
 and indexed row gather and scatter, and attention accepts a verify ring
 argument. CMake builds the host extension. The router produces grouped GEMM

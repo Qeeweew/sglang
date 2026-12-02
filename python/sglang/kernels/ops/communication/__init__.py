@@ -15,19 +15,9 @@ from sglang.kernels.spec import (
 
 __all__ = []
 
-register_kernel(
-    KernelSpec(
-        op="communication.npu_peer_all_reduce",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.communication.npu_peer_collectives:npu_peer_all_reduce",
-        capabilities=frozenset({CapabilityRequirement.NPU}),
-    )
-)
-
 for _fn in (
     "npu_peer_group_gather",
     "npu_peer_moe_return",
-    "npu_peer_post",
 ):
     register_kernel(
         KernelSpec(
