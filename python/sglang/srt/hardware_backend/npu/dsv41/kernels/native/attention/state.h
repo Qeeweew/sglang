@@ -145,8 +145,7 @@ struct UbLayout {
     static constexpr uint32_t safe_maximum = maximum + kHeadStatisticsBytes;
     static constexpr uint32_t sum = safe_maximum + kHeadStatisticsBytes;
     static constexpr uint32_t reduction_merge = sum + kHeadStatisticsBytes;
-    static constexpr uint32_t reciprocal_refinement = reduction_merge + kHeadStatisticsBytes;
-    static constexpr uint32_t broadcast = reciprocal_refinement + kHeadStatisticsBytes;
+    static constexpr uint32_t broadcast = reduction_merge + kHeadStatisticsBytes;
     static constexpr uint32_t softmax_end = align_ub(broadcast + kBroadcastBytes);
 
     // Overlay C: Q-Norm (when kQNorm)
@@ -177,8 +176,7 @@ struct UbLayout {
     static constexpr uint32_t merge_a1 = merge_a0 + kFullHeadStatisticsBytes;
     static constexpr uint32_t merge_denom = merge_a1 + kFullHeadStatisticsBytes;
     static constexpr uint32_t merge_inv = merge_denom + kFullHeadStatisticsBytes;
-    static constexpr uint32_t merge_refine = merge_inv + kFullHeadStatisticsBytes;
-    static constexpr uint32_t merge_w0 = merge_refine + kFullHeadStatisticsBytes;
+    static constexpr uint32_t merge_w0 = merge_inv + kFullHeadStatisticsBytes;
     static constexpr uint32_t merge_w1 = merge_w0 + kFullHeadStatisticsBytes;
     static constexpr uint32_t merge_brcb0 = align_ub(merge_w1 + kFullHeadStatisticsBytes);
     static constexpr uint32_t merge_brcb1 = align_ub(merge_brcb0 + kFullBroadcastBytes);

@@ -619,7 +619,6 @@ class VectorPipeline {
             sink_input = sink_aligned;
         }
         auto ones = ub_ptr<float>(UbLayout::ones);
-        auto refine = ub_ptr<float>(UbLayout::reciprocal_refinement);
         auto partial = ub_ptr<float>(UbLayout::partial);
 
         if constexpr (kQNorm) {
@@ -658,16 +657,6 @@ class VectorPipeline {
         pipe_barrier(PIPE_V);
         asc_div(sink, ones, sum, rows);
         pipe_barrier(PIPE_V);
-        if constexpr (kDraft || kSparse) {
-            asc_mul(refine, sink, sum, rows);
-            pipe_barrier(PIPE_V);
-            asc_mul_scalar(refine, refine, -1.0f, rows);
-            pipe_barrier(PIPE_V);
-            asc_add_scalar(refine, refine, 2.0f, rows);
-            pipe_barrier(PIPE_V);
-            asc_mul(sink, sink, refine, rows);
-            pipe_barrier(PIPE_V);
-        }
         broadcast_rows<true>(scores, sink, rows, kCapacity);
         pipe_barrier(PIPE_V);
         asc_float2bfloat16_rn(probabilities, scores, rows * kCapacity);
@@ -945,7 +934,6 @@ class VectorPipeline {
         auto a1 = ub_ptr<float>(UbLayout::merge_a1);
         auto denom = ub_ptr<float>(UbLayout::merge_denom);
         auto inv = ub_ptr<float>(UbLayout::merge_inv);
-        auto refine = ub_ptr<float>(UbLayout::merge_refine);
         auto w0 = ub_ptr<float>(UbLayout::merge_w0);
         auto w1 = ub_ptr<float>(UbLayout::merge_w1);
         auto brcb0 = ub_ptr<float>(UbLayout::merge_brcb0);
@@ -976,14 +964,6 @@ class VectorPipeline {
         asc_add(denom, w0, w1, kHeads);
         pipe_barrier(PIPE_V);
         asc_div(inv, ones, denom, kHeads);
-        pipe_barrier(PIPE_V);
-        asc_mul(refine, inv, denom, kHeads);
-        pipe_barrier(PIPE_V);
-        asc_mul_scalar(refine, refine, -1.0f, kHeads);
-        pipe_barrier(PIPE_V);
-        asc_add_scalar(refine, refine, 2.0f, kHeads);
-        pipe_barrier(PIPE_V);
-        asc_mul(inv, inv, refine, kHeads);
         pipe_barrier(PIPE_V);
         asc_mul(w0, a0, inv, kHeads);
         asc_mul(w1, a1, inv, kHeads);
