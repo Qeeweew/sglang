@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <router/mega_gate_layout.h>
 namespace router {
 struct Sources {
     uint8_t *logits, *bias, *ids, *weights, *live, *alternate, *images, *dp_counts;
@@ -13,3 +14,5 @@ struct Plan {
 extern "C" void dsv41_router_launch(void *, const router::Sources &, const router::Plan &, float);
 extern "C" void dsv41_route_bucket(void *, uint32_t, void *, void *, void *, void *, void *, void *,
                                    void *, int64_t, int32_t, uint32_t);
+extern "C" void dsv41_mega_gate_launch(void *, const mega_gate::Sources &, const mega_gate::Plan &,
+                                       float);

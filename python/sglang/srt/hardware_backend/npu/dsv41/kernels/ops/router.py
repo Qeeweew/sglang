@@ -215,3 +215,84 @@ class Router(NativeOperator):
     def route(self, logits, correction_bias=None, **kwargs):
         """TopK + one bucketing kernel, returning the same global/EP plan ABI."""
         return self(logits, correction_bias, plan=True, **kwargs)
+
+    def mega_gate(
+        self,
+        x,
+        weight,
+        correction_bias=None,
+        *,
+        factor=1.5,
+        valid_rows=None,
+        dp_counts=None,
+        dp_stride=None,
+        alternate_bias=None,
+        image_mask=None,
+        ids_out=None,
+        weights_out=None,
+        counts_out=None,
+        offsets_out=None,
+        order_out=None,
+        metadata_out=None,
+        workspace=None,
+        topk=None,
+        first=0,
+        experts=None,
+        _prepare=False,
+    ):
+        """Fused 1C2V BF16 gate GEMM + sqrtsoftplus TopK router + EP bucketing."""
+        num_experts = weight.shape[0]
+        k = topk or (6 if num_experts == 384 else 3 if num_experts == 128 else 0)
+        if k <= 0:
+            raise ValueError("specify topk for this expert count")
+        local = num_experts if experts is None else experts
+        if first < 0 or local <= 0 or first + local > num_experts:
+            raise ValueError("invalid expert ownership range")
+        operation = (
+            self._library.prepare_mega_gate if _prepare else self._library.mega_gate
+        )
+        local_ids, weights, counts, offsets, order, metadata = operation(
+            x,
+            weight,
+            correction_bias,
+            float(factor),
+            valid_rows,
+            dp_counts,
+            dp_stride or 0,
+            alternate_bias,
+            image_mask,
+            ids_out,
+            weights_out,
+            counts_out,
+            offsets_out,
+            order_out,
+            metadata_out,
+            workspace,
+            int(first),
+            int(local),
+            int(k),
+        )
+        return RoutingPlan(local_ids, weights, counts, offsets, order, metadata)
+
+    def bind_mega_gate(self, x, weight, correction_bias=None, **kwargs):
+        """Prepare stable outputs and JIT entries for mega_gate before Graph capture."""
+        num_experts = weight.shape[0]
+        k = kwargs.get("topk") or (
+            6 if num_experts == 384 else 3 if num_experts == 128 else 0
+        )
+        if k <= 0:
+            raise ValueError("specify topk for this expert count")
+        local = kwargs.get("experts")
+        if local is None:
+            local = num_experts
+        rows = x.shape[0]
+        kwargs.setdefault("ids_out", x.new_empty((rows, k), dtype=torch.int32))
+        kwargs.setdefault("weights_out", x.new_empty((rows, k), dtype=torch.float32))
+        kwargs.setdefault("counts_out", x.new_empty((local,), dtype=torch.int32))
+        kwargs.setdefault("offsets_out", x.new_empty((local + 1,), dtype=torch.int32))
+        kwargs.setdefault("order_out", x.new_empty((rows * k,), dtype=torch.int32))
+        kwargs.setdefault(
+            "metadata_out", x.new_empty((4 * (local + 1),), dtype=torch.int32)
+        )
+        self.mega_gate(x, weight, correction_bias, _prepare=True, **kwargs)
+        return partial(self.mega_gate, x, weight, correction_bias, **kwargs)

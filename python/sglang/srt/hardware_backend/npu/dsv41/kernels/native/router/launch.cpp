@@ -1,6 +1,7 @@
 #include "launch.h"
 #include "layout.h"
 #include "bucket_layout.h"
+#include "mega_gate_layout.h"
 #include "actual_entry.h"
 #include "torch.h"
 namespace {
@@ -29,6 +30,35 @@ native_jit::Kernel &bucket_entry(uint32_t experts, uint32_t workers) {
                 "-DROUTER_BUCKET_WORKERS=" + std::to_string(workers)}, workers);
     });
 }
+native_jit::Kernel &mega_gate_entry(const mega_gate::Plan &p) {
+    static thread_local native_jit::ActualEntries<14> entries;
+    return entries.get({p.hidden, p.experts, p.topk, p.local_experts, p.tile_m, p.tile_n, p.pm,
+                        p.pn, p.k_split, p.panel_k, p.dot_k, uint64_t(p.pin_weight_l1),
+                        uint64_t(p.has_dp), uint64_t(p.dp_int64)},
+                       [&] {
+                           std::vector<std::string> flags{"--cce-auto-sync=off"};
+                           auto field = [&](const char *name, uint64_t value) {
+                               flags.emplace_back(std::string("-DMEGA_GATE_") + name + "=" +
+                                                  std::to_string(value));
+                           };
+                           field("HIDDEN", p.hidden);
+                           field("EXPERTS", p.experts);
+                           field("TOPK", p.topk);
+                           field("LOCAL_EXPERTS", p.local_experts);
+                           field("TM", p.tile_m);
+                           field("TN", p.tile_n);
+                           field("PM", p.pm);
+                           field("PN", p.pn);
+                           field("KSPLIT", p.k_split);
+                           field("PANEL_K", p.panel_k);
+                           field("DOT_K", p.dot_k);
+                           field("PIN_W", p.pin_weight_l1);
+                           field("HAS_DP", p.has_dp);
+                           field("DP_INT64", p.dp_int64);
+                           return std::make_unique<native_jit::Kernel>(
+                               "mega_gate", "router/mega_gate.asc", flags, p.aic_workers);
+                       });
+}
 } // namespace
 extern "C" void dsv41_router_launch(void *stream, const router::Sources &s, const router::Plan &p,
                                     float factor) {
@@ -44,6 +74,13 @@ extern "C" void dsv41_route_bucket(void *stream, uint32_t workers, void *ids, vo
         (slots + router_bucket::kSlotsPerTask - 1) / router_bucket::kSlotsPerTask));
     bucket_entry(experts, workers).launch_persistent(stream, active,
         ids, local_ids, counts, offsets, order, metadata, histogram, slots, first, active);
+}
+extern "C" void dsv41_mega_gate_launch(void *stream, const mega_gate::Sources &s,
+                                       const mega_gate::Plan &p, float factor) {
+    mega_gate_entry(p).launch_persistent(
+        stream, p.aic_workers, s.x, s.weight, s.bias, s.local_ids, s.weights, s.counts, s.offsets,
+        s.order, s.metadata, s.live, s.alternate, s.images, s.dp_counts, s.workspace, factor,
+        p.rows, p.dp_stride, p.first_expert);
 }
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("precompile_router(int rows, int experts, int topk, int workers, int dp_stride=0, "
@@ -68,5 +105,22 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
                               workers <= native_host::core_count(c10_npu::current_device()),
                           "invalid route bucket worker plan");
               bucket_entry(uint32_t(experts), uint32_t(workers)).prepare();
+          });
+    m.def("precompile_mega_gate(int rows, int hidden, int experts, int topk, int local_experts, "
+          "int dp_stride=0, bool dp_int64=False) -> ()",
+          [](int64_t rows, int64_t hidden, int64_t experts, int64_t topk, int64_t local_experts,
+             int64_t dp_stride, bool dp_int64) {
+              const uint32_t aic =
+                  uint32_t(native_host::core_count(c10_npu::current_device(), true));
+              TORCH_CHECK(rows >= 0 && hidden > 0 && hidden % 16 == 0 && hidden <= 65535 &&
+                              experts > 0 && experts % 64 == 0 && topk > 0 &&
+                              topk <= router_layout::kMaxTopK && topk <= experts &&
+                              local_experts > 0 && local_experts <= experts && dp_stride >= 0,
+                          "invalid mega_gate precompile geometry");
+              auto plan = mega_gate::choose_plan(rows > 0 ? rows : 1, uint32_t(hidden),
+                                                 uint32_t(experts), uint32_t(topk), 0,
+                                                 uint32_t(local_experts), aic, dp_stride,
+                                                 dp_stride > 0, dp_stride > 0 && dp_int64);
+              mega_gate_entry(plan).prepare();
           });
 }

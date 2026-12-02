@@ -108,6 +108,116 @@ void bucket(const at::Tensor &ids, const at::Tensor &local_ids, const at::Tensor
                        scratch.data(), ids.numel(), int32_t(first), uint32_t(counts.numel()));
 }
 
+
+std::vector<at::Tensor>
+mega_gate_run(const at::Tensor &x, const at::Tensor &weight,
+              const std::optional<at::Tensor> &bias, double factor,
+              const std::optional<at::Tensor> &valid_rows,
+              const std::optional<at::Tensor> &dp_counts, int64_t dp_stride,
+              const std::optional<at::Tensor> &alt, const std::optional<at::Tensor> &images,
+              const std::optional<at::Tensor> &local_ids_out,
+              const std::optional<at::Tensor> &weights_out,
+              const std::optional<at::Tensor> &counts_out,
+              const std::optional<at::Tensor> &offsets_out,
+              const std::optional<at::Tensor> &order_out,
+              const std::optional<at::Tensor> &metadata_out,
+              const std::optional<at::Tensor> &workspace, int64_t first, int64_t local_experts,
+              int64_t requested_topk) {
+    const auto device = x.device();
+    check(x, at::kBFloat16, device);
+    check(weight, at::kBFloat16, device);
+    TORCH_CHECK_VALUE(x.dim() == 2 && weight.dim() == 2 && x.size(1) == weight.size(1),
+                      "mega_gate requires BF16 x[rows,hidden] and weight[experts,hidden]");
+    const int64_t m = x.size(0), h = x.size(1), e = weight.size(0);
+    TORCH_CHECK_VALUE(h > 0 && h % 16 == 0 && h <= 65535 && e > 0 && e % kExpertAlignment == 0,
+                      "mega_gate requires hidden%16==0 (<=65535) and experts%64==0");
+    const int64_t k = resolve_topk(e, requested_topk);
+    const int64_t le = local_experts > 0 ? local_experts : e;
+    TORCH_CHECK_VALUE(first >= 0 && le > 0 && first + le <= e &&
+                          m * k <= std::numeric_limits<int32_t>::max(),
+                      "invalid mega_gate local expert range or slot count");
+    TORCH_CHECK_VALUE(std::isfinite(factor), "factor must be finite");
+    if (bias)
+        check(*bias, at::kFloat, device, {e});
+    if (valid_rows)
+        check(*valid_rows, at::kInt, device, {1});
+    TORCH_CHECK_VALUE(bool(alt) == bool(images),
+                      "alternate_bias and image_mask must be provided together");
+    if (alt) {
+        check(*alt, at::kFloat, device, {e});
+        check(*images, at::kInt, device, {m});
+    }
+    if (dp_counts) {
+        TORCH_CHECK_VALUE(
+            !valid_rows && dp_stride > 0 && dp_counts->dim() == 1 &&
+                (dp_counts->scalar_type() == at::kInt || dp_counts->scalar_type() == at::kLong) &&
+                dp_counts->numel() * dp_stride == m && m <= INT32_MAX,
+            "invalid DP counts/stride geometry");
+        check(*dp_counts, dp_counts->scalar_type(), device);
+    } else {
+        TORCH_CHECK_VALUE(dp_stride == 0, "DP stride requires DP counts");
+    }
+
+    c10_npu::NPUGuard guard(device);
+    auto allocate = [&](const std::optional<at::Tensor> &value, at::ScalarType type,
+                        at::IntArrayRef shape) {
+        auto t = value ? *value : at::empty(shape, x.options().dtype(type));
+        check(t, type, device, shape);
+        return t;
+    };
+    auto local_ids = allocate(local_ids_out, at::kInt, {m, k});
+    auto weights = allocate(weights_out, at::kFloat, {m, k});
+    auto counts = allocate(counts_out, at::kInt, {le});
+    auto offsets = allocate(offsets_out, at::kInt, {le + 1});
+    auto order = allocate(order_out, at::kInt, {m * k});
+    auto metadata = allocate(metadata_out, at::kInt, {route_metadata::kWords * (le + 1)});
+    disjoint({local_ids, weights, counts, offsets, order, metadata, workspace},
+             {x, weight, bias, valid_rows, alt, images, dp_counts});
+
+    const int dev_idx = x.get_device();
+    const uint32_t aic_cores = u32(core_count(dev_idx, true));
+    const auto plan = mega_gate::choose_plan(
+        m > 0 ? m : 1, u32(h), u32(e), u32(k), int32_t(first), u32(le), aic_cores, dp_stride,
+        dp_counts.has_value(), dp_counts && dp_counts->scalar_type() == at::kLong);
+    TORCH_CHECK_VALUE(
+        mega_gate::Phase1UbLayout(1, plan.experts, plan.topk, plan.local_experts, plan.k_split)
+                .bytes <= arch2201::kUbBytes &&
+            mega_gate::Phase2UbLayout(plan.local_experts, plan.aiv_workers).total_bytes <=
+                arch2201::kUbBytes,
+        "mega_gate UB budget exceeded for requested geometry");
+
+    if (m == 0) {
+        if (!native_jit::preparing_only()) {
+            counts.zero_();
+            offsets.zero_();
+            metadata.zero_();
+            metadata[3].fill_(int32_t(route_metadata::kVersion));
+        }
+        return {local_ids, weights, counts, offsets, order, metadata};
+    }
+
+    auto stream = c10_npu::getCurrentNPUStream(dev_idx);
+    const auto acl_stream = stream.stream();
+    const uint64_t ws_bytes = mega_gate::workspace_bytes(plan);
+    if (workspace) {
+        check(*workspace, workspace->scalar_type(), device);
+        TORCH_CHECK_VALUE(uint64_t(workspace->numel()) * workspace->element_size() >= ws_bytes,
+                          "mega_gate workspace tensor too small");
+    }
+    const LaunchWorkspace scratch(workspace, ws_bytes, acl_stream);
+    for (const auto &t : {x, weight, local_ids, weights, counts, offsets, order, metadata})
+        record(t, stream);
+    for (const auto &t : {bias, valid_rows, alt, images, dp_counts, workspace})
+        track(t, stream);
+
+    mega_gate::Sources sources{
+        ptr(x),      ptr(weight),  ptr(bias),     ptr(local_ids), ptr(weights),
+        ptr(counts), ptr(offsets), ptr(order),    ptr(metadata),  ptr(valid_rows),
+        ptr(alt),    ptr(images),  ptr(dp_counts), scratch.data()};
+    dsv41_mega_gate_launch(acl_stream, sources, plan, f32(factor));
+    return {local_ids, weights, counts, offsets, order, metadata};
+}
+
 } // namespace
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("prepare_route_bucket(Tensor ids, Tensor local_ids, Tensor counts, Tensor offsets, "
@@ -136,6 +246,32 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
               TORCH_CHECK(ids && weights, "prepare requires preallocated TopK outputs");
               native_jit::PrepareOnlyScope prepare;
               return route(x, bias, factor, live, dp, stride, alternate, images, ids, weights, topk);
+          });
+    m.def("mega_gate(Tensor x, Tensor weight, Tensor? bias, float factor, Tensor? valid_rows, "
+          "Tensor? dp_counts, int dp_stride, Tensor? alternate_bias, Tensor? image_mask, "
+          "Tensor(a!)? local_ids_out, Tensor(b!)? weights_out, Tensor(c!)? counts_out, "
+          "Tensor(d!)? offsets_out, Tensor(e!)? order_out, Tensor(f!)? metadata_out, "
+          "Tensor(g!)? workspace, int first=0, int local_experts=0, int topk=0) -> Tensor[]",
+          &mega_gate_run);
+    m.def("prepare_mega_gate(Tensor x, Tensor weight, Tensor? bias, float factor, "
+          "Tensor? valid_rows, Tensor? dp_counts, int dp_stride, Tensor? alternate_bias, "
+          "Tensor? image_mask, Tensor(a!)? local_ids_out, Tensor(b!)? weights_out, "
+          "Tensor(c!)? counts_out, Tensor(d!)? offsets_out, Tensor(e!)? order_out, "
+          "Tensor(f!)? metadata_out, Tensor(g!)? workspace, int first=0, int local_experts=0, "
+          "int topk=0) -> Tensor[]",
+          [](const at::Tensor &x, const at::Tensor &weight, const std::optional<at::Tensor> &bias,
+             double factor, const std::optional<at::Tensor> &live,
+             const std::optional<at::Tensor> &dp, int64_t stride,
+             const std::optional<at::Tensor> &alternate, const std::optional<at::Tensor> &images,
+             const std::optional<at::Tensor> &local_ids, const std::optional<at::Tensor> &weights,
+             const std::optional<at::Tensor> &counts, const std::optional<at::Tensor> &offsets,
+             const std::optional<at::Tensor> &order, const std::optional<at::Tensor> &metadata,
+             const std::optional<at::Tensor> &workspace, int64_t first, int64_t local_experts,
+             int64_t topk) {
+              native_jit::PrepareOnlyScope prepare;
+              return mega_gate_run(x, weight, bias, factor, live, dp, stride, alternate, images,
+                                   local_ids, weights, counts, offsets, order, metadata, workspace,
+                                   first, local_experts, topk);
           });
 }
 } // namespace native_host

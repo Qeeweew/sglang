@@ -604,20 +604,73 @@ def adapt_forward(original):
             )
         metadata = moe_routing_metadata(hidden_states, method.e)
 
-        def run_window(x, counts, stride, valid, mask, *, out=None, window_budget=0):
-            routing = self._dsv41_resident_router.route(
-                self.gate(x, gemm_output_zero_allocator).float(),
-                self.gate.e_score_correction_bias,
-                factor=self.routed_scaling_factor,
-                first=method.first_expert,
-                experts=method.e,
-                valid_rows=valid,
-                dp_counts=counts,
-                dp_stride=stride,
-                alternate_bias=alternate if mask is not None else None,
-                image_mask=mask,
-                metadata_out=metadata,
+        from sglang.srt.runtime_context import get_exec
+
+        gate_weight = getattr(self.gate, "weight", None)
+        gate_bias = getattr(self.gate, "e_score_correction_bias", None)
+        use_mega_gate = (
+            isinstance(gate_weight, torch.Tensor)
+            and hasattr(self._dsv41_resident_router, "mega_gate")
+            and getattr(self.gate, "bias", None) is None
+            and hidden_states.device.type == "npu"
+            and gate_weight.device == hidden_states.device
+            and hidden_states.dtype == torch.bfloat16
+            and gate_weight.dtype == torch.bfloat16
+            and hidden_states.dim() == 2
+            and gate_weight.dim() == 2
+            and hidden_states.is_contiguous()
+            and gate_weight.is_contiguous()
+            and gate_weight.shape[0] % 64 == 0
+            and gate_weight.shape[1] == hidden_states.shape[1]
+            and hidden_states.shape[1] % 16 == 0
+            and hidden_states.shape[1] <= 65535
+            and (
+                gate_bias is None
+                or (
+                    isinstance(gate_bias, torch.Tensor)
+                    and gate_bias.dtype == torch.float32
+                )
             )
+            and (
+                alternate is None
+                or (
+                    isinstance(alternate, torch.Tensor)
+                    and alternate.dtype == torch.float32
+                )
+            )
+            and not get_exec().deterministic.enable_deterministic_inference
+        )
+
+        def run_window(x, counts, stride, valid, mask, *, out=None, window_budget=0):
+            if use_mega_gate:
+                routing = self._dsv41_resident_router.mega_gate(
+                    x,
+                    gate_weight,
+                    self.gate.e_score_correction_bias,
+                    factor=self.routed_scaling_factor,
+                    first=method.first_expert,
+                    experts=method.e,
+                    valid_rows=valid,
+                    dp_counts=counts,
+                    dp_stride=stride,
+                    alternate_bias=alternate if mask is not None else None,
+                    image_mask=mask,
+                    metadata_out=metadata,
+                )
+            else:
+                routing = self._dsv41_resident_router.route(
+                    self.gate(x, gemm_output_zero_allocator).float(),
+                    self.gate.e_score_correction_bias,
+                    factor=self.routed_scaling_factor,
+                    first=method.first_expert,
+                    experts=method.e,
+                    valid_rows=valid,
+                    dp_counts=counts,
+                    dp_stride=stride,
+                    alternate_bias=alternate if mask is not None else None,
+                    image_mask=mask,
+                    metadata_out=metadata,
+                )
             return method.routed(x, routing, out=out, window_budget=window_budget)
 
         routed = _run_expert_windows(
