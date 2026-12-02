@@ -6,7 +6,10 @@ import pytest
 import torch
 
 from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import int4_g32_a8
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.h32_quant import h32_quant
+from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.h32_quant import (
+    h32_quant,
+    swiglu_h32_quant,
+)
 
 
 pytestmark = pytest.mark.skipif(
@@ -388,3 +391,166 @@ def test_all_signed_products():
     invoke()
     expected = torch.arange(-8, 8).repeat(16) * factors
     torch.testing.assert_close(output.cpu().flatten(), expected.half(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "width,rows",
+    [(256, 4096), (2304, 65), (5120, 65), (2304, 1)],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_swiglu_h32_quant(width, rows, dtype):
+    import torch_npu  # noqa: F401
+
+    torch.npu.set_device(0)
+    limit = 10.0
+    gen = torch.Generator().manual_seed(137)
+    source = (torch.randn(rows, 2 * width, generator=gen) * 6.0).to(dtype)
+    source[0].zero_()
+    if rows > 1:
+        # Exercise clipping and large negative gate (exp overflow without NaN).
+        source[1, :width] = torch.tensor(
+            [-100.0, 50.0, -50.0, 0.0], dtype=dtype
+        ).repeat(width // 4)
+        source[1, width:] = torch.tensor(
+            [50.0, -50.0, 3.5, -2.25], dtype=dtype
+        ).repeat(width // 4)
+    matrix = torch.ones(1, 1)
+    for _ in range(5):
+        matrix = torch.cat(
+            (torch.cat((matrix, matrix), 1), torch.cat((matrix, -matrix), 1))
+        )
+    actual = source.npu()
+    codes, scale = swiglu_h32_quant(actual, limit)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=torch.npu.Stream(), auto_dispatch_capture=True):
+        replay_codes, replay_scale = swiglu_h32_quant(actual, limit)
+    for replay in (False, True):
+        if replay:
+            source = source.flip([1])
+            actual.copy_(source)
+            graph.replay()
+            codes, scale = replay_codes, replay_scale
+        gate = source[:, :width].float().clamp(max=limit)
+        up = source[:, width:].float().clamp(-limit, limit)
+        mid = (gate / (1.0 + torch.exp(-gate))) * up
+        natural = mid.reshape(-1, 32, 8).transpose(1, 2).reshape(rows, width)
+        rotated = (natural.reshape(-1, 32) @ matrix).reshape(rows, width)
+        peak = rotated.abs().amax(1)
+        expected = torch.where(peak > 0, peak / 127.0, torch.ones_like(peak))
+        assert torch.isfinite(scale.cpu()).all()
+        torch.testing.assert_close(scale.cpu(), expected, rtol=1e-5, atol=1e-6)
+        assert (
+            (codes.cpu().int() - rotated / expected[:, None]).abs().max() <= 0.501
+        )
+
+
+@pytest.mark.parametrize("capacity", [0, 6, 7, 150])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_swiglu_h32_quant_prefix_and_empty(capacity, dtype):
+    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
+        load_library,
+    )
+
+    import torch_npu  # noqa: F401
+
+    torch.npu.set_device(0)
+    width = 2304
+    limit = 10.0
+    if capacity == 0:
+        empty = torch.empty((0, 2 * width), dtype=dtype, device="npu")
+        codes, scale = swiglu_h32_quant(empty, limit)
+        assert codes.shape == (0, width) and codes.dtype == torch.int8
+        assert scale.shape == (0,) and scale.dtype == torch.float32
+        return
+
+    lib = load_library()
+    gen = torch.Generator().manual_seed(241)
+    routed = (torch.randn(capacity, 2 * width, generator=gen) * 6.0).to(dtype).npu()
+    codes = torch.full((capacity, width), -128, dtype=torch.int8, device="npu")
+    scales = torch.full((capacity,), -1.0, dtype=torch.float32, device="npu")
+    count = torch.tensor([capacity], dtype=torch.int32, device="npu")
+
+    def run():
+        lib.swiglu_h32_quant(routed, codes, scales, limit, count)
+
+    def check(live):
+        if live:
+            ref_codes, ref_scales = swiglu_h32_quant(routed[:live], limit)
+            assert torch.equal(codes[:live], ref_codes)
+            assert torch.equal(scales[:live], ref_scales)
+        assert (codes[live:] == -128).all().item()
+        assert (scales[live:] == -1.0).all().item()
+
+    run()
+    check(capacity)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=torch.npu.Stream(), auto_dispatch_capture=True):
+        run()
+    for live in (0, capacity // 2, capacity):
+        codes.fill_(-128)
+        scales.fill_(-1.0)
+        count.fill_(live)
+        routed.neg_()
+        graph.replay()
+        check(live)
+
+
+def test_shared_w8a8_fused_swiglu_h32():
+    from sglang.srt.hardware_backend.npu.dsv41.linear import SharedW8A8Method
+    from sglang.srt.hardware_backend.npu.utils import npu_format_cast
+
+    import torch_npu  # noqa: F401
+
+    torch.npu.set_device(0)
+    width, out_dim = 256, 512
+    limit = 10.0
+    gen = torch.Generator().manual_seed(311)
+    weights = torch.randint(-32, 32, (width, out_dim), generator=gen, dtype=torch.int8)
+    channel = torch.arange(out_dim, dtype=torch.float32).add_(512).div_(2**17)
+    bias = torch.randn(out_dim, generator=gen).bfloat16().npu()
+    layer = SimpleNamespace(
+        weight=npu_format_cast(weights.npu()),
+        weight_scale_inv=channel.npu(),
+        input_is_parallel=True,
+        tp_group=None,
+    )
+    method = SharedW8A8Method(interleaved=True)
+
+    # Guard checks: ineligible cases must return None for clean fallback.
+    gate_up_3d = (torch.randn(2, 7, 2 * width, generator=gen) * 4.0).bfloat16().npu()
+    assert SharedW8A8Method(interleaved=False).fused_swiglu_h32(layer, gate_up_3d, limit) is None
+    assert method.fused_swiglu_h32(layer, gate_up_3d, None) is None
+    assert (
+        method.fused_swiglu_h32(
+            SimpleNamespace(input_is_parallel=False, tp_group=None), gate_up_3d, limit
+        )
+        is None
+    )
+    assert (
+        method.fused_swiglu_h32(
+            layer, torch.empty((1, 2 * 5376), dtype=torch.bfloat16, device="npu"), limit
+        )
+        is None
+    )
+
+    def run():
+        pre = method.fused_swiglu_h32(layer, gate_up_3d, limit)
+        assert isinstance(pre, tuple)
+        return method.apply(layer, pre, bias=bias)
+
+    def check(out):
+        codes, scale = swiglu_h32_quant(gate_up_3d.reshape(-1, 2 * width), limit)
+        expected = (
+            SharedW8A8Method.from_quantized(layer, codes, scale, output_dtype=torch.bfloat16)
+            .reshape(2, 7, out_dim)
+            + bias
+        )
+        torch.testing.assert_close(out.cpu(), expected.cpu(), rtol=0, atol=0)
+
+    check(run())
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=torch.npu.Stream(), auto_dispatch_capture=True):
+        graph_out = run()
+    gate_up_3d.neg_()
+    graph.replay()
+    check(graph_out)

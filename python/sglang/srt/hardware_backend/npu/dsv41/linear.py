@@ -68,13 +68,55 @@ class SharedW8A8Method(UnquantizedLinearMethod):
         layer.weight.data = npu_format_cast(layer.weight.T.contiguous())
         layer.weight_scale_inv.data = layer.weight_scale_inv.flatten()
 
+    def fused_swiglu_h32(self, layer, gate_up, limit):
+        from sglang.srt.layers.linear import get_group_rank_size
+        from sglang.srt.runtime_context import get_forward
+
+        from .kernels.ops.h32_quant import swiglu_h32_quant
+
+        if (
+            not self.interleaved
+            or limit is None
+            or limit < 0
+            or not getattr(layer, "input_is_parallel", False)
+            or gate_up.device.type != "npu"
+            or gate_up.dtype not in (torch.bfloat16, torch.float16)
+            or gate_up.numel() == 0
+            or gate_up.shape[-1] % 512 != 0
+        ):
+            return None
+        width = gate_up.shape[-1] // 2
+        if width < 256 or width > 5120:
+            return None
+        tp_group = getattr(layer, "tp_group", None)
+        if tp_group is not None and get_forward().sp_active:
+            _, tp_size = get_group_rank_size(tp_group)
+            if tp_size > 1:
+                return None
+        codes, scale = swiglu_h32_quant(
+            gate_up.reshape(-1, gate_up.shape[-1]), float(limit)
+        )
+        return (codes, scale, gate_up.shape[:-1], gate_up.dtype)
+
     def apply(self, layer, x, bias=None):
         from .kernels.ops.h32_quant import h32_quant
 
+        if isinstance(x, tuple):
+            quantized, scale, lead_shape, out_dtype = x
+            if quantized.numel() == 0:
+                return quantized.new_empty(
+                    (*lead_shape, layer.weight_scale_inv.numel()), dtype=out_dtype
+                )
+            out = self.from_quantized(
+                layer, quantized, scale, output_dtype=out_dtype
+            ).reshape(*lead_shape, -1)
+            return out if bias is None else out + bias
         if x.numel() == 0:
             return x.new_empty((*x.shape[:-1], layer.weight_scale_inv.numel()))
         quantized, scale = h32_quant(x.reshape(-1, x.shape[-1]), self.interleaved)
-        out = self.from_quantized(layer, quantized, scale).reshape(*x.shape[:-1], -1)
+        out = self.from_quantized(
+            layer, quantized, scale, output_dtype=x.dtype
+        ).reshape(*x.shape[:-1], -1)
         return out if bias is None else out + bias
 
     @staticmethod

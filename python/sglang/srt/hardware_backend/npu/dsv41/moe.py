@@ -398,7 +398,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         return inverse, gate_up, activated, values, invoke
 
     def _routed_g32(self, x, routing, *, out=None, window_budget=0):
-        from .kernels.ops.h32_quant import h32_quant
+        from .kernels.ops.h32_quant import h32_quant, swiglu_h32_quant
 
         _, (storage, inverse, gate_up, mid, values) = self.routed_storage(
             x, routing, torch.bfloat16, window_budget=window_budget
@@ -430,10 +430,19 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
                 out=gate_up,
             )
             count = metadata[1:2]
-            activation(self.i, limit=self.limit, dtype="bf16", prefix=True)(
-                gate_up, out=mid, rows=count
-            )
-            codes, scale = h32_quant(mid, True, count=count)
+            if (
+                256 <= self.i <= 5120
+                and self.i % 256 == 0
+                and gate_up.dtype in (torch.bfloat16, torch.float16)
+            ):
+                codes, scale = swiglu_h32_quant(
+                    gate_up, float(self.limit), count=count
+                )
+            else:
+                activation(self.i, limit=self.limit, dtype="bf16", prefix=True)(
+                    gate_up, out=mid, rows=count
+                )
+                codes, scale = h32_quant(mid, True, count=count)
             projections.down.from_quantized(
                 codes,
                 scale,

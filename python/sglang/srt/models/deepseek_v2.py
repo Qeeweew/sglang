@@ -488,13 +488,24 @@ class DeepseekV2MLP(nn.Module):
             if _is_hip:
                 x = _hip_act.silu_and_mul_clamp(self, gate_up)
             elif _is_npu:
-                x = torch.ops.npu.npu_clipped_swiglu(
-                    gate_up,
-                    alpha=1,
-                    limit=self.swiglu_limit,
-                    bias=0,
-                    interleaved=False,
+                fused = getattr(
+                    getattr(self.down_proj, "quant_method", None),
+                    "fused_swiglu_h32",
+                    None,
                 )
+                x = (
+                    None
+                    if fused is None
+                    else fused(self.down_proj, gate_up, self.swiglu_limit)
+                )
+                if x is None:
+                    x = torch.ops.npu.npu_clipped_swiglu(
+                        gate_up,
+                        alpha=1,
+                        limit=self.swiglu_limit,
+                        bias=0,
+                        interleaved=False,
+                    )
             else:
                 M, N = gate_up.shape
                 x = gate_up.new_empty((M, N // 2))
