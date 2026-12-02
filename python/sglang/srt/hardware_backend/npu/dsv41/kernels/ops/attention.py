@@ -45,7 +45,17 @@ class _NativeAttention:
         self.capacity, self.ring = capacity, bool(ring)
         self.window_rows, self.cores = window_rows, cores
 
-    def empty(self, q, out, positions=None):
+    def empty(
+        self,
+        q,
+        out,
+        positions=None,
+        *,
+        rope_cos=None,
+        rope_sin=None,
+        apply_q_rope=False,
+        apply_o_rope=False,
+    ):
         if q.ndim != 3 or q.shape[1] != self.heads or q.device.type != "npu":
             raise ValueError("empty Q must match BF16[0,H,D] on NPU")
         if not 0 < q.shape[2] <= 512 or q.shape[2] % 16:
@@ -56,6 +66,11 @@ class _NativeAttention:
         _tensor(out, q.dtype, q.shape, q.device, "output")
         if positions is not None:
             _tensor(positions, torch.int32, (0,), q.device, "positions")
+        if apply_q_rope or apply_o_rope:
+            if rope_cos is None or rope_sin is None:
+                raise ValueError("fused attention RoPE requires FP32 cos and sin")
+            _tensor(rope_cos, torch.float32, (0, 32), q.device, "rope_cos")
+            _tensor(rope_sin, torch.float32, (0, 32), q.device, "rope_sin")
 
     def bind(
         self,
@@ -75,6 +90,11 @@ class _NativeAttention:
         *,
         verify_ring=None,
         positions=None,
+        rope_cos=None,
+        rope_sin=None,
+        apply_q_rope=False,
+        apply_o_rope=False,
+        q_norm_eps=0.0,
     ):
         if q.ndim != 3 or q.device.type != "npu":
             raise ValueError("requires BF16 Q[T,H,D] on NPU")
@@ -101,6 +121,19 @@ class _NativeAttention:
             _tensor(window, torch.int32, (tokens, 1), device, "window lengths")
         if positions is not None:
             _tensor(positions, torch.int32, (tokens,), device, "positions")
+        apply_q_rope = bool(apply_q_rope)
+        apply_o_rope = bool(apply_o_rope)
+        q_norm_eps = float(q_norm_eps)
+        if apply_q_rope or apply_o_rope:
+            if rope_cos is None or rope_sin is None:
+                raise ValueError("fused attention RoPE requires FP32 cos and sin")
+            if width < 64 or width % 64:
+                raise ValueError("fused attention RoPE requires width multiple of 64")
+            _tensor(rope_cos, torch.float32, (tokens, 32), device, "rope_cos")
+            _tensor(rope_sin, torch.float32, (tokens, 32), device, "rope_sin")
+        else:
+            rope_cos = None
+            rope_sin = None
         columns, selected_rows, capacity = 0, 0, self.capacity
         if self.mode == 1:
             columns, selected_rows = compressed_table.shape[1], indices.shape[-1]
@@ -142,7 +175,7 @@ class _NativeAttention:
             window,
             sinks,
         )
-        require_disjoint((out,), (*inputs, positions))
+        require_disjoint((out,), (*inputs, positions, rope_cos, rope_sin))
         native = load_library()
         args = (
             *inputs,
@@ -156,6 +189,11 @@ class _NativeAttention:
             self.cores,
             verify_ring,
             positions,
+            rope_cos,
+            rope_sin,
+            apply_q_rope,
+            apply_o_rope,
+            q_norm_eps,
         )
         native.prepare_attention(*args)
         launch = native.attention
@@ -167,6 +205,7 @@ class WindowAttention:
 
     Optional INT32 positions give the absolute position within each request.
     Negative positions have no visible keys.
+    Optional fused Q-RoPE, O-RoPE (trailing 64 dims), and weightless Q-RMSNorm.
     """
 
     def __init__(self, *, heads=64, window_rows=128, cores=0):
@@ -188,9 +227,22 @@ class WindowAttention:
         out,
         verify_ring=None,
         positions=None,
+        rope_cos=None,
+        rope_sin=None,
+        apply_q_rope=False,
+        apply_o_rope=False,
+        q_norm_eps=0.0,
     ):
         if q.shape[0] == 0:
-            self.kernel.empty(q, out, positions)
+            self.kernel.empty(
+                q,
+                out,
+                positions,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+                apply_q_rope=apply_q_rope,
+                apply_o_rope=apply_o_rope,
+            )
             return lambda: None
         if block_table.ndim != 2 or block_table.shape[1] < 1:
             raise ValueError(
@@ -216,6 +268,11 @@ class WindowAttention:
             out,
             verify_ring=verify_ring,
             positions=positions,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            apply_q_rope=apply_q_rope,
+            apply_o_rope=apply_o_rope,
+            q_norm_eps=q_norm_eps,
         )
 
     def __call__(
@@ -231,6 +288,11 @@ class WindowAttention:
         out=None,
         verify_ring=None,
         positions=None,
+        rope_cos=None,
+        rope_sin=None,
+        apply_q_rope=False,
+        apply_o_rope=False,
+        q_norm_eps=0.0,
     ):
         out = q.new_empty(q.shape) if out is None else out
         self.bind(
@@ -244,6 +306,11 @@ class WindowAttention:
             out=out,
             verify_ring=verify_ring,
             positions=positions,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            apply_q_rope=apply_q_rope,
+            apply_o_rope=apply_o_rope,
+            q_norm_eps=q_norm_eps,
         )()
         return out
 
@@ -255,6 +322,7 @@ class SparseAttention:
     All compressed inputs remain explicit alongside SWA and sink tensors.
     Optional INT32 positions also set the compressed causal cutoff and disable
     window reuse.
+    Optional fused Q-RoPE, O-RoPE (trailing 64 dims), and weightless Q-RMSNorm.
     """
 
     def __init__(
@@ -297,9 +365,22 @@ class SparseAttention:
         out,
         verify_ring=None,
         positions=None,
+        rope_cos=None,
+        rope_sin=None,
+        apply_q_rope=False,
+        apply_o_rope=False,
+        q_norm_eps=0.0,
     ):
         if q.shape[0] == 0:
-            self.kernel.empty(q, out, positions)
+            self.kernel.empty(
+                q,
+                out,
+                positions,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+                apply_q_rope=apply_q_rope,
+                apply_o_rope=apply_o_rope,
+            )
             return lambda: None
         if self.window_reuse and positions is None and block_table.shape[0] != 1:
             raise ValueError("window reuse requires a single request")
@@ -330,6 +411,11 @@ class SparseAttention:
             out,
             verify_ring=verify_ring,
             positions=positions,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            apply_q_rope=apply_q_rope,
+            apply_o_rope=apply_o_rope,
+            q_norm_eps=q_norm_eps,
         )
 
     def __call__(
@@ -350,6 +436,11 @@ class SparseAttention:
         out=None,
         verify_ring=None,
         positions=None,
+        rope_cos=None,
+        rope_sin=None,
+        apply_q_rope=False,
+        apply_o_rope=False,
+        q_norm_eps=0.0,
     ):
         out = q.new_empty(q.shape) if out is None else out
         self.bind(
@@ -368,6 +459,11 @@ class SparseAttention:
             out=out,
             verify_ring=verify_ring,
             positions=positions,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            apply_q_rope=apply_q_rope,
+            apply_o_rope=apply_o_rope,
+            q_norm_eps=q_norm_eps,
         )()
         return out
 
@@ -380,19 +476,86 @@ class DraftAttention:
             heads, 2, capacity=capacity, window_rows=window_rows, cores=cores
         )
 
-    def bind(self, q, kv, table, cu, lengths, sinks, *, out):
+    def bind(
+        self,
+        q,
+        kv,
+        table,
+        cu,
+        lengths,
+        sinks,
+        *,
+        out,
+        rope_cos=None,
+        rope_sin=None,
+        apply_q_rope=False,
+        apply_o_rope=False,
+        q_norm_eps=0.0,
+    ):
         if q.shape[0] == 0:
-            self.kernel.empty(q, out)
+            self.kernel.empty(
+                q,
+                out,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+                apply_q_rope=apply_q_rope,
+                apply_o_rope=apply_o_rope,
+            )
             return lambda: None
         if table.ndim != 2 or table.shape[1] < 1 or cu.numel() != table.shape[0] + 1:
             raise ValueError(
                 "draft attention requires exact request boundaries and a positive page table"
             )
         return self.kernel.bind(
-            q, kv, None, None, table, None, cu, lengths, None, None, None, sinks, out
+            q,
+            kv,
+            None,
+            None,
+            table,
+            None,
+            cu,
+            lengths,
+            None,
+            None,
+            None,
+            sinks,
+            out,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            apply_q_rope=apply_q_rope,
+            apply_o_rope=apply_o_rope,
+            q_norm_eps=q_norm_eps,
         )
 
-    def __call__(self, q, kv, table, cu, lengths, sinks, *, out=None):
+    def __call__(
+        self,
+        q,
+        kv,
+        table,
+        cu,
+        lengths,
+        sinks,
+        *,
+        out=None,
+        rope_cos=None,
+        rope_sin=None,
+        apply_q_rope=False,
+        apply_o_rope=False,
+        q_norm_eps=0.0,
+    ):
         out = torch.empty_like(q) if out is None else out
-        self.bind(q, kv, table, cu, lengths, sinks, out=out)()
+        self.bind(
+            q,
+            kv,
+            table,
+            cu,
+            lengths,
+            sinks,
+            out=out,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            apply_q_rope=apply_q_rope,
+            apply_o_rope=apply_o_rope,
+            q_norm_eps=q_norm_eps,
+        )()
         return out

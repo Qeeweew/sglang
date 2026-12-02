@@ -9,8 +9,8 @@ namespace native_host {
 attention::Config attention_geometry(int64_t tokens, int64_t heads, int64_t batch, int64_t columns,
                                      int64_t compressed_columns, int64_t capacity, int64_t ratio,
                                      int64_t mode, int64_t cores, bool ring, int64_t width,
-                                     int64_t page_rows, int64_t window_rows,
-                                     int64_t selected_rows) {
+                                     int64_t page_rows, int64_t window_rows, int64_t selected_rows,
+                                     bool apply_q_rope, bool apply_o_rope, double q_norm_eps) {
     TORCH_CHECK_VALUE(
         heads > 0 && heads <= attention::kHeadCapacity &&
             heads % attention::kMatrixFractalRows == 0 && width > 0 &&
@@ -33,9 +33,12 @@ attention::Config attention_geometry(int64_t tokens, int64_t heads, int64_t batc
                            compressed_columns > 0)) &&
             (!ring || (mode == 1 && batch == 1)),
         "invalid attention mode/window/selected capacity");
+    TORCH_CHECK_VALUE(!(apply_q_rope || apply_o_rope) ||
+                          (width >= attention::kRoPEDim && width % attention::kRoPEDim == 0),
+                      "fused attention RoPE requires head width to be a positive multiple of 64");
+    TORCH_CHECK_VALUE(std::isfinite(q_norm_eps) && q_norm_eps >= 0.0,
+                      "q_norm_eps must be finite and nonnegative");
     int tile_rows = heads;
-    // A single query has no next Cube task to overlap the mandatory tiny-MMAD
-    // fence. Use the next legal M extent; this extent is derived from the bound geometry.
     if (mode == 0 && tokens <= cores &&
         heads * attention::kDotRows / attention::kMatrixFractalElements <
             arch2201::kUnfencedMmadFractals)
@@ -45,27 +48,35 @@ attention::Config attention_geometry(int64_t tokens, int64_t heads, int64_t batc
     while ((int64_t(1) << shift) < compressed_page_rows)
         ++shift;
     bool power_of_two = (int64_t(1) << shift) == compressed_page_rows;
-    return {int(tokens),
-            int(heads),
-            int(width),
-            int(batch),
-            int(columns),
-            int(compressed_columns),
-            int(page_rows),
-            compressed_page_rows,
-            int(window_rows),
-            int(selected_rows),
-            int(capacity),
-            int(ratio),
-            int(mode),
-            int(cores),
-            tile_rows,
-            power_of_two ? shift : -1,
-            int32_t(power_of_two ? shift + (ratio - 1) : -1),
-            ring,
-            false,
-            false,
-            1.0f / std::sqrt(float(width))};
+    attention::Config cfg{int(tokens),
+                          int(heads),
+                          int(width),
+                          int(batch),
+                          int(columns),
+                          int(compressed_columns),
+                          int(page_rows),
+                          compressed_page_rows,
+                          int(window_rows),
+                          int(selected_rows),
+                          int(capacity),
+                          int(ratio),
+                          int(mode),
+                          int(cores),
+                          tile_rows,
+                          power_of_two ? shift : -1,
+                          int32_t(power_of_two ? shift + (ratio - 1) : -1),
+                          ring,
+                          false,
+                          false,
+                          1.0f / std::sqrt(float(width))};
+    cfg.apply_q_rope = apply_q_rope;
+    cfg.apply_o_rope = apply_o_rope;
+    cfg.q_norm_eps = float(q_norm_eps);
+    cfg.split_kv = (mode == int32_t(attention::Mode::Sparse) && tokens > 0 && tokens <= cores / 2 &&
+                    selected_rows >= 256 && selected_rows % 256 == 0 && !ring)
+                       ? 2
+                       : 1;
+    return cfg;
 }
 namespace {
 int64_t selected_cores(int64_t device, int64_t requested) {
@@ -77,11 +88,12 @@ int64_t selected_cores(int64_t device, int64_t requested) {
 int64_t workspace(int64_t tokens, int64_t heads, int64_t batch, int64_t columns,
                   int64_t compressed_columns, int64_t capacity, int64_t ratio, int64_t mode,
                   int64_t device, bool ring, int64_t width, int64_t page_rows, int64_t window_rows,
-                  int64_t selected_rows, int64_t cores) {
+                  int64_t selected_rows, int64_t cores, bool apply_q_rope, bool apply_o_rope) {
     c10_npu::NPUGuard guard(at::Device(c10::DeviceType::PrivateUse1, device));
     return attention::workspace_bytes(attention_geometry(
         tokens, heads, batch, columns, compressed_columns, capacity, ratio, mode,
-        selected_cores(device, cores), ring, width, page_rows, window_rows, selected_rows));
+        selected_cores(device, cores), ring, width, page_rows, window_rows, selected_rows,
+        apply_q_rope, apply_o_rope));
 }
 using VerifyRing = std::tuple<at::Tensor, at::Tensor, int64_t>;
 
@@ -94,7 +106,9 @@ void run(const at::Tensor &q, const at::Tensor &kv, const std::optional<at::Tens
          const at::Tensor &sinks, const at::Tensor &out, const std::optional<at::Tensor> &workspace,
          int64_t capacity, int64_t ratio, int64_t mode, bool ring, int64_t window_rows,
          int64_t cores, const std::optional<VerifyRing> &verify_ring,
-         const std::optional<at::Tensor> &positions) {
+         const std::optional<at::Tensor> &positions, const std::optional<at::Tensor> &cos,
+         const std::optional<at::Tensor> &sin, bool apply_q_rope, bool apply_o_rope,
+         double q_norm_eps) {
     const auto device = q.device();
     TORCH_CHECK_VALUE(q.dim() == 3 && table.dim() == 2 && table.size(0) > 0 && table.size(1) > 0 &&
                           kv.dim() == 4 && kv.size(0) > 0 && kv.size(2) == 1,
@@ -105,7 +119,7 @@ void run(const at::Tensor &q, const at::Tensor &kv, const std::optional<at::Tens
         q.size(0), q.size(1), table.size(0), table.size(1),
         compressed_table && compressed_table->dim() == 2 ? compressed_table->size(1) : 0, capacity,
         ratio, mode, selected_cores(device.index(), cores), ring && !positions, q.size(2), kv.size(1),
-        window_rows, selected_rows);
+        window_rows, selected_rows, apply_q_rope, apply_o_rope, q_norm_eps);
     check(q, at::kBFloat16, device);
     check(kv, at::kBFloat16, device, {kv.size(0), c.page_rows, 1, c.width});
     check(table, at::kInt, device, {c.batch, c.columns});
@@ -121,6 +135,11 @@ void run(const at::Tensor &q, const at::Tensor &kv, const std::optional<at::Tens
                           "explicit positions require causal paged attention");
         check(*positions, at::kInt, device, {c.tokens});
         c.explicit_positions = true;
+    }
+    if (apply_q_rope || apply_o_rope) {
+        TORCH_CHECK_VALUE(cos && sin, "fused attention RoPE requires FP32 cos and sin tables");
+        check(*cos, at::kFloat, device, {c.tokens, attention::kRoPEDim / 2});
+        check(*sin, at::kFloat, device, {c.tokens, attention::kRoPEDim / 2});
     }
     if (mode == 1) {
         TORCH_CHECK_VALUE(compressed && indices && compressed_table && compressed_lengths &&
@@ -155,9 +174,9 @@ void run(const at::Tensor &q, const at::Tensor &kv, const std::optional<at::Tens
         check(*workspace, at::kByte, device);
         TORCH_CHECK_VALUE(workspace->numel() >= bytes, "attention workspace too small");
     }
-    disjoint({out, workspace}, {q, kv, compressed, indices, table, compressed_table, cu, lengths,
-                              compressed_lengths, residual, window, sinks, verify_requests,
-                              verify_pending, positions});
+    disjoint({out, workspace},
+             {q, kv, compressed, indices, table, compressed_table, cu, lengths, compressed_lengths,
+              residual, window, sinks, verify_requests, verify_pending, positions, cos, sin});
     if (!c.tokens)
         return;
     auto launch = [&] {
@@ -169,7 +188,7 @@ void run(const at::Tensor &q, const at::Tensor &kv, const std::optional<at::Tens
         track(workspace, stream);
         for (const auto &t :
              {compressed, indices, compressed_table, compressed_lengths, residual, window,
-              verify_requests, verify_pending, positions})
+              verify_requests, verify_pending, positions, cos, sin})
             track(t, stream);
         attention::Arguments a{{uintptr_t(ptr(q)), uintptr_t(ptr(kv)), uintptr_t(ptr(compressed)),
                                 uintptr_t(ptr(indices)), uintptr_t(ptr(table)),
@@ -181,6 +200,8 @@ void run(const at::Tensor &q, const at::Tensor &kv, const std::optional<at::Tens
         a.sources.verify_requests = uintptr_t(ptr(verify_requests));
         a.sources.verify_pending = uintptr_t(ptr(verify_pending));
         a.sources.positions = uintptr_t(ptr(positions));
+        a.sources.cos = (apply_q_rope || apply_o_rope) ? uintptr_t(ptr(cos)) : 0;
+        a.sources.sin = (apply_q_rope || apply_o_rope) ? uintptr_t(ptr(sin)) : 0;
         dsv41_attention_launch(acl_stream, a);
     };
     if constexpr (Prepare) {
@@ -197,14 +218,17 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
           "compressed_columns, "
           "int capacity, int ratio, int mode, int device, bool ring, int width=512, int "
           "page_rows=128, "
-          "int window_rows=128, int selected_rows=512, int cores=0) -> int",
+          "int window_rows=128, int selected_rows=512, int cores=0, bool apply_q_rope=False, "
+          "bool apply_o_rope=False) -> int",
           &workspace);
     const std::string schema =
         "(Tensor q, Tensor kv, Tensor? compressed, Tensor? indices, Tensor table, "
         "Tensor? compressed_table, Tensor cu, Tensor lengths, Tensor? compressed_lengths, "
         "Tensor? residual, Tensor? window, Tensor sinks, Tensor(a!) out, Tensor(b!)? workspace, "
         "int capacity, int ratio, int mode, bool ring, int window_rows=128, int cores=0, "
-        "(Tensor, Tensor, int)? verify_ring=None, Tensor? positions=None) -> ()";
+        "(Tensor, Tensor, int)? verify_ring=None, Tensor? positions=None, "
+        "Tensor? cos=None, Tensor? sin=None, bool apply_q_rope=False, bool apply_o_rope=False, "
+        "float q_norm_eps=0.0) -> ()";
     m.def(("attention" + schema).c_str(), &run<false>);
     m.def(("prepare_attention" + schema).c_str(), &run<true>);
 }

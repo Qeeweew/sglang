@@ -2941,7 +2941,7 @@ class MQALayer(MqaAttentionBase):
         # its normal causally-indexed store from attn_k = kv.
         attn_k = kv if kv is not None else q
 
-        # HIP: the attention kernel may apply the inverse RoPE itself; the else-branch below keeps it
+        # HIP / 910B V4.1: the attention kernel may apply the inverse RoPE itself; the else-branch below keeps it
         inv_rope = (
             _hip.attention_inv_rope(
                 self,
@@ -2952,7 +2952,13 @@ class MQALayer(MqaAttentionBase):
                 and _wo_a_fp8_mxscale_fused_invrope is not None,
             )
             if _is_hip
-            else None
+            else (
+                _dsv41_projection.fused_o_rope(
+                    self, forward_batch, positions, attn_backend
+                )
+                if _is_npu and self.is_dsv41 and q_out is None
+                else None
+            )
         )
         wo_a_quant_freqs = None
         if unified:
@@ -3067,16 +3073,17 @@ class MQALayer(MqaAttentionBase):
             )
 
             if _is_npu:
-                cos4, sin4 = self._get_npu_rope_position_cache(
-                    forward_batch, positions, o.dtype, inverse=True
-                )
-                Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                    o,
-                    None,
-                    cos4,
-                    sin4,
-                    qk_nope_dim=self.qk_nope_head_dim,
-                )
+                if inv_rope is None:
+                    cos4, sin4 = self._get_npu_rope_position_cache(
+                        forward_batch, positions, o.dtype, inverse=True
+                    )
+                    Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                        o,
+                        None,
+                        cos4,
+                        sin4,
+                        qk_nope_dim=self.qk_nope_head_dim,
+                    )
             elif inv_rope is None and not fuse_rope_wo_a and not fuse_rope_quant:
                 # The fused path folds this in; it must not run twice.
                 fused_rope_inplace(

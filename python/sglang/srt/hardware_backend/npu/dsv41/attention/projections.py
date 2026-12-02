@@ -546,19 +546,45 @@ def adapt_prepare(original_prepare):
             )
         q, _ = self.wq_b(q_lora)
         q = q.view(-1, self.n_local_heads, self.head_dim)
-        if self.q_head_norm:
-            q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
-        Dsv4NpuRoPE.apply_rotary_mul_inplace(
-            q,
-            None,
-            cos,
-            sin,
-            qk_nope_dim=self.qk_nope_head_dim,
-        )
-        if q_out is not None:
-            if q_out.dtype != torch.bfloat16:
-                raise ValueError("V4.1/910B Q storage must be BF16")
-            q_out.copy_(q)
+        fused_q = False
+        if (
+            q_out is None
+            and getattr(attn_backend, "supports_fused_rope", False)
+            and self.qk_rope_head_dim == 64
+            and self.head_dim == 512
+            and isinstance(cos, _CompactRope)
+        ):
+            cos_t, sin_t, inverse = cos._dsv41_compact_rope
+            if (
+                not inverse
+                and cos_t.dtype == torch.float32
+                and sin_t.dtype == torch.float32
+                and cos_t.device == q.device
+                and sin_t.device == q.device
+                and cos_t.shape == (q.shape[0], 32)
+                and sin_t.shape == (q.shape[0], 32)
+            ):
+                attn_backend._set_pending_q_rope(
+                    self.layer_id,
+                    cos_t,
+                    sin_t,
+                    float(self.eps) if self.q_head_norm else 0.0,
+                )
+                fused_q = True
+        if not fused_q:
+            if self.q_head_norm:
+                q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+            Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                q,
+                None,
+                cos,
+                sin,
+                qk_nope_dim=self.qk_nope_head_dim,
+            )
+            if q_out is not None:
+                if q_out.dtype != torch.bfloat16:
+                    raise ValueError("V4.1/910B Q storage must be BF16")
+                q_out.copy_(q)
         if self.compress_ratio in (1, 2) and (
             self.compressor is not None or self.indexer is not None
         ):
@@ -572,6 +598,30 @@ def adapt_prepare(original_prepare):
         return (q, None)
 
     return prepare
+
+
+
+def fused_o_rope(layer, forward_batch, positions, attn_backend):
+    """Return FP32 (cos, sin) [T, 32] when 910B attention fuses inverse O-RoPE."""
+    if (
+        not enabled()
+        or not getattr(attn_backend, "supports_fused_rope", False)
+        or not getattr(layer, "is_dsv41", False)
+        or getattr(layer, "qk_rope_head_dim", 0) != 64
+        or getattr(layer, "head_dim", 0) != 512
+        or positions.device.type != "npu"
+    ):
+        return None
+    trig = cached_rope(layer.freqs_cis, positions, forward_batch)
+    if (
+        trig.cos.dtype != torch.float32
+        or trig.sin.dtype != torch.float32
+        or trig.cos.ndim != 2
+        or trig.cos.shape[1] != 32
+        or trig.sin.shape != trig.cos.shape
+    ):
+        return None
+    return (trig.cos, trig.sin)
 
 
 def adapt_rope_positions(original_rope_positions):

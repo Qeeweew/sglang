@@ -101,6 +101,8 @@ class DSV41AttentionBackend(AttentionBackend):
         self._tail_saved = None
         self._ced_pending = None
         self.invalid_requests = set()
+        self.supports_fused_rope = True
+        self._pending_q_rope = None
         if self.ced_enabled:
             from sglang.srt.hardware_backend.npu.dsv41.prefill.replay import (
                 ced_tail_window,
@@ -1131,9 +1133,31 @@ class DSV41AttentionBackend(AttentionBackend):
                 ),
             )
 
+    def _set_pending_q_rope(self, layer_id, cos, sin, q_norm_eps=0.0):
+        self._pending_q_rope = (layer_id, cos, sin, q_norm_eps)
+
+    def _pop_pending_q_rope(self, layer_id):
+        pending = getattr(self, "_pending_q_rope", None)
+        self._pending_q_rope = None
+        if pending is not None and pending[0] == layer_id:
+            return pending[1:]
+        return None
+
     def forward(
         self, q, k, v, layer, forward_batch, *, compress_ratio, attn_sink, **kwargs
     ):
+        pending = self._pop_pending_q_rope(layer.layer_id)
+        inv_rope = kwargs.get("inv_rope")
+        rope_cos, rope_sin = None, None
+        apply_q_rope, apply_o_rope, q_norm_eps = False, False, 0.0
+        if pending is not None:
+            rope_cos, rope_sin, q_norm_eps = pending
+            apply_q_rope = True
+        if inv_rope is not None:
+            o_cos, o_sin = inv_rope
+            if rope_cos is None:
+                rope_cos, rope_sin = o_cos, o_sin
+            apply_o_rope = True
         m = self.forward_metadata
         source = m.tail_source
         m = getattr(m, "group_queries", None) or m
@@ -1165,6 +1189,11 @@ class DSV41AttentionBackend(AttentionBackend):
                 window,
                 verify_ring=verify_ring,
                 positions=positions,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+                apply_q_rope=apply_q_rope,
+                apply_o_rope=apply_o_rope,
+                q_norm_eps=q_norm_eps,
             )
         r = compress_ratio
         return m.sparse[r](
@@ -1182,4 +1211,9 @@ class DSV41AttentionBackend(AttentionBackend):
             sinks,
             verify_ring=verify_ring,
             positions=positions,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            apply_q_rope=apply_q_rope,
+            apply_o_rope=apply_o_rope,
+            q_norm_eps=q_norm_eps,
         )

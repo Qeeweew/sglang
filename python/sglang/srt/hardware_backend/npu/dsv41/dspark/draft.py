@@ -41,6 +41,7 @@ class DSV41DraftBackend(AttentionBackend):
         self.page_metadata = DraftPageMetadata(device=self.device)
         attn_tp = 1 if group_cp2_dp2.enabled() else get_parallel().attn_tp_size
         self.local_heads = runner.model_config.hf_config.num_attention_heads // attn_tp
+        self.supports_fused_rope = True
         self.capacity = runner.server_args.max_running_requests
         self.window_capacity = 256
         table_capacity = self.req_pool.req_to_token.shape[1]
@@ -233,6 +234,11 @@ class DSV41DraftBackend(AttentionBackend):
             meta.cu,
             meta.lengths,
             attn_sink.contiguous(),
+            rope_cos=kwargs.get("rope_cos"),
+            rope_sin=kwargs.get("rope_sin"),
+            apply_q_rope=kwargs.get("apply_q_rope", False),
+            apply_o_rope=kwargs.get("apply_o_rope", False),
+            q_norm_eps=kwargs.get("q_norm_eps", 0.0),
         )
 
     def mirror_group_swa(self, stages):
@@ -630,19 +636,44 @@ def adapt_forward(original_attention):
         low = self.q_norm(low)
         q, _ = self.wq_b(low)
         q = q.view(-1, self.n_local_heads, self.head_dim)
-        if self.q_head_norm:
-            q = torch_npu.npu_rms_norm(q, self._q_post_norm_weight, self.eps)[0]
-        q = rotate(op, q, trig)
-        o = backend.forward(
-            q,
-            kv,
-            kv,
-            self.attn,
-            forward_batch,
-            attn_sink=self._local_attn_sink(kernel_num_heads=self.n_local_heads),
-            save_kv_cache=False,
+        use_fused_rope = (
+            getattr(backend, "supports_fused_rope", False)
+            and getattr(self, "qk_rope_head_dim", self.head_dim - getattr(self, "qk_nope_head_dim", 0)) == 64
+            and self.head_dim == 512
+            and trig.cos.dtype == torch.float32
+            and trig.sin.dtype == torch.float32
+            and trig.cos.shape == (q.shape[0], 32)
+            and trig.sin.shape == (q.shape[0], 32)
         )
-        o = rotate(op, o, trig, inverse=True)
+        if use_fused_rope:
+            o = backend.forward(
+                q,
+                kv,
+                kv,
+                self.attn,
+                forward_batch,
+                attn_sink=self._local_attn_sink(kernel_num_heads=self.n_local_heads),
+                save_kv_cache=False,
+                rope_cos=trig.cos,
+                rope_sin=trig.sin,
+                apply_q_rope=True,
+                apply_o_rope=True,
+                q_norm_eps=float(self.eps) if self.q_head_norm else 0.0,
+            )
+        else:
+            if self.q_head_norm:
+                q = torch_npu.npu_rms_norm(q, self._q_post_norm_weight, self.eps)[0]
+            q = rotate(op, q, trig)
+            o = backend.forward(
+                q,
+                kv,
+                kv,
+                self.attn,
+                forward_batch,
+                attn_sink=self._local_attn_sink(kernel_num_heads=self.n_local_heads),
+                save_kv_cache=False,
+            )
+            o = rotate(op, o, trig, inverse=True)
         grouped = o.view(o.shape[0], self.n_local_groups, -1)
         weight = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         o = _apply_wo_a_bf16_matmul(
