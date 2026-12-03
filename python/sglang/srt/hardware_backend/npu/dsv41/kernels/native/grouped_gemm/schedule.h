@@ -46,6 +46,8 @@ template <int TileRows, int TileColumns> struct Schedule {
     __aicore__ inline Schedule(__gm__ uint8_t *p, int e, int panels, int n, int core, int cores)
         : routing((__gm__ volatile int32_t *)p), experts(e), Panels(panels),
           Ntiles(uint32_t(n / TileColumns)), core_id_(core), num_cores_(cores), slot_(core) {
+        dcci(reinterpret_cast<__gm__ int64_t *>(0), cache_line_t::ENTIRE_DATA_CACHE,
+             dcci_dst_t::CACHELINE_OUT);
         const int active = int(routing[grouped_metadata::kActiveCount]);
         experts = active < e ? active : e;
         if constexpr (TileRows >= kMinSwizzleRows) {

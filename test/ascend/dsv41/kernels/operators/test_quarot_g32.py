@@ -554,3 +554,51 @@ def test_shared_w8a8_fused_swiglu_h32():
     gate_up_3d.neg_()
     graph.replay()
     check(graph_out)
+
+
+def test_h32_quant_after_atomic_ops_and_device_count():
+    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
+        load_library,
+    )
+
+    import torch_npu  # noqa: F401
+
+    torch.npu.set_device(0)
+    lib = load_library()
+    gen = torch.Generator().manual_seed(707)
+    # Exercise atomic-add CANN kernels immediately prior to bare-API H32 kernels
+    # to catch missing InitSocState()/set_atomic_none() or stale scalar cache.
+    acc = torch.zeros((64, 512), dtype=torch.float32, device="npu")
+    idx = torch.randint(0, 64, (256,), generator=gen, device="cpu").npu()
+    src = torch.randn((256, 512), generator=gen, dtype=torch.float32).npu()
+
+    cap = 64
+    x = (torch.randn((cap, 5120), generator=gen) * 2.0).bfloat16().npu()
+    gu = (torch.randn((cap, 2 * 2304), generator=gen) * 2.0).bfloat16().npu()
+    count = torch.tensor([cap], dtype=torch.int32, device="npu")
+    codes = torch.full((cap, 5120), 77, dtype=torch.int8, device="npu")
+    scales = torch.full((cap,), 9.0, dtype=torch.float32, device="npu")
+    scodes = torch.full((cap, 2304), 77, dtype=torch.int8, device="npu")
+    sscales = torch.full((cap,), 9.0, dtype=torch.float32, device="npu")
+
+    for live in (cap, 17, 1, 0, 33):
+        acc.index_add_(0, idx, src)
+        codes.fill_(77)
+        scales.fill_(9.0)
+        scodes.fill_(77)
+        sscales.fill_(9.0)
+        count.fill_(live)
+        lib.h32_quant(x, codes, scales, False, count)
+        lib.swiglu_h32_quant(gu, scodes, sscales, 10.0, count)
+        torch.npu.synchronize()
+        if live:
+            ref_c, ref_s = h32_quant(x[:live], False)
+            assert torch.equal(codes[:live], ref_c)
+            assert torch.equal(scales[:live], ref_s)
+            sref_c, sref_s = swiglu_h32_quant(gu[:live], 10.0)
+            assert torch.equal(scodes[:live], sref_c)
+            assert torch.equal(sscales[:live], sref_s)
+        assert (codes[live:] == 77).all().item()
+        assert (scales[live:] == 9.0).all().item()
+        assert (scodes[live:] == 77).all().item()
+        assert (sscales[live:] == 9.0).all().item()

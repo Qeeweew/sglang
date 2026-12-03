@@ -293,6 +293,50 @@ def run_dp_graph(op: Router) -> int:
     return cases
 
 
+def run_poisoned_stress(op: Router) -> int:
+    # Multi-iteration stress with NaN/0x7f-poisoned workspaces covering K-split
+    # reduction (M=1..256), multi-wave/multi-pos (M=257..2048), and E=128/384.
+    regimes = [
+        (1, 5120, 384, 0, 48, 6),
+        (2, 5120, 384, 48, 48, 6),
+        (4, 5120, 384, 0, 48, 6),
+        (6, 5120, 384, 0, 48, 6),
+        (8, 5120, 384, 96, 48, 6),
+        (16, 5120, 384, 0, 48, 6),
+        (32, 5120, 384, 0, 48, 6),
+        (64, 5120, 384, 0, 48, 6),
+        (128, 5120, 384, 0, 48, 6),
+        (256, 5120, 384, 0, 48, 6),
+        (512, 5120, 384, 0, 48, 6),
+        (2048, 5120, 384, 0, 48, 6),
+        (1, 5120, 128, 0, 32, 4),
+        (6, 2048, 384, 0, 48, 6),
+    ]
+    cases = 0
+    for ri, (m, k, e, first, le, topk) in enumerate(regimes):
+        x, w, bias = _make_well_separated(m, k, e, 9000 + ri)
+        exp = _reference_plan(x, w, bias, factor=1.5, first=first, local_experts=le, topk=topk)
+        x_npu, w_npu, bias_npu = x.npu(), w.npu(), bias.npu()
+        ws = torch.empty(16 * 1024 * 1024, device="npu", dtype=torch.uint8)
+        for rep in range(10):
+            ws.fill_(0x7F)
+            plan = op.mega_gate(
+                x_npu,
+                w_npu,
+                bias_npu,
+                factor=1.5,
+                first=first,
+                experts=le,
+                topk=topk,
+                workspace=ws,
+            )
+            torch.npu.synchronize()
+            _check_plan(plan, exp, label=f"stress M={m} K={k} E={e} rep={rep}")
+            cases += 1
+    print(f"PASS {cases} poisoned-workspace stress MegaGate checks", flush=True)
+    return cases
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--library-dir", type=Path, default=None)
@@ -306,12 +350,14 @@ def main():
     op = Router(library_dir=a.library_dir)
     eager = run_eager(op)
     graph = run_dp_graph(op)
+    stress = run_poisoned_stress(op)
     print(
         json.dumps(
             {
                 "status": "passed",
                 "eager": eager,
                 "graph": graph,
+                "stress": stress,
                 "physical": visible,
                 "library": str(native_library_path(directory=a.library_dir)),
             }

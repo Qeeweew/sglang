@@ -280,7 +280,43 @@ def main(argv: list[str] | None = None) -> None:
             diff = (out.float() - eager.float()).abs().max().item()
             assert diff == 0.0, f"NPUGraph mismatch {mode} T={tokens} rep={rep}: {diff}"
 
-    print(f"PASS {len(eager_cases)} fused RoPE/Split-KV eager checks and {len(graph_cases)} NPUGraph replays")
+    # Verify all 40 AIVs on Split-KV=1 with a NaN-poisoned workspace (catches
+    # any leaked hardware event counter on PIPE_MTE2->PIPE_V or stale workspace).
+    torch.manual_seed(42)
+    t_all, h_all, w_all, ps_all, np_all, sel_all = 20, 64, 512, 64, 32, 512
+    kv_a = torch.randn(np_all, ps_all, 1, w_all, device=dev, dtype=torch.bfloat16) * 0.5
+    ckv_a = torch.randn(np_all, ps_all, 1, w_all, device=dev, dtype=torch.bfloat16) * 0.5
+    q_a = torch.randn(t_all, h_all, w_all, device=dev, dtype=torch.bfloat16) * 0.5
+    sinks_a = torch.randn(h_all, device=dev, dtype=torch.float32) * 0.5
+    cu_a = torch.tensor([0, t_all], device=dev, dtype=torch.int32)
+    tab_a = torch.arange(np_all, device=dev, dtype=torch.int32).unsqueeze(0)
+    len_a = torch.tensor([512 + t_all], device=dev, dtype=torch.int32)
+    clen_a, res_a = len_a.clone(), torch.zeros_like(len_a)
+    wlen_a = torch.full((t_all, 1), 128, device=dev, dtype=torch.int32)
+    idx_a = torch.randint(0, 512 - 128, (t_all, 1, sel_all), device=dev, dtype=torch.int32)
+    ops_a = torch.ops.dsv41
+    ws_b = ops_a.attention_workspace(
+        t_all, h_all, 1, np_all, np_all, 128 + sel_all, 1, 1, 0, True, w_all, ps_all, 128, sel_all, 0, False, False
+    )
+    ws_a = torch.full((ws_b,), 0x7F, device=dev, dtype=torch.uint8)
+    out_a = torch.empty(t_all, h_all, w_all, device=dev, dtype=torch.bfloat16)
+    ops_a.attention(
+        q_a, kv_a, ckv_a, idx_a, tab_a, tab_a, cu_a, len_a, clen_a, res_a, wlen_a, sinks_a,
+        out_a, ws_a, 128 + sel_all, 1, 1, True, 128, 0, None, None, None, None, False, False, 0.0,
+    )
+    torch.npu.synchronize()
+    stride_a = ws_b // t_all
+    sinks_cpu = sinks_a.cpu()
+    for tok in range(t_all):
+        base_a = tok * stride_a
+        sc_a = ws_a[base_a : base_a + 64 * 640 * 4].view(torch.float32).view(64, 640).cpu()
+        pr_off = 2 * 64 * 640 * 4
+        pr_a = ws_a[base_a + pr_off : base_a + pr_off + 64 * 640 * 2].view(torch.bfloat16).view(64, 640).cpu().float()
+        pr_ref = torch.softmax(torch.cat([sc_a * (512 ** -0.5), sinks_cpu[:, None]], dim=1), dim=1)[:, :-1]
+        err = (pr_a - pr_ref).abs().max().item()
+        assert err <= 0.01, f"40-AIV Split-KV=1 softmax mismatch at tok={tok}: {err}"
+
+    print(f"PASS {len(eager_cases)} fused RoPE/Split-KV eager checks, {len(graph_cases)} NPUGraph replays, and 40-AIV Split-KV=1 canary")
 
 
 if __name__ == "__main__":
