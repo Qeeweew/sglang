@@ -47,6 +47,24 @@ def softcap_inplace_logits_kernel(
 def _softcap_logits(full_logits, final_logit_softcapping, output=None):
     if output is not None:
         assert output.shape == full_logits.shape and output.dtype == torch.float32
+    if _is_npu:
+        if output is not None:
+            if final_logit_softcapping is None:
+                output.copy_(full_logits)
+            else:
+                res = (
+                    torch.tanh(full_logits.float() / final_logit_softcapping)
+                    * final_logit_softcapping
+                )
+                output.copy_(res)
+            return output
+        if final_logit_softcapping is not None:
+            res = (
+                torch.tanh(full_logits.float() / final_logit_softcapping)
+                * final_logit_softcapping
+            )
+            full_logits.copy_(res.to(full_logits.dtype))
+        return full_logits
     if full_logits.is_contiguous() and (output is None or output.is_contiguous()):
         nrows, ncols = 1, full_logits.numel()
         row_stride = ncols
@@ -136,6 +154,18 @@ def gathered_softcap_logits(gathered, final_logit_softcapping, output):
     vocab_size = output.shape[1]
     assert gathered.is_contiguous() and output.stride(1) == 1
     assert output.shape[0] == num_tokens and vocab_size <= world * shard_width
+    if _is_npu:
+        merged = (
+            gathered.transpose(0, 1)
+            .reshape(num_tokens, world * shard_width)[:, :vocab_size]
+            .float()
+        )
+        if final_logit_softcapping is not None:
+            merged = (
+                torch.tanh(merged / final_logit_softcapping) * final_logit_softcapping
+            )
+        output.copy_(merged)
+        return output
     BLOCK_SIZE = 1024
     grid = (triton.cdiv(vocab_size, BLOCK_SIZE), num_tokens)
     _gathered_softcap_logits_kernel[grid](

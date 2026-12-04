@@ -11,7 +11,9 @@ from sglang.srt.runtime_context import get_buffer, get_resources
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators.data_move import format_cast
+    from sglang.srt.hardware_backend.npu.native_ops import data_move as _npu_dm
+
+    format_cast = _npu_dm.format_cast
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig

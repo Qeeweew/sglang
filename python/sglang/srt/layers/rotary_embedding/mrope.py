@@ -36,7 +36,7 @@ _is_xpu = is_xpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 
 if _is_npu:
-    from sgl_kernel_npu.operators import rope as npu_rope_ops
+    from sglang.srt.hardware_backend.npu.native_ops import rope as npu_rope_ops
 
 if _is_xpu:
     try:

@@ -51,7 +51,7 @@ from sglang.srt.utils import is_npu
 
 if is_npu():
     import torch_npu
-    from sgl_kernel_npu.operators import quant as npu_quant_ops
+    from sglang.srt.hardware_backend.npu.native_ops import quant as npu_quant_ops
 
 # Routing and MC2 use different quant-mode enums.
 _MC2_QUANT_MODE = {

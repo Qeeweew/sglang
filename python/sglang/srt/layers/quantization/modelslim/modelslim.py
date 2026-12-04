@@ -41,7 +41,7 @@ from sglang.srt.utils import apply_module_patch
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators import norm as npu_norm_ops
+    from sglang.srt.hardware_backend.npu.native_ops import norm as npu_norm_ops
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe import MoeRunnerConfig

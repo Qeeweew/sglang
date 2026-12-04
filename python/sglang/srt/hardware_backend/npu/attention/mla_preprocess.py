@@ -15,13 +15,14 @@ from sglang.srt.runtime_context import get_disagg
 from sglang.srt.utils import get_bool_env_var, is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators.attention import mla_prolog_v3
-    from sgl_kernel_npu.operators.mem_cache import kv_rmsnorm_rope_cache
-    from sgl_kernel_npu.operators.quant import (
-        dynamic_mx_quant,
-        dynamic_quant,
-    )
-    from sgl_kernel_npu.operators.rope import interleave_rope
+    from sglang.srt.hardware_backend.npu.native_ops import quant as _npu_quant_ops
+    from sglang.srt.hardware_backend.npu.native_ops import rope as _npu_rope_ops
+
+    dynamic_mx_quant = _npu_quant_ops.dynamic_mx_quant
+    dynamic_quant = _npu_quant_ops.dynamic_quant
+    interleave_rope = _npu_rope_ops.interleave_rope
+    mla_prolog_v3 = None
+    kv_rmsnorm_rope_cache = None
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig

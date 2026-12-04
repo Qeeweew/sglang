@@ -95,7 +95,7 @@ _is_npu = is_npu()
 _is_gfx1250_supported = is_gfx1250_supported()
 
 if _is_npu:
-    from sgl_kernel_npu.operators import norm as npu_norm_ops
+    from sglang.srt.hardware_backend.npu.native_ops import norm as npu_norm_ops
 
 
 def apply_rotary_emb(

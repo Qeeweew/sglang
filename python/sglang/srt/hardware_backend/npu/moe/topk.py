@@ -26,9 +26,9 @@ if TYPE_CHECKING:
 
 
 def _gating_top_k(**kwargs):
-    from sgl_kernel_npu.operators.moe import moe_gating_top_k
+    from sglang.srt.hardware_backend.npu.native_ops import moe as npu_moe_ops
 
-    return moe_gating_top_k(**kwargs)
+    return npu_moe_ops.moe_gating_top_k(**kwargs)
 
 
 def fused_topk_npu(
@@ -83,9 +83,9 @@ def fused_topk_npu(
         )
 
         if renormalize:
-            from sgl_kernel_npu.operators.norm import l1_norm
+            from sglang.srt.hardware_backend.npu.native_ops import norm as npu_norm_ops
 
-            topk_weights = l1_norm(topk_weights)
+            topk_weights = npu_norm_ops.l1_norm(topk_weights)
         topk_weights = topk_weights.to(torch.float32)
 
     # Support grouped top-k or correction bias or sigmoid or routed_scaling_factor

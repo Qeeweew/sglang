@@ -84,9 +84,9 @@ def _apply_token_bitmask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None
         else:
             apply_token_bitmask_inplace_triton(logits, vocab_mask)
     elif logits.device.type == "npu":
-        from sgl_kernel_npu.operators.sampler import apply_token_bitmask
+        from sglang.srt.hardware_backend.npu.native_ops import sampler as _npu_sampler
 
-        apply_token_bitmask(logits, vocab_mask)
+        _npu_sampler.apply_token_bitmask(logits, vocab_mask)
     elif logits.device.type == "cpu":
         # Used by the MLX backend, which builds its additive mask rows
         # on the CPU before inserting them into the lazy graph.

@@ -569,12 +569,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     gate = self.shared_expert_gate(hidden_states)
                     shared_output = sigmoid_gate_mul_broadcast(shared_output, gate)
                 elif _is_npu:
-                    from sgl_kernel_npu.operators.activation import (
-                        fused_sigmoid_mul_broadcast,
+                    from sglang.srt.hardware_backend.npu.native_ops import (
+                        activation as _npu_act,
                     )
 
                     gate = self.shared_expert_gate(hidden_states)
-                    shared_output = fused_sigmoid_mul_broadcast(shared_output, gate)
+                    shared_output = _npu_act.fused_sigmoid_mul_broadcast(
+                        shared_output, gate
+                    )
                 else:
                     shared_output = (
                         F.sigmoid(self.shared_expert_gate(hidden_states))

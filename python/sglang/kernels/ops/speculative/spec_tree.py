@@ -379,9 +379,11 @@ def build_tree_kernel_efficient_func(
     tree_mask_mode: TreeMaskMode,
 ) -> None:
     if _is_npu:
-        from sgl_kernel_npu.operators.speculative import build_tree
+        from sglang.srt.hardware_backend.npu.native_ops import (
+            speculative as _npu_spec,
+        )
 
-        build_tree(
+        _npu_spec.build_tree(
             parent_list.to(dtype=torch.int64),
             top_scores_index,
             seq_lens,
@@ -522,9 +524,11 @@ def verify_tree_greedy_func(
         )
 
     elif _is_npu:
-        from sgl_kernel_npu.operators.speculative import verify_tree_greedy
+        from sglang.srt.hardware_backend.npu.native_ops import (
+            speculative as _npu_spec,
+        )
 
-        verify_tree_greedy(
+        _npu_spec.verify_tree_greedy(
             predicts=predicts,
             accept_index=accept_index,
             accept_token_num=accept_token_num,

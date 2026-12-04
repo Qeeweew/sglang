@@ -585,10 +585,20 @@ def markov_fold_step(
 
 @functools.lru_cache(maxsize=1)
 def _npu_markov_sample_kernel():
-    from sgl_kernel_npu.operators.sample import markov_sample_step_triton
+    try:
+        from sgl_kernel_npu.operators.sample import markov_sample_step_triton
 
-    params = inspect.signature(markov_sample_step_triton).parameters
-    return markov_sample_step_triton, frozenset(params)
+        params = inspect.signature(markov_sample_step_triton).parameters
+        return markov_sample_step_triton, frozenset(params)
+    except ImportError:
+        def _torch_fallback(**kwargs):
+            fold = kwargs.pop("fold", None)
+            if fold is not None:
+                weight, fold_bias = fold
+                kwargs["bias"] = torch.addmm(fold_bias, kwargs["bias"], weight.T)
+            return MarkovSampleStep.torch(**kwargs)
+
+        return _torch_fallback, frozenset({"softcap", "vocab_limit", "fold"})
 
 
 class MarkovSampleStep:

@@ -5,19 +5,23 @@ from typing import TYPE_CHECKING, List, Optional
 
 import torch
 import torch_npu
-from sgl_kernel_npu.operators.attention import (
-    attention_sinks,
-    attention_sinks_prefill,
-    attention_update,
-    flash_attention_qlens,
-    fused_infer_attention_score,
-    fused_infer_attention_score_get_max_workspace,
-    fused_infer_attention_score_out,
-    fused_infer_attention_score_v2,
-    kv_quant_sparse_flash_attention_torch_npu,
-    paged_attention,
-    paged_attention_mla,
+from sglang.srt.hardware_backend.npu.native_ops import (
+    attention as _npu_attention_ops,
 )
+
+attention_update = _npu_attention_ops.attention_update
+fused_infer_attention_score = _npu_attention_ops.fused_infer_attention_score
+fused_infer_attention_score_get_max_workspace = (
+    _npu_attention_ops.fused_infer_attention_score_get_max_workspace
+)
+fused_infer_attention_score_out = _npu_attention_ops.fused_infer_attention_score_out
+fused_infer_attention_score_v2 = _npu_attention_ops.fused_infer_attention_score_v2
+paged_attention = _npu_attention_ops.paged_attention
+paged_attention_mla = _npu_attention_ops.paged_attention_mla
+attention_sinks = None
+attention_sinks_prefill = None
+flash_attention_qlens = None
+kv_quant_sparse_flash_attention_torch_npu = None
 
 from sglang.srt.configs.model_config import AttentionArch, is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig

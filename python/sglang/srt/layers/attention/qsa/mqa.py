@@ -834,7 +834,7 @@ def qsa_mqa_prefill(
     if _is_npu:
         if score_scale is not None:
             raise ValueError("Custom MQA scale is outside the model contract")
-        from sgl_kernel_npu.operators.indexer import qsa_mqa_packed
+        from sglang.srt.hardware_backend.npu.qwen4 import qsa_mqa_packed
 
         return qsa_mqa_packed(q, k, row_starts, row_ends)
     if q.is_cuda and HAS_TILELANG:
@@ -875,7 +875,7 @@ def qsa_mqa_decode(
     if _is_npu:
         if score_scale is not None:
             raise ValueError("Custom MQA scale is outside the model contract")
-        from sgl_kernel_npu.operators.indexer import qsa_mqa_paged
+        from sglang.srt.hardware_backend.npu.qwen4 import qsa_mqa_paged
 
         return qsa_mqa_paged(q, k_cache, page_table, context_lens, max_model_len)
     if q.is_cuda and HAS_TILELANG:

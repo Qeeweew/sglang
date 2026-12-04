@@ -21,14 +21,10 @@ if not is_cpu():
     )
 
 if is_npu():
-    from sgl_kernel_npu.operators.attention.gdn import (
-        chunk_gated_delta_rule_npu,
+    from sglang.srt.hardware_backend.npu.qwen4 import (
+        gdn_chunk_gated_delta_rule as chunk_gated_delta_rule,
+        gdn_fused_decode as fused_sigmoid_gating_delta_rule_update,
     )
-    from sgl_kernel_npu.operators.attention.gdn import (
-        fused_gdn_decode as fused_sigmoid_gating_delta_rule_update,
-    )
-
-    chunk_gated_delta_rule = chunk_gated_delta_rule_npu
 elif is_cpu():
     from sgl_kernel.mamba import chunk_gated_delta_rule_cpu
 

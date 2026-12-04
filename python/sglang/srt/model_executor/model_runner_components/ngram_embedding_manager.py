@@ -24,7 +24,7 @@ from sglang.srt.utils.device import async_h2d, is_npu
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.embedding import update_oe_token_table
+    update_oe_token_table = None
 else:
     from sglang.kernels.ops.embeddings.ngram_embedding import update_token_table
 

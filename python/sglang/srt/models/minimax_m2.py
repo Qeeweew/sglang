@@ -115,7 +115,10 @@ if not _is_xpu:
     )
 
 if _is_npu:
-    from sgl_kernel_npu.operators.norm import split_qkv_tp_rmsnorm_rope
+    try:
+        from sgl_kernel_npu.operators.norm import split_qkv_tp_rmsnorm_rope
+    except ImportError:
+        split_qkv_tp_rmsnorm_rope = None
 
 
 @triton.jit

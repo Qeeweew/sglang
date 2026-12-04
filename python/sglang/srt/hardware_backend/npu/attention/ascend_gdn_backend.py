@@ -1,15 +1,22 @@
 from typing import Optional, Tuple, Union
 
 import torch
-from sgl_kernel_npu.operators.attention.gdn import (
-    chunk_gated_delta_rule,
-    fused_gdn_gating,
-    fused_gdn_gating_without_sigmoid,
-    recurrent_gated_delta_rule,
+from sglang.srt.hardware_backend.npu.qwen4 import (
+    gdn_causal_conv1d as causal_conv1d,
+    gdn_chunk_gated_delta_rule as chunk_gated_delta_rule,
+    gdn_fused_gating as _gdn_fused_gating,
+    gdn_l2norm_fwd as l2norm_fwd,
+    gdn_prepare_chunk_indices as prepare_chunk_indices,
+    gdn_recurrent_gated_delta_rule as recurrent_gated_delta_rule,
 )
-from sgl_kernel_npu.operators.attention.gdn.gdn_utils import prepare_chunk_indices
-from sgl_kernel_npu.operators.mamba import causal_conv1d
-from sgl_kernel_npu.operators.norm import l2norm_fwd
+
+
+def fused_gdn_gating(A_log, a, b, dt_bias):
+    return _gdn_fused_gating(A_log, a, b, dt_bias, apply_sigmoid=True)
+
+
+def fused_gdn_gating_without_sigmoid(A_log, a, b, dt_bias):
+    return _gdn_fused_gating(A_log, a, b, dt_bias, apply_sigmoid=False)
 
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,

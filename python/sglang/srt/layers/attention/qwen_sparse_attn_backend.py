@@ -102,7 +102,7 @@ def _npu_sparse_attention(
     softmax_scale: Optional[float] = None,
 ) -> torch.Tensor:
     """Adapt the KV pools and run SFA for a query or its TP head fragments."""
-    from sgl_kernel_npu.operators.attention import (
+    from sglang.srt.hardware_backend.npu.qwen4 import (
         qsa_sparse_attention as sparse_attention,
     )
 

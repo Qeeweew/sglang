@@ -274,8 +274,11 @@ if is_cuda():
 
     causal_conv1d_fn = causal_conv1d_fn_cuda
 elif is_npu():
-    from sgl_kernel_npu.operators.attention.gdn import fused_gdn_gating
-    from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
+    from sglang.srt.hardware_backend.npu.qwen4 import (
+        gdn_causal_conv1d as causal_conv1d_fn,
+        gdn_causal_conv1d as causal_conv1d_update,
+        gdn_fused_gating as fused_gdn_gating,
+    )
 elif is_cpu():
     from sgl_kernel.mamba import causal_conv1d_fn_cpu, causal_conv1d_update_cpu
 

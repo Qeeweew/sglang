@@ -6,11 +6,17 @@ import logging
 from typing import TYPE_CHECKING, List, Optional, Union
 
 import torch
-from sgl_kernel_npu.operators.mem_cache import (
-    create_shm_tensor,
-    slot_map_lookup,
-    unidex_copy_inplace,
-)
+
+try:
+    from sgl_kernel_npu.operators.mem_cache import (
+        create_shm_tensor,
+        slot_map_lookup,
+        unidex_copy_inplace,
+    )
+except ImportError:
+    create_shm_tensor = None
+    slot_map_lookup = None
+    unidex_copy_inplace = None
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator

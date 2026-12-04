@@ -116,8 +116,8 @@ class ReplayInputs(unittest.TestCase):
 
     def test_image_spans_match_full_prepared_embeddings(self):
         from sglang.srt.layers.engram import EngramHasher
-        from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
-        from sglang.srt.managers.schedule_batch import (
+        from sglang.srt.managers.req_types import (
+            MM_PAD_SHIFT_VALUE,
             Modality,
             MultimodalDataItem,
             MultimodalInputs,
@@ -240,7 +240,7 @@ class ReplayInputs(unittest.TestCase):
 def test_running_radix_checkpoint_keeps_request_owned_draft_window():
     """An existing FULL prefix may lack draft SWA for a shorter request's tail."""
     from sglang.srt.hardware_backend.npu.dsv41.prefill.cache import adapt_checkpoint
-    from sglang.srt.managers.schedule_batch import ReqKvInfo
+    from sglang.srt.managers.req import ReqKvInfo
     from sglang.srt.mem_cache.common import checkpoint_kv_cache
 
     page = 128
@@ -319,6 +319,7 @@ class TokenizerValidation(unittest.TestCase):
             pointer_head=None,
         )
         manager.context_len, manager.num_reserved_tokens = 4096, 0
+        manager.max_req_len, manager.max_req_input_len = 4096, 4095
         manager.allow_auto_truncate, manager.validate_total_tokens = False, True
         manager.is_generation = True
         cls.manager = manager
@@ -347,7 +348,9 @@ class TokenizerValidation(unittest.TestCase):
                 obj.logprob_start_len = 256
                 self.manager._validate_one_request(obj, obj.input_ids)
                 obj.logprob_start_len = -1
-                with self.assertRaisesRegex(ValueError, "longer than"):
+                with self.assertRaisesRegex(
+                    ValueError, "longer than|exceeds the maximum allowed length"
+                ):
                     self.manager._validate_one_request(obj, [1] * 4096)
                 self.assertTrue(get_exec().features.enable_encoder_swa_bounded_replay)
 

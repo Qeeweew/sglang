@@ -111,7 +111,9 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
+    from sglang.srt.hardware_backend.npu.native_ops import norm as _npu_norm_ops
+
+    split_qkv_rmsnorm_rope = _npu_norm_ops.split_qkv_rmsnorm_rope
 
 
 def compute_yarn_parameters(

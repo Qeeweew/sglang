@@ -84,7 +84,9 @@ from sglang.srt.utils.device import get_compiler_backend
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 if _is_npu:
-    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
+    from sglang.srt.hardware_backend.npu.native_ops import norm as _npu_norm_ops
+
+    split_qkv_rmsnorm_rope = _npu_norm_ops.split_qkv_rmsnorm_rope
 _is_gfx95 = is_hip() and is_gfx95_supported()
 
 

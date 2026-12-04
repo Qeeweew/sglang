@@ -140,12 +140,13 @@ def should_apply_glm_nextn_moe_ptpc(
 
 
 if _is_npu:
-    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
-
+    from sglang.srt.hardware_backend.npu.native_ops import norm as _npu_norm_ops
     from sglang.srt.hardware_backend.npu.utils import (
         process_shared_expert,
         wait_share_stream,
     )
+
+    split_qkv_rmsnorm_rope = _npu_norm_ops.split_qkv_rmsnorm_rope
 
 
 class Glm4MoeMLP(nn.Module):

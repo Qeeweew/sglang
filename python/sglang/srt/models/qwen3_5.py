@@ -289,15 +289,31 @@ if _is_cpu:
     )
 
 if _is_npu:
-    from sgl_kernel_npu.operators.activation import (
-        fused_sigmoid_mul as npu_fused_sigmoid_mul,
+    from sglang.srt.hardware_backend.npu.native_ops import (
+        activation as _npu_act,
     )
 
-    # NPU uses the Ascend-tuned implementation; other backends keep the
-    # original Triton kernel.
-    from sgl_kernel_npu.operators.attention.gdn import (
-        fused_qkvzba_split_reshape_cat_contiguous,
-    )
+    npu_fused_sigmoid_mul = _npu_act.fused_sigmoid_mul
+
+    def fused_qkvzba_split_reshape_cat_contiguous(
+        mixed_qkvz: torch.Tensor,
+        mixed_ba: torch.Tensor,
+        num_k_heads: int,
+        num_v_heads: int,
+        head_k_dim: int,
+        head_v_dim: int,
+    ):
+        """Split head-first projected [q, k, v, z] and [b, a] without sgl_kernel_npu."""
+        k_tp = num_k_heads * head_k_dim
+        v_tp = num_v_heads * head_v_dim
+        qkv_width = 2 * k_tp + v_tp
+        mixed_qkv = mixed_qkvz[:, :qkv_width].contiguous()
+        z = mixed_qkvz[:, qkv_width:].reshape(
+            mixed_qkvz.shape[0], num_v_heads, head_v_dim
+        ).contiguous()
+        b = mixed_ba[:, :num_v_heads].contiguous()
+        a = mixed_ba[:, num_v_heads:].contiguous()
+        return mixed_qkv, z, b, a
 
 
 def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
@@ -340,10 +356,8 @@ def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
 
 
 if _is_npu:
-    from sgl_kernel_npu.operators.norm import (
-        split_qkv_rmsnorm_mrope,
-        split_qkvgate_gemma_rmsnorm_rope,
-    )
+    split_qkv_rmsnorm_mrope = None
+    split_qkvgate_gemma_rmsnorm_rope = None
 
 
 class Qwen3_5GatedDeltaNet(nn.Module):
@@ -1610,9 +1624,17 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 positions=positions,
                 hidden_states=hidden_states,
             )
-        if _is_npu and forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed():
+        if (
+            _is_npu
+            and split_qkv_rmsnorm_mrope is not None
+            and forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+        ):
             return self.forward_prepare_npu_prefill(positions, hidden_states)
-        if not _is_npu or not self.attn_output_gate:
+        if (
+            not _is_npu
+            or not self.attn_output_gate
+            or split_qkvgate_gemma_rmsnorm_rope is None
+        ):
             return self.forward_prepare_native(
                 positions=positions,
                 hidden_states=hidden_states,

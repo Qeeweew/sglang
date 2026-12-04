@@ -732,9 +732,11 @@ def assign_extend_cache_locs_func(
             dtype=torch.int32,
             device=device,
         )
-        from sgl_kernel_npu.operators.mem_cache import cache_loc_update
+        from sglang.srt.hardware_backend.npu.native_ops import (
+            mem_cache as _npu_mem_cache,
+        )
 
-        cache_loc_update(
+        _npu_mem_cache.cache_loc_update(
             req_pool_indices,
             req_to_token,
             start_offset,

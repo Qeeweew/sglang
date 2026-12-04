@@ -6,7 +6,11 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.utils import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators.lora import sgemmv_expand, sgemmv_shrink
+    try:
+        from sgl_kernel_npu.operators.lora import sgemmv_expand, sgemmv_shrink
+    except ImportError:
+        sgemmv_expand = None
+        sgemmv_shrink = None
 
 
 class AscendLoRABackend(BaseLoRABackend):

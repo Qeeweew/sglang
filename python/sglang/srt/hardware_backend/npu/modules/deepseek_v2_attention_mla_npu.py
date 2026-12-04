@@ -2,10 +2,18 @@ from dataclasses import fields
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
-from sgl_kernel_npu.operators.matmul import batch_matmul_transpose
-from sgl_kernel_npu.operators.mem_cache import kv_rmsnorm_rope_cache
-from sgl_kernel_npu.operators.norm import fused_split_qk_norm
-from sgl_kernel_npu.operators.rope import interleave_rope
+
+from sglang.srt.hardware_backend.npu.native_ops import rope as _npu_rope_ops
+
+interleave_rope = _npu_rope_ops.interleave_rope
+try:
+    from sgl_kernel_npu.operators.matmul import batch_matmul_transpose
+    from sgl_kernel_npu.operators.mem_cache import kv_rmsnorm_rope_cache
+    from sgl_kernel_npu.operators.norm import fused_split_qk_norm
+except ImportError:
+    batch_matmul_transpose = None
+    kv_rmsnorm_rope_cache = None
+    fused_split_qk_norm = None
 
 import sglang.srt.layers.dcp.comm as dcp_comm
 import sglang.srt.layers.dcp.layout as dcp_layout

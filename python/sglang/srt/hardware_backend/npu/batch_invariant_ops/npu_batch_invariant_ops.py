@@ -2,16 +2,27 @@
 
 import batch_invariant_ops  # noqa: F401
 import torch
-from sgl_kernel_npu.operators import norm as npu_norm_ops
-from sgl_kernel_npu.operators.batch_invariant import (
-    fused_infer_attention_score_batch_invariant,
-    fused_infer_attention_score_batch_invariant_get_max_workspace,
-    fused_infer_attention_score_batch_invariant_infer_output,
-    log_softmax_batch_invariant,
-    matmul_batch_invariant,
-    mm_batch_invariant,
-    reduce_mean_batch_invariant,
-)
+
+from sglang.srt.hardware_backend.npu.native_ops import norm as npu_norm_ops
+
+try:
+    from sgl_kernel_npu.operators.batch_invariant import (
+        fused_infer_attention_score_batch_invariant,
+        fused_infer_attention_score_batch_invariant_get_max_workspace,
+        fused_infer_attention_score_batch_invariant_infer_output,
+        log_softmax_batch_invariant,
+        matmul_batch_invariant,
+        mm_batch_invariant,
+        reduce_mean_batch_invariant,
+    )
+except ImportError:
+    fused_infer_attention_score_batch_invariant = None
+    fused_infer_attention_score_batch_invariant_get_max_workspace = None
+    fused_infer_attention_score_batch_invariant_infer_output = None
+    log_softmax_batch_invariant = None
+    matmul_batch_invariant = None
+    mm_batch_invariant = None
+    reduce_mean_batch_invariant = None
 from torch_npu.npu import NpuGraphOpHandler, register_npu_graph_handler
 
 

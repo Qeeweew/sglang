@@ -13,7 +13,7 @@ from sglang.srt.hardware_backend.npu.utils import npu_format_cast
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators import quant as npu_quant_ops
+    from sglang.srt.hardware_backend.npu.native_ops import quant as npu_quant_ops
 
 _NPU_ARCH35_MXFP8_BLOCK_SIZE = 32
 

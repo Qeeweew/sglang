@@ -20,7 +20,11 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_
+    from sglang.srt.hardware_backend.npu.native_ops import (
+        mem_cache as _npu_mem_cache,
+    )
+
+    scatter_nd_update_ = _npu_mem_cache.scatter_nd_update_
 
     from sglang.srt.hardware_backend.npu.allocator_npu import (
         NPUPagedTokenToKVPoolAllocator,

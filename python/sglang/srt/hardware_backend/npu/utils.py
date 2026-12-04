@@ -27,14 +27,19 @@ gva_is_inited = False
 
 def is_npu_op_supported(operator: Callable) -> bool:
     """Check whether the default implementation is registered on this NPU."""
-    from sgl_kernel_npu.operators.utils.registry import (
-        UnsupportedGenerationError,
-        get_impl,
-    )
+    if operator is None:
+        return False
+    try:
+        from sgl_kernel_npu.operators.utils.registry import (
+            UnsupportedGenerationError,
+            get_impl,
+        )
+    except ImportError:
+        return False
 
     try:
         get_impl(operator, "auto")
-    except UnsupportedGenerationError:
+    except (UnsupportedGenerationError, KeyError, Exception):
         return False
     return True
 
@@ -53,10 +58,17 @@ def _is_npu_arch(arch: int) -> bool:
         if ret == 0:
             return arch_id == arch
 
-    # The kernel registry also recognizes SoC families when ACL lacks attribute 601.
-    from sgl_kernel_npu.operators.utils.generation import get_hardware
+    try:
+        from torch_npu.npu._backends import get_soc_version
 
-    return get_hardware().arch_id == arch
+        soc = get_soc_version()
+        if arch == 3510:
+            return soc >= ASCEND_950_SOC_VERSION
+        if arch == 2201:
+            return 220 <= soc < ASCEND_950_SOC_VERSION
+    except Exception:
+        pass
+    return False
 
 
 @functools.lru_cache(maxsize=1)
@@ -432,9 +444,9 @@ def npu_format_cast(
     # Forward explicit packed-FP4 unpack kwargs without the _is_nz_aligned
     # fallback: these callers must not silently lose their requested layout.
     if customize_dtype is not None or input_dtype is not None:
-        from sgl_kernel_npu.operators.data_move import format_cast
+        from sglang.srt.hardware_backend.npu.native_ops import data_move as npu_dm
 
-        return format_cast(
+        return npu_dm.format_cast(
             tensor,
             int(acl_format),
             customize_dtype=customize_dtype,
@@ -453,9 +465,9 @@ def npu_format_cast(
         )
         return tensor
 
-    from sgl_kernel_npu.operators.data_move import format_cast
+    from sglang.srt.hardware_backend.npu.native_ops import data_move as npu_dm
 
-    return format_cast(tensor, acl_format.value)
+    return npu_dm.format_cast(tensor, acl_format.value)
 
 
 def get_indexer_weight_stream():

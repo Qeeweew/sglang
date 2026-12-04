@@ -200,9 +200,11 @@ class GuidanceGrammar(BaseGrammarObject):
     @staticmethod
     def apply_vocab_mask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
         if logits.device.type == "npu":
-            from sgl_kernel_npu.operators.sampler import apply_token_bitmask
+            from sglang.srt.hardware_backend.npu.native_ops import (
+                sampler as _npu_sampler,
+            )
 
-            apply_token_bitmask(logits, vocab_mask)
+            _npu_sampler.apply_token_bitmask(logits, vocab_mask)
         else:
             apply_token_bitmask_inplace(logits, vocab_mask)
 

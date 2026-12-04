@@ -7,7 +7,11 @@ that layout transformation.
 """
 
 import torch
-from sgl_kernel_npu.operators.multimodal import flatten_patches
+
+try:
+    from sgl_kernel_npu.operators.multimodal import flatten_patches
+except ImportError:
+    flatten_patches = None
 
 
 def _npu_image_patchify(

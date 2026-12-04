@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.nn.functional as F
-from sgl_kernel_npu.operators import matmul as npu_matmul_ops
+from sglang.srt.hardware_backend.npu.native_ops import matmul as npu_matmul_ops
 
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUWNA16Int4MoEMethod,

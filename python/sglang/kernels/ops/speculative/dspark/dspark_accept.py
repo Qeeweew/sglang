@@ -36,9 +36,12 @@ _SPLIT_ACCEPT = (
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.speculative import (
-        chain_speculative_sampling as chain_speculative_sampling_triton,
-    )
+    try:
+        from sgl_kernel_npu.operators.speculative import (
+            chain_speculative_sampling as chain_speculative_sampling_triton,
+        )
+    except ImportError:
+        chain_speculative_sampling_triton = None
 else:
     from sglang.kernels.ops.speculative.reject_sampling import (
         chain_speculative_sampling_triton,

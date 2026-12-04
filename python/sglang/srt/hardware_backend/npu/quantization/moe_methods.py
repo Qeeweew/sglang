@@ -35,8 +35,10 @@ from sglang.srt.hardware_backend.npu.quantization.moe_utils import (
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators import activation as npu_activation_ops
-    from sgl_kernel_npu.operators import quant as npu_quant_ops
+    from sglang.srt.hardware_backend.npu.native_ops import (
+        activation as npu_activation_ops,
+    )
+    from sglang.srt.hardware_backend.npu.native_ops import quant as npu_quant_ops
 
 logger = logging.getLogger(__name__)
 

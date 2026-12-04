@@ -247,9 +247,9 @@ from sglang.srt.utils import (
 from sglang.srt.utils.custom_op import register_custom_op
 
 if _is_npu:
-    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
-    from sgl_kernel_npu.operators import norm as npu_norm_ops
-    from sgl_kernel_npu.operators import quant as npu_quant_ops
+    from sglang.srt.hardware_backend.npu.native_ops import matmul as npu_matmul_ops
+    from sglang.srt.hardware_backend.npu.native_ops import norm as npu_norm_ops
+    from sglang.srt.hardware_backend.npu.native_ops import quant as npu_quant_ops
 
 
 class MhcOps(NamedTuple):

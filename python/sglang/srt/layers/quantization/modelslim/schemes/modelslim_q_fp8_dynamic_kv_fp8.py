@@ -11,7 +11,7 @@ from sglang.srt.utils.device import is_npu
 from .modelslim_kv_cache import ModelSlimKVCacheLayout, ModelSlimKVCacheScheme
 
 if is_npu():
-    from sgl_kernel_npu.operators import quant as npu_quant_ops
+    from sglang.srt.hardware_backend.npu.native_ops import quant as npu_quant_ops
 
 logger = logging.getLogger(__name__)
 

@@ -124,7 +124,9 @@ if _use_aiter:
 
 
 if _is_npu:
-    from sgl_kernel_npu.operators import activation as npu_activation_ops
+    from sglang.srt.hardware_backend.npu.native_ops import (
+        activation as npu_activation_ops,
+    )
 
 if is_mlu():
     import torch_mlu_ops
@@ -227,9 +229,7 @@ class SituAndMul(BaseFusedOp):
         return situ_and_mul(x, None, self.beta, self.linear_beta)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        from sgl_kernel_npu.operators.activation import situ_and_mul
-
-        return situ_and_mul(x)
+        return self.forward_native(x)
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
         return self.forward_native(x)

@@ -10,12 +10,19 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import torch.nn.functional as F
 import torch_npu
-from sgl_kernel_npu.operators import attention as npu_attention_ops
-from sgl_kernel_npu.operators import data_move as npu_data_move_ops
-from sgl_kernel_npu.operators import indexer as npu_indexer_ops
-from sgl_kernel_npu.operators import mem_cache as npu_cache_ops
-from sgl_kernel_npu.operators import norm as npu_norm_ops
-from sgl_kernel_npu.operators import quant as npu_quant_ops
+from sglang.srt.hardware_backend.npu.native_ops import (
+    attention as npu_attention_ops,
+)
+from sglang.srt.hardware_backend.npu.native_ops import (
+    data_move as npu_data_move_ops,
+)
+from sglang.srt.hardware_backend.npu.native_ops import (
+    mem_cache as npu_cache_ops,
+)
+from sglang.srt.hardware_backend.npu.native_ops import norm as npu_norm_ops
+from sglang.srt.hardware_backend.npu.native_ops import quant as npu_quant_ops
+
+npu_indexer_ops = None
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (

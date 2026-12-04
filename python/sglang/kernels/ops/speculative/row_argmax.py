@@ -91,9 +91,9 @@ def div_argmax(
         and divisor.stride(1) == 1
     )
     if _is_npu:
-        from sgl_kernel_npu.operators.sample import div_argmax as npu_div_argmax
+        from sglang.srt.hardware_backend.npu.native_ops import sampler as _npu_sampler
 
-        return npu_div_argmax(
+        return _npu_sampler.div_argmax(
             x, divisor, divisor_min=divisor_min, ignore_nan=ignore_nan
         )
     return _medium_row_argmax(

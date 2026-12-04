@@ -10,9 +10,7 @@ from sglang.srt.utils import is_npu
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.embedding import (
-        compute_n_gram_ids as compute_n_gram_ids_npu,
-    )
+    compute_n_gram_ids_npu = None
 else:
     from sglang.kernels.ops.embeddings.ngram_embedding import compute_n_gram_ids
 

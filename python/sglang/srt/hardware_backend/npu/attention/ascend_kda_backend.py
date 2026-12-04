@@ -2,12 +2,19 @@ import math
 from typing import Optional
 
 import torch
-from sgl_kernel_npu.operators.attention.kda import (
-    chunk_kda_fwd,
-    fused_kda_gate,
-    kda_target_verify,
-)
-from sgl_kernel_npu.operators.mamba import causal_conv1d
+
+try:
+    from sgl_kernel_npu.operators.attention.kda import (
+        chunk_kda_fwd,
+        fused_kda_gate,
+        kda_target_verify,
+    )
+    from sgl_kernel_npu.operators.mamba import causal_conv1d
+except ImportError:
+    chunk_kda_fwd = None
+    fused_kda_gate = None
+    kda_target_verify = None
+    causal_conv1d = None
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.srt.layers.attention.linear.kda_backend import (

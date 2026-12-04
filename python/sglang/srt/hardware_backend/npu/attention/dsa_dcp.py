@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import sgl_kernel_npu  # noqa: F401  Registers torch.ops.npu sparse attention ops.
 import torch
-from sgl_kernel_npu.operators.attention import sparse_flash_attention
+import torch_npu
+
+sparse_flash_attention = torch_npu.npu_sparse_flash_attention
 
 if TYPE_CHECKING:
     from collections.abc import Callable

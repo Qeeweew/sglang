@@ -39,7 +39,12 @@ from sglang.srt.utils.log_utils import rank0_log
 # KDA always uses the triton causal_conv1d_fn (no CUDA override).
 # Only causal_conv1d_update needs platform-specific overrides for decode.
 if is_npu():
-    from sgl_kernel_npu.operators.mamba import causal_conv1d_update
+    try:
+        from sgl_kernel_npu.operators.mamba import causal_conv1d_update
+    except ImportError:
+        from sglang.srt.hardware_backend.npu.qwen4 import (
+            gdn_causal_conv1d_update as causal_conv1d_update,
+        )
 elif is_cpu():
     from sgl_kernel.mamba import causal_conv1d_update_cpu
 

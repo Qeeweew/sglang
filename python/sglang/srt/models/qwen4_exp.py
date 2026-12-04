@@ -130,7 +130,22 @@ _is_npu = is_npu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
+
+    def ple_short_conv(
+        conv_input: torch.Tensor,
+        weight: torch.Tensor,
+        dilation: int,
+        single_token: bool = False,
+    ) -> torch.Tensor:
+        """Graph-safe 910B dilated depthwise 1D convolution for PLE (no sgl_kernel_npu).
+
+        Input ``conv_input`` is ``[B, C, L_in]`` where ``L_in = (K - 1) * d + W``,
+        ``weight`` is ``[C, 1, K]``. Returns ``[B, C]`` when ``single_token=True``
+        (``W == 1``) else ``[B, W, C]``.
+        """
+        from sglang.srt.hardware_backend.npu.qwen4 import ple_short_conv as _native_conv
+
+        return _native_conv(conv_input, weight, dilation, single_token=single_token)
 
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.

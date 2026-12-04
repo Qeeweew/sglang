@@ -167,19 +167,6 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
             return torch.argmax(logits, dim=-1)
 
     if logits.is_cuda and PlatformInfo.detect().device_type == "npu":
-        if (
-            logits.dim() == 2
-            and logits.dtype == torch.float32
-            and logits.stride(1) == 1
-            and (
-                logits.shape[0] <= 64
-                or (logits.shape[0] <= 384 and logits.shape[1] >= 65536)
-            )
-            and logits.shape[1] >= 4096
-        ):
-            from sgl_kernel_npu.operators.sample import row_argmax
-
-            return row_argmax(logits)
         return torch.argmax(logits, dim=-1)
 
     from sglang.kernels.ops.sampling import argmax_jit

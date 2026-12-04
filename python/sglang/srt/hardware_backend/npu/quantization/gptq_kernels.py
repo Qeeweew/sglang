@@ -4,7 +4,7 @@ import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
-from sgl_kernel_npu.operators import matmul as npu_matmul_ops
+from sglang.srt.hardware_backend.npu.native_ops import matmul as npu_matmul_ops
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig

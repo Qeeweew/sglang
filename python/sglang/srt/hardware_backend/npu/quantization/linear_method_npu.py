@@ -26,8 +26,8 @@ from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
-    from sgl_kernel_npu.operators import quant as npu_quant_ops
+    from sglang.srt.hardware_backend.npu.native_ops import matmul as npu_matmul_ops
+    from sglang.srt.hardware_backend.npu.native_ops import quant as npu_quant_ops
 
 logger = logging.getLogger(__name__)
 

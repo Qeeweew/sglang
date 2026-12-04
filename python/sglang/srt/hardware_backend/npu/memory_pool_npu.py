@@ -33,12 +33,15 @@ if TYPE_CHECKING:
 
 if is_npu():
     import torch_npu
-    from sgl_kernel_npu.operators.mem_cache import (
-        reshape_and_cache,
-        scatter_nd_update_,
-        scatter_pa_kv_cache,
+    from sglang.srt.hardware_backend.npu.native_ops import (
+        mem_cache as _npu_mem_cache_ops,
     )
-    from sgl_kernel_npu.operators.quant import dynamic_quant
+    from sglang.srt.hardware_backend.npu.native_ops import quant as _npu_quant_ops
+
+    reshape_and_cache = _npu_mem_cache_ops.reshape_and_cache
+    scatter_nd_update_ = _npu_mem_cache_ops.scatter_nd_update_
+    scatter_pa_kv_cache = None
+    dynamic_quant = _npu_quant_ops.dynamic_quant
 
 
 def _mla_fia_nz_scatter_indices(

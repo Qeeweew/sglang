@@ -50,7 +50,11 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.attention import fused_infer_attention_score
+    from sglang.srt.hardware_backend.npu.native_ops import (
+        attention as _npu_attention_ops,
+    )
+
+    fused_infer_attention_score = _npu_attention_ops.fused_infer_attention_score
 
 if _is_cuda:
     from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func

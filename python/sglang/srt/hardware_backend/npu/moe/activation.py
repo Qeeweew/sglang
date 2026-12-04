@@ -11,7 +11,9 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators import activation as npu_activation_ops
+    from sglang.srt.hardware_backend.npu.native_ops import (
+        activation as npu_activation_ops,
+    )
 
 
 # =============================================================================

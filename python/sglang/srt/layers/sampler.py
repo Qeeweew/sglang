@@ -78,7 +78,7 @@ _disable_aiter_greedy_sample = (
 
 if is_npu():
     import torch_npu
-    from sgl_kernel_npu.operators import sampler as npu_sampler_ops
+    from sglang.srt.hardware_backend.npu.native_ops import sampler as npu_sampler_ops
 
 logger = logging.getLogger(__name__)
 

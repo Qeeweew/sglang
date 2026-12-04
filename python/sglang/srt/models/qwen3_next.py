@@ -136,12 +136,15 @@ def _supports_triton_prologue(
 
 
 if _is_npu:
-    from sgl_kernel_npu.operators.attention.gdn import (
-        fused_qkvzba_split_reshape_cat as fused_qkvzba_split_reshape_cat_npu,
-    )
-    from sgl_kernel_npu.operators.norm import split_qkvgate_gemma_rmsnorm_rope
+    try:
+        from sgl_kernel_npu.operators.attention.gdn import (
+            fused_qkvzba_split_reshape_cat as fused_qkvzba_split_reshape_cat_npu,
+        )
+        from sgl_kernel_npu.operators.norm import split_qkvgate_gemma_rmsnorm_rope
 
-    fused_qkvzba_split_reshape_cat = fused_qkvzba_split_reshape_cat_npu
+        fused_qkvzba_split_reshape_cat = fused_qkvzba_split_reshape_cat_npu
+    except ImportError:
+        split_qkvgate_gemma_rmsnorm_rope = None
 
 
 def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:

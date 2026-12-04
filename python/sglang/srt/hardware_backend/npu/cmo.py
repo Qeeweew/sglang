@@ -1,5 +1,5 @@
 import torch
-from sgl_kernel_npu.operators import data_move as npu_data_move_ops
+from sglang.srt.hardware_backend.npu.native_ops import data_move as npu_data_move_ops
 
 cmo_stream = None
 share_stream = None

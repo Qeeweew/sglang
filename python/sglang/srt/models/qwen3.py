@@ -99,9 +99,10 @@ if _use_aiter:
         pass
 
 if _is_npu:
-    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
-
     from sglang.srt.hardware_backend.npu.cmo import get_cmo_stream, wait_cmo_stream
+    from sglang.srt.hardware_backend.npu.native_ops import norm as _npu_norm_ops
+
+    split_qkv_rmsnorm_rope = _npu_norm_ops.split_qkv_rmsnorm_rope
 
 
 def aiter_fused_qk_norm_rope_set_kv(

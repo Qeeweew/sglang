@@ -55,40 +55,20 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if num_new_pages_item > len(self.free_pages):
             return None
 
-        if num_new_pages_item < 200:
-            from sgl_kernel_npu.operators.mem_cache import alloc_extend_indices
-
-            out_indices = torch.empty(
-                (extend_num_tokens,),
-                dtype=torch.int64,
-                device=self.device,
-            )
-            max_num_extend_tokens = next_power_of_2(extend_num_tokens)
-            alloc_extend_indices(
-                prefix_lens,
-                seq_lens,
-                last_loc,
-                self.free_pages,
-                self.page_size,
-                out_indices,
-                max_num_extend_tokens,
-            )
-
-        else:
-            out_indices = torch.empty(
-                (extend_num_tokens,),
-                dtype=torch.int32,
-                device=self.device,
-            )
-            alloc_extend_naive(
-                prefix_lens,
-                seq_lens,
-                last_loc,
-                self.free_pages,
-                out_indices,
-                self.page_size,
-                self.device,
-            )
+        out_indices = torch.empty(
+            (extend_num_tokens,),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        alloc_extend_naive(
+            prefix_lens,
+            seq_lens,
+            last_loc,
+            self.free_pages,
+            out_indices,
+            self.page_size,
+            self.device,
+        )
 
         if self.debug_mode:
             assert len(torch.unique(out_indices)) == len(out_indices)

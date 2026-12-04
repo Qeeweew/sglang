@@ -3,9 +3,9 @@ from typing import Optional, Union
 
 import torch
 import triton
-from sgl_kernel_npu.operators.mamba import (
-    conv_state_rollback,
-    move_intermediate_cache,
+from sglang.srt.hardware_backend.npu.qwen4 import (
+    gdn_conv_state_rollback as conv_state_rollback,
+    gdn_move_intermediate_cache as move_intermediate_cache,
 )
 
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend

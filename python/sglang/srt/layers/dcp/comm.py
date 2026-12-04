@@ -49,7 +49,11 @@ _is_hip = is_hip()
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.attention import attention_update
+    from sglang.srt.hardware_backend.npu.native_ops import (
+        attention as _npu_attention_ops,
+    )
+
+    attention_update = _npu_attention_ops.attention_update
 
 
 def _ag_lse(cp_attn_lse: torch.Tensor, cp_group: GroupCoordinator) -> torch.Tensor:

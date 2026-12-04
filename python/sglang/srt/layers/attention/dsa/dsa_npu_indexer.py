@@ -24,14 +24,20 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu, print_info_once
 
 if is_npu():
-    from sgl_kernel_npu.operators.indexer import (
-        lightning_indexer,
-        mlp_lightning_indexer,
-    )
-    from sgl_kernel_npu.operators.quant import dynamic_quant
-    from sgl_kernel_npu.operators.rope import rotary_mul
-
+    from sglang.srt.hardware_backend.npu.native_ops import quant as _npu_quant_ops
+    from sglang.srt.hardware_backend.npu.native_ops import rope as _npu_rope_ops
     from sglang.srt.hardware_backend.npu.utils import get_indexer_weight_stream
+
+    dynamic_quant = _npu_quant_ops.dynamic_quant
+    rotary_mul = _npu_rope_ops.rotary_mul
+    try:
+        from sgl_kernel_npu.operators.indexer import (
+            lightning_indexer,
+            mlp_lightning_indexer,
+        )
+    except ImportError:
+        lightning_indexer = None
+        mlp_lightning_indexer = None
 
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
 
