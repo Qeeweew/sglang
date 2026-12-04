@@ -2,9 +2,10 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import is_cpu, next_power_of_2
+from sglang.srt.utils import is_cpu, is_npu, next_power_of_2
 
 _is_cpu = is_cpu()
+_is_npu = is_npu()
 
 if _is_cpu:
     from sgl_kernel import fill_accept_out_cache_loc_cpu, fill_bonus_tokens_cpu
@@ -44,6 +45,15 @@ def fill_bonus_tokens_func(
             accept_stride,
         )
         return
+    if _is_npu:
+        if batch_size > 0:
+            device = accept_tokens.device
+            req_ids = torch.arange(batch_size, device=device, dtype=torch.int64)
+            idx = req_ids * int(accept_stride) + (accept_lens[:batch_size].to(torch.int64) - 1).clamp(min=0)
+            bonus_tokens[:batch_size].copy_(
+                accept_tokens.reshape(-1).index_select(0, idx).to(bonus_tokens.dtype)
+            )
+        return
     fill_bonus_tokens[(batch_size,)](
         accept_tokens,
         accept_lens,
@@ -82,6 +92,16 @@ def fill_accept_out_cache_loc_func(
             out_cache_loc,
             accept_out_cache_loc,
         )
+        return
+    if _is_npu:
+        if size > 0:
+            flat_idx = accept_index.reshape(-1)[:size]
+            valid = flat_idx > -1
+            selected = flat_idx[valid].to(torch.int64)
+            if selected.numel() > 0:
+                accept_out_cache_loc[: selected.numel()].copy_(
+                    out_cache_loc.index_select(0, selected).to(accept_out_cache_loc.dtype)
+                )
         return
     fill_accept_out_cache_loc[(size,)](
         accept_index,

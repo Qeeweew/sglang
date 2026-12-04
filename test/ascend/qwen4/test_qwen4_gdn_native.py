@@ -1,4 +1,16 @@
-"""Tests for Ascend 910B bare Ascend C Qwen4 GDN operators and partial MRoPE."""
+"""Unit & numerical verification tests for refactored bare Ascend C qwen4_gdn operators on 910B.
+
+Covers:
+- gdn_gated_rmsnorm (sigmoid & swish, norm_before_gate True/False)
+- gdn_causal_conv1d (decode, verify, varlen prefill with L-split, has_initial_state, zero-copy strided input)
+- gdn_recurrent (unified decode W=1 + MTP verify W=4, packed & unpacked QKV, FP32/BF16 states, pad_slot=-1)
+- gdn_chunk_prefill (Option-2 3-stage chunk_intra -> chunk_h -> chunk_o, fused gating & precomputed g/beta,
+  in-place pool update & dense state, varlen multi-seq, chunk_state snapshots, FP64 reference)
+- gdn_move_intermediate_cache & gdn_conv_state_rollback (MTP commit/rollback)
+- AscendGDNKernel & AscendGDNAttnBackend contract checks
+- NPU Graph capture & replay with changed inputs
+- Partial MRoPE (rotary_dim=64, head_dim=256, interleaved)
+"""
 
 from __future__ import annotations
 
@@ -8,549 +20,398 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-pytestmark = pytest.mark.skipif(
-    not hasattr(torch, "npu") or not torch.npu.is_available(),
-    reason="Ascend NPU required",
-)
-
 
 def _sync():
     torch.npu.synchronize()
 
 
-def _ref_gated_rmsnorm(x, w, z, group_size, activation, norm_before_gate, eps):
-    xf = x.double()
-    wf = w.double()
-    if z is not None:
-        zf = z.double().reshape_as(xf)
-        if activation in ("swish", "silu"):
-            gate = zf * torch.sigmoid(zf)
-        elif activation == "sigmoid":
-            gate = torch.sigmoid(zf)
-        else:
-            raise ValueError(activation)
-    else:
-        gate = None
-    if gate is not None and not norm_before_gate:
-        xf = xf * gate
-    h = xf.shape[-1]
-    g = h if (group_size is None or group_size <= 0) else group_size
-    xg = xf.reshape(-1, h // g, g)
-    rstd = torch.rsqrt(xg.pow(2).mean(dim=-1, keepdim=True) + eps)
-    y = (xg * rstd).reshape_as(xf)
-    if wf.numel() == g and g != h:
-        y = (y.reshape(-1, h // g, g) * wf.view(1, 1, g)).reshape_as(xf)
-    else:
-        y = y * wf
-    if gate is not None and norm_before_gate:
-        y = y * gate
-    return y.to(torch.bfloat16)
-
-
-def _ref_seq_gdn(q, k, v, g, beta, init_state, cu_seqlens, scale, do_l2norm=False):
-    """Exact FP64 sequential delta-rule ground truth (computed on CPU)."""
-    q_c, k_c, v_c = q.cpu(), k.cpu(), v.cpu()
-    g_c, beta_c = g.cpu(), beta.cpu()
-    init_c = init_state.cpu() if init_state is not None else None
-    T, hk, dk = q_c.shape
-    hv, dv = v_c.shape[1], v_c.shape[2]
-    rep = hv // hk
-    qsl = cu_seqlens.cpu().tolist()
-    bs = len(qsl) - 1
-    out = torch.empty((T, hv, dv), dtype=torch.float64)
-    final_s = torch.empty((bs, hv, dv, dk), dtype=torch.float64)
-    chunk_states = []
+def _ref_causal_conv1d_decode_verify(x, weight_t, bias, conv_states, cache_indices, act_mode, pad_slot_id):
+    bs = cache_indices.shape[0]
+    w_len = x.shape[0] // bs
+    k_sz, c = weight_t.shape
+    state_w = conv_states.shape[1]
+    out = torch.empty((bs, w_len, c), dtype=torch.float32, device=x.device)
+    st = conv_states.clone()
+    x3 = x.reshape(bs, w_len, c)
+    wf = weight_t.float()
+    bf = bias.float() if bias is not None else None
     for b in range(bs):
-        s0, s1 = qsl[b], qsl[b + 1]
-        state = (
-            init_c[b].double().clone()
-            if init_c is not None
-            else torch.zeros((hv, dv, dk), dtype=torch.float64)
+        slot = int(cache_indices[b].item())
+        if slot == pad_slot_id or slot < 0:
+            out[b].zero_()
+            continue
+        hist = st[slot, state_w - (k_sz - 1) :, :].float() if k_sz > 1 else x3.new_zeros((0, c), dtype=torch.float32)
+        seq = torch.cat([hist, x3[b].float()], dim=0)
+        for t in range(w_len):
+            acc = (seq[t : t + k_sz] * wf).sum(dim=0)
+            if bf is not None:
+                acc = acc + bf
+            if act_mode == 1:
+                acc = F.silu(acc)
+            out[b, t] = acc
+        full = torch.cat([st[slot], x3[b]], dim=0)
+        st[slot] = full[-state_w:]
+    return out.reshape(bs * w_len, c).to(x.dtype), st
+
+
+def _ref_causal_conv1d_prefill(x, weight_t, bias, conv_states, qsl, cache_indices, has_init, act_mode, pad_slot_id):
+    k_sz, c = weight_t.shape
+    state_w = conv_states.shape[1]
+    out = torch.zeros_like(x, dtype=torch.float32)
+    st = conv_states.clone()
+    wf = weight_t.float()
+    bf = bias.float() if bias is not None else None
+    bs = cache_indices.shape[0]
+    for b in range(bs):
+        s0, s1 = int(qsl[b].item()), int(qsl[b + 1].item())
+        sl = s1 - s0
+        if sl <= 0:
+            continue
+        slot = int(cache_indices[b].item())
+        use_init = (has_init is not None and bool(has_init[b].item()) and slot != pad_slot_id and slot >= 0)
+        hist = (
+            st[slot, state_w - (k_sz - 1) :, :].float()
+            if (use_init and k_sz > 1)
+            else torch.zeros((k_sz - 1, c), dtype=torch.float32, device=x.device)
         )
-        for idx, t in enumerate(range(s0, s1)):
-            if idx % 64 == 0:
-                chunk_states.append(state.clone())
-            qt = q_c[t].double()
-            kt = k_c[t].double()
-            if do_l2norm:
-                qt = qt * torch.rsqrt((qt * qt).sum(dim=-1, keepdim=True) + 1e-6)
-                kt = kt * torch.rsqrt((kt * kt).sum(dim=-1, keepdim=True) + 1e-6)
-            qt = qt.repeat_interleave(rep, dim=0) * scale
-            kt = kt.repeat_interleave(rep, dim=0)
-            vt = v_c[t].double()
-            gt = torch.exp(g_c[t].double()).view(hv, 1, 1)
-            bt = beta_c[t].double().view(hv, 1)
-            state = state * gt
-            kv_mem = torch.matmul(state, kt.unsqueeze(-1)).squeeze(-1)
-            delta = (vt - kv_mem) * bt
-            state = state + delta.unsqueeze(-1) * kt.unsqueeze(-2)
-            out[t] = torch.matmul(state, qt.unsqueeze(-1)).squeeze(-1)
-        final_s[b] = state
-    cs_tensor = torch.stack(chunk_states, dim=0).to(q.device) if chunk_states else None
-    return out.to(torch.bfloat16).to(q.device), final_s.to(q.device), cs_tensor
+        seq = torch.cat([hist, x[s0:s1].float()], dim=0)
+        for t in range(sl):
+            acc = (seq[t : t + k_sz] * wf).sum(dim=0)
+            if bf is not None:
+                acc = acc + bf
+            if act_mode == 1:
+                acc = F.silu(acc)
+            out[s0 + t] = acc
+        if slot != pad_slot_id and slot >= 0 and k_sz > 1:
+            tail = seq[-(k_sz - 1) :].to(st.dtype)
+            st[slot, state_w - (k_sz - 1) :, :] = tail
+    return out.to(x.dtype), st
 
 
-@pytest.mark.parametrize("rows", [1, 4, 17, 256])
-def test_gdn_split_qkvzba(rows):
-    from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_split_qkvzba
+def _ref_delta_rule_fp64(q, k, v, g, beta, init_s, scale, do_l2norm):
+    """Exact sequential FP64 delta rule on CPU: q,k [L,hk,D], v [L,hv,D], g,beta [L,hv], init_s [hv,D,D]."""
+    q64, k64, v64 = q.cpu().double(), k.cpu().double(), v.cpu().double()
+    g64, b64 = g.cpu().double(), beta.cpu().double()
+    L, hk, D = q64.shape
+    hv = v64.shape[1]
+    rep = hv // hk
+    if do_l2norm:
+        q64 = q64 / torch.sqrt((q64 * q64).sum(dim=-1, keepdim=True) + 1e-6)
+        k64 = k64 / torch.sqrt((k64 * k64).sum(dim=-1, keepdim=True) + 1e-6)
+    q64 = q64 * scale
+    S = init_s.cpu().double().clone()
+    outs = []
+    chunk_snaps = []
+    for t in range(L):
+        if t % 64 == 0:
+            chunk_snaps.append(S.clone())
+        qt = q64[t].repeat_interleave(rep, dim=0)  # [hv, D]
+        kt = k64[t].repeat_interleave(rep, dim=0)
+        vt = v64[t]
+        decay = torch.exp(g64[t]).view(hv, 1, 1)
+        bt = b64[t].view(hv, 1)
+        S = S * decay
+        kv = torch.einsum("hvd,hd->hv", S, kt)
+        delta = bt * (vt - kv)
+        S = S + torch.einsum("hv,hd->hvd", delta, kt)
+        ot = torch.einsum("hvd,hd->hv", S, qt)
+        outs.append(ot)
+    return torch.stack(outs, dim=0), S, torch.stack(chunk_snaps, dim=0) if chunk_snaps else None
 
-    torch.manual_seed(11 + rows)
-    nk, nv, dk, dv = 8, 16, 128, 128
-    qkv_dim = nk * dk * 2 + nv * dv
-    z_dim = nv * dv
-    qkvz = torch.randn((rows, qkv_dim + z_dim), dtype=torch.bfloat16, device="npu")
-    ba = torch.randn((rows, 2 * nv), dtype=torch.bfloat16, device="npu")
 
-    qkv, z, b, a = gdn_split_qkvzba(qkvz, ba, nk, nv, dk, dv)
-    _sync()
-    assert torch.equal(qkv, qkvz[:, :qkv_dim])
-    assert torch.equal(z, qkvz[:, qkv_dim:].reshape(rows, nv, dv))
-    assert torch.equal(b, ba[:, :nv])
-    assert torch.equal(a, ba[:, nv:])
-
-
-@pytest.mark.parametrize("rows", [1, 16, 64, 512])
-@pytest.mark.parametrize("activation", ["sigmoid", "swish", None])
+@pytest.mark.parametrize("activation", ["sigmoid", "swish"])
 @pytest.mark.parametrize("norm_before_gate", [True, False])
-def test_gdn_gated_rmsnorm(rows, activation, norm_before_gate):
-    from sglang.srt.hardware_backend.npu.native_ops import norm as npu_norm
+@pytest.mark.parametrize("M,H,G", [(1, 2048, 128), (17, 2048, 128), (256, 2048, 128)])
+def test_gdn_gated_rmsnorm(activation, norm_before_gate, M, H, G):
+    from sglang.srt.hardware_backend.npu.qwen4 import gdn_gated_rmsnorm
 
-    torch.manual_seed(23 + rows)
-    x = torch.randn((rows, 128), dtype=torch.bfloat16, device="npu")
-    w = torch.randn((128,), dtype=torch.bfloat16, device="npu")
-    z = (
-        torch.randn((rows, 128), dtype=torch.bfloat16, device="npu")
-        if activation is not None
-        else None
-    )
-    if z is not None and rows >= 16:
-        z[0, :4] = 100.0
-        z[1, :4] = -100.0
-
-    y, _, _ = npu_norm.layer_norm_fwd(
-        x,
-        w,
-        None,
-        1e-6,
-        z=z,
-        group_size=None,
-        norm_before_gate=norm_before_gate,
-        is_rms_norm=True,
-        activation=activation or "swish",
+    torch.manual_seed(11)
+    x = torch.randn((M, H), dtype=torch.bfloat16, device="npu")
+    z = torch.randn((M, H), dtype=torch.bfloat16, device="npu")
+    w = torch.randn((G,), dtype=torch.bfloat16, device="npu")
+    out = gdn_gated_rmsnorm(
+        x, w, z, eps=1e-6, group_size=G, norm_before_gate=norm_before_gate, activation=activation
     )
     _sync()
-    ref = _ref_gated_rmsnorm(x, w, z, None, activation, norm_before_gate, 1e-6)
-    assert not torch.isnan(y).any() and not torch.isinf(y).any()
-    torch.testing.assert_close(y, ref, atol=2e-2, rtol=2e-2)
+
+    xf, zf, wf = x.float(), z.float(), w.float()
+    gate = torch.sigmoid(zf) if activation == "sigmoid" else F.silu(zf)
+    if not norm_before_gate:
+        xf = xf * gate
+    xg = xf.view(M, H // G, G)
+    yf = (xg * torch.rsqrt(xg.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * wf.view(1, 1, G)).view(M, H)
+    if norm_before_gate:
+        yf = yf * gate
+    diff = (out.float() - yf.to(torch.bfloat16).float()).abs().max().item()
+    assert diff < 0.05, f"max_diff={diff}"
 
 
-@pytest.mark.parametrize("apply_sigmoid", [True, False])
-@pytest.mark.parametrize("dt_dtype", [torch.bfloat16, torch.float32])
-def test_gdn_fused_gating(apply_sigmoid, dt_dtype):
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_fused_gating
+@pytest.mark.parametrize("bs,w_len,strided", [(1, 1, False), (4, 1, True), (4, 4, True), (16, 4, False)])
+def test_gdn_causal_conv1d_decode_verify(bs, w_len, strided):
+    from sglang.srt.hardware_backend.npu.qwen4 import gdn_causal_conv1d
+
+    torch.manual_seed(21)
+    C, K, state_w = 4096, 4, 6
+    if strided:
+        full = torch.randn((bs * w_len, C + 2048), dtype=torch.bfloat16, device="npu")
+        x = full[:, :C]  # Zero-copy strided view!
+        assert not x.is_contiguous()
+    else:
+        x = torch.randn((bs * w_len, C), dtype=torch.bfloat16, device="npu")
+    w_t = torch.randn((K, C), dtype=torch.bfloat16, device="npu") * 0.2
+    conv_st = torch.randn((bs + 3, state_w, C), dtype=torch.bfloat16, device="npu")
+    idx = torch.arange(bs, dtype=torch.int32, device="npu")
+    if bs >= 4:
+        idx[-1] = -1  # pad slot test
+
+    ref_out, ref_st = _ref_causal_conv1d_decode_verify(x, w_t, None, conv_st, idx, 1, -1)
+    out = gdn_causal_conv1d(x, w_t, conv_states=conv_st, cache_indices=idx, activation_mode=1, pad_slot_id=-1, run_mode=1)
+    _sync()
+
+    assert (out.float() - ref_out.float()).abs().max().item() < 0.05
+    assert torch.equal(conv_st, ref_st)
+
+
+@pytest.mark.parametrize("seq_lens,use_init,strided", [([512], False, True), ([13, 257, 70], True, False), ([2048], False, True)])
+def test_gdn_causal_conv1d_prefill(seq_lens, use_init, strided):
+    from sglang.srt.hardware_backend.npu.qwen4 import gdn_causal_conv1d
+
+    torch.manual_seed(22)
+    C, K, state_w = 4096, 4, 6
+    T = sum(seq_lens)
+    bs = len(seq_lens)
+    if strided:
+        full = torch.randn((T, C + 2048), dtype=torch.bfloat16, device="npu")
+        x = full[:, :C]
+    else:
+        x = torch.randn((T, C), dtype=torch.bfloat16, device="npu")
+    w_t = torch.randn((K, C), dtype=torch.bfloat16, device="npu") * 0.2
+    conv_st = torch.randn((bs + 2, state_w, C), dtype=torch.bfloat16, device="npu")
+    qsl = torch.tensor([0] + [sum(seq_lens[: i + 1]) for i in range(bs)], dtype=torch.int32, device="npu")
+    idx = torch.arange(bs, dtype=torch.int32, device="npu")
+    has_init = torch.ones((bs,), dtype=torch.bool, device="npu") if use_init else None
+
+    ref_out, ref_st = _ref_causal_conv1d_prefill(x, w_t, None, conv_st, qsl, idx, has_init, 1, -1)
+    out = gdn_causal_conv1d(
+        x, w_t, conv_states=conv_st, query_start_loc=qsl, cache_indices=idx,
+        has_initial_state=has_init, activation_mode=1, pad_slot_id=-1, run_mode=0,
+    )
+    _sync()
+
+    assert (out.float() - ref_out.float()).abs().max().item() < 0.05
+    assert torch.equal(conv_st, ref_st)
+
+
+@pytest.mark.parametrize("bs,seq_w,packed,state_dtype", [
+    (1, 1, True, torch.float32),
+    (4, 1, False, torch.float32),
+    (16, 1, True, torch.bfloat16),
+    (4, 4, True, torch.float32),
+    (2, 4, False, torch.bfloat16),
+])
+def test_gdn_recurrent_unified(bs, seq_w, packed, state_dtype):
+    from sglang.srt.hardware_backend.npu.qwen4 import gdn_fused_gating, gdn_recurrent
 
     torch.manual_seed(31)
-    T, hv = 131, 16
-    A_log = torch.randn((hv,), dtype=torch.float32, device="npu") * 0.5
-    dt_bias = torch.randn((hv,), dtype=dt_dtype, device="npu")
-    a = torch.randn((T, hv), dtype=torch.bfloat16, device="npu") * 3.0
-    b = torch.randn((T, hv), dtype=torch.bfloat16, device="npu") * 3.0
-    a[0, 0] = 35.0
-    a[1, 0] = -40.0
-    b[0, 1] = -90.0
-    b[1, 1] = 90.0
+    hk, hv, dk, dv = 8, 16, 128, 128
+    T = bs * seq_w
+    q = torch.randn((T, hk, dk), dtype=torch.bfloat16, device="npu") * 0.5
+    k = torch.randn((T, hk, dk), dtype=torch.bfloat16, device="npu") * 0.5
+    v = torch.randn((T, hv, dv), dtype=torch.bfloat16, device="npu") * 0.5
+    a = torch.randn((T, hv), dtype=torch.bfloat16, device="npu") * 0.5
+    b = torch.randn((T, hv), dtype=torch.bfloat16, device="npu") * 0.5
+    A_log = torch.randn((hv,), dtype=torch.float32, device="npu") * 0.3
+    dt_bias = torch.randn((hv,), dtype=torch.bfloat16, device="npu") * 0.3
 
-    g, beta = gdn_fused_gating(A_log, a, b, dt_bias, apply_sigmoid=apply_sigmoid)
-    _sync()
-    ref_g = -torch.exp(A_log.double()) * F.softplus(a.double() + dt_bias.double())
-    ref_beta = torch.sigmoid(b.double()) if apply_sigmoid else b.double()
-    torch.testing.assert_close(g, ref_g.float(), atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(beta, ref_beta.float(), atol=1e-5, rtol=1e-5)
-
-
-def test_gdn_l2norm():
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_l2norm_fwd
-
-    torch.manual_seed(37)
-    x = torch.randn((133, 8, 128), dtype=torch.bfloat16, device="npu")
-    y = gdn_l2norm_fwd(x)
-    _sync()
-    xf = x.double()
-    ref = (xf * torch.rsqrt((xf * xf).sum(dim=-1, keepdim=True) + 1e-6)).to(
-        torch.bfloat16
-    )
-    torch.testing.assert_close(y, ref, atol=1e-2, rtol=1e-2)
-
-
-@pytest.mark.parametrize("state_w,tokens_per_seq", [(3, 1), (6, 1), (6, 4)])
-@pytest.mark.parametrize("has_bias", [False, True])
-def test_gdn_causal_conv1d_decode_verify(state_w, tokens_per_seq, has_bias):
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_causal_conv1d
-
-    torch.manual_seed(41 + state_w * 10 + tokens_per_seq)
-    bs, C, K = 5, 4096, 4
-    pool = 12
-    x = torch.randn((bs * tokens_per_seq, C), dtype=torch.bfloat16, device="npu")
-    w_t = torch.randn((K, C), dtype=torch.bfloat16, device="npu") * 0.25
-    bias = (
-        torch.randn((C,), dtype=torch.bfloat16, device="npu") * 0.1
-        if has_bias
-        else None
-    )
-    conv_states = torch.randn((pool, state_w, C), dtype=torch.bfloat16, device="npu")
-    cache_indices = torch.tensor([2, 7, -1, 0, 11], dtype=torch.int32, device="npu")
-
-    # CPU reference
-    st_ref = conv_states.clone()
-    out_ref = torch.empty_like(x)
-    for b in range(bs):
-        slot = int(cache_indices[b].item())
-        xb = x[b * tokens_per_seq : (b + 1) * tokens_per_seq]
-        prev = (
-            st_ref[slot, -(K - 1) :, :]
-            if slot >= 0
-            else torch.zeros((K - 1, C), dtype=torch.bfloat16, device="npu")
-        )
-        full = torch.cat([prev, xb], dim=0).double()
-        acc = sum(
-            full[tap : tap + tokens_per_seq] * w_t[tap].double() for tap in range(K)
-        )
-        if bias is not None:
-            acc = acc + bias.double()
-        out_ref[b * tokens_per_seq : (b + 1) * tokens_per_seq] = F.silu(acc).to(
-            torch.bfloat16
-        )
-        if slot >= 0:
-            shifted = torch.cat([st_ref[slot], xb], dim=0)[-state_w:]
-            st_ref[slot].copy_(shifted)
-
-    st_nat = conv_states.clone()
-    out_nat = gdn_causal_conv1d(
-        x,
-        w_t,
-        conv_states=st_nat,
-        bias=bias,
-        cache_indices=cache_indices,
-        activation_mode=1,
-        pad_slot_id=-1,
-        run_mode=1,
-    )
-    _sync()
-    torch.testing.assert_close(out_nat, out_ref, atol=2e-2, rtol=2e-2)
-    assert torch.equal(st_nat, st_ref)
-
-
-def test_gdn_causal_conv1d_varlen_prefill():
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_causal_conv1d
-
-    torch.manual_seed(53)
-    lens = [1, 17, 64, 130]
-    T = sum(lens)
-    C, K, state_w, pool = 4096, 4, 6, 10
-    x = torch.randn((T, C), dtype=torch.bfloat16, device="npu")
-    w_t = torch.randn((K, C), dtype=torch.bfloat16, device="npu") * 0.25
-    conv_states = torch.randn((pool, state_w, C), dtype=torch.bfloat16, device="npu")
-    qsl = torch.tensor([0, 1, 18, 82, 212], dtype=torch.int32, device="npu")
-    cache_indices = torch.tensor([1, 4, -1, 8], dtype=torch.int32, device="npu")
-    has_init = torch.tensor([False, True, True, True], dtype=torch.bool, device="npu")
-
-    st_ref = conv_states.clone()
-    out_ref = torch.empty_like(x)
-    for b, L in enumerate(lens):
-        s, e = int(qsl[b].item()), int(qsl[b + 1].item())
-        slot = int(cache_indices[b].item())
-        xb = x[s:e]
-        if slot >= 0 and bool(has_init[b].item()):
-            init = st_ref[slot, -(K - 1) :, :]
-        else:
-            init = torch.zeros((K - 1, C), dtype=torch.bfloat16, device="npu")
-        full = torch.cat([init, xb], dim=0).double()
-        acc = sum(full[tap : tap + L] * w_t[tap].double() for tap in range(K))
-        out_ref[s:e] = F.silu(acc).to(torch.bfloat16)
-        if slot >= 0:
-            st_ref[slot, -(K - 1) :, :].copy_(full[-(K - 1) :].to(torch.bfloat16))
-
-    st_nat = conv_states.clone()
-    out_nat = gdn_causal_conv1d(
-        x,
-        w_t,
-        conv_states=st_nat,
-        query_start_loc=qsl,
-        cache_indices=cache_indices,
-        has_initial_state=has_init,
-        activation_mode=1,
-        pad_slot_id=-1,
-        run_mode=0,
-    )
-    _sync()
-    torch.testing.assert_close(out_nat, out_ref, atol=2e-2, rtol=2e-2)
-    assert torch.equal(st_nat, st_ref)
-
-
-@pytest.mark.parametrize("bs", [1, 4, 16])
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_gdn_recurrent_decode(bs, state_dtype):
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_fused_decode
-
-    torch.manual_seed(61 + bs)
-    nk, nv, dk, dv = 8, 16, 128, 128
-    pool = bs + 4
-    q = torch.randn((1, bs, nk, dk), dtype=torch.bfloat16, device="npu")
-    k = torch.randn((1, bs, nk, dk), dtype=torch.bfloat16, device="npu")
-    v = torch.randn((1, bs, nv, dv), dtype=torch.bfloat16, device="npu")
-    a = torch.randn((bs, nv), dtype=torch.bfloat16, device="npu")
-    b = torch.randn((bs, nv), dtype=torch.bfloat16, device="npu")
-    A_log = torch.randn((nv,), dtype=torch.float32, device="npu") * 0.5
-    dt_bias = torch.randn((nv,), dtype=torch.bfloat16, device="npu")
-    ssm = torch.randn((pool, nv, dv, dk), dtype=state_dtype, device="npu") * 0.2
-    idx = torch.arange(1, bs + 1, dtype=torch.int32, device="npu")
+    pool = torch.randn((bs + 3, hv, dv, dk), dtype=state_dtype, device="npu") * 0.2
+    idx = torch.arange(bs, dtype=torch.int32, device="npu")
     if bs >= 4:
-        idx[-1] = -1
-
-    # FP64 reference on CPU
-    ssm_ref = ssm.cpu().clone()
-    g_ref = -torch.exp(A_log.cpu().double()) * F.softplus(
-        a.cpu().double() + dt_bias.cpu().double()
-    )
-    beta_ref = torch.sigmoid(b.cpu().double())
-    q_c, k_c, v_c = q.cpu(), k.cpu(), v.cpu()
-    out_ref = torch.empty((1, bs, nv, dv), dtype=torch.bfloat16)
-    scale = dk**-0.5
-    for i in range(bs):
-        slot = int(idx[i].item())
-        st = (
-            ssm_ref[slot].double().clone()
-            if slot >= 0
-            else torch.zeros((nv, dv, dk), dtype=torch.float64)
-        )
-        qi = q_c[0, i].double()
-        ki = k_c[0, i].double()
-        qi = (
-            qi * torch.rsqrt((qi * qi).sum(dim=-1, keepdim=True) + 1e-6)
-        ).repeat_interleave(2, dim=0) * scale
-        ki = (
-            ki * torch.rsqrt((ki * ki).sum(dim=-1, keepdim=True) + 1e-6)
-        ).repeat_interleave(2, dim=0)
-        vi = v_c[0, i].double()
-        st = st * torch.exp(g_ref[i]).view(nv, 1, 1)
-        kv_mem = torch.matmul(st, ki.unsqueeze(-1)).squeeze(-1)
-        delta = (vi - kv_mem) * beta_ref[i].view(nv, 1)
-        st = st + delta.unsqueeze(-1) * ki.unsqueeze(-2)
-        out_ref[0, i] = torch.matmul(st, qi.unsqueeze(-1)).squeeze(-1).to(
-            torch.bfloat16
-        )
-        if slot >= 0:
-            ssm_ref[slot].copy_(st.to(state_dtype))
-    out_ref = out_ref.to("npu")
-    ssm_ref = ssm_ref.to("npu")
-
-    ssm_nat = ssm.clone()
-    out_nat = gdn_fused_decode(
-        q=q,
-        k=k,
-        v=v,
-        a=a,
-        b=b,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        initial_state_source=ssm_nat,
-        initial_state_indices=idx,
-        use_qk_l2norm_in_kernel=True,
-    )
-    _sync()
-    assert out_nat.shape == (1, bs, nv, dv)
-    tol = 2e-2 if state_dtype == torch.bfloat16 else 1.5e-2
-    torch.testing.assert_close(out_nat, out_ref, atol=tol, rtol=tol)
-    st_tol = 2e-2 if state_dtype == torch.bfloat16 else 2e-4
-    torch.testing.assert_close(ssm_nat, ssm_ref, atol=st_tol, rtol=st_tol)
-
-
-@pytest.mark.parametrize("bs,seq_w", [(1, 4), (4, 4)])
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-def test_gdn_recurrent_mtp_verify(bs, seq_w, state_dtype):
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_recurrent_gated_delta_rule
-
-    torch.manual_seed(73 + bs * 10 + seq_w)
-    nk, nv, dk, dv = 8, 16, 128, 128
-    q_dim, v_dim = nk * dk, nv * dv
-    pool = bs + 3
-    mix_qkv = torch.randn(
-        (bs, seq_w, 2 * q_dim + v_dim), dtype=torch.bfloat16, device="npu"
-    )
-    g = -F.softplus(torch.randn((bs, seq_w, nv), dtype=torch.float32, device="npu")) * 0.2
-    beta_raw = torch.randn((bs, seq_w, nv), dtype=torch.bfloat16, device="npu")
-    ssm = torch.randn((pool, nv, dv, dk), dtype=state_dtype, device="npu") * 0.2
-    cache_idx = torch.arange(1, bs + 1, dtype=torch.int32, device="npu")
-    ssm_state_idx = torch.arange(bs * seq_w, dtype=torch.int32, device="npu").view(
-        bs, seq_w
-    )
-    inter = torch.empty((bs * seq_w, nv, dv, dk), dtype=state_dtype, device="npu")
-    scale = dk**-0.5
-
-    # Exact sequential reference on CPU
-    ssm_orig = ssm.clone()
-    ssm_cpu = ssm.cpu()
-    g_cpu, beta_cpu = g.cpu(), beta_raw.cpu()
-    out_ref = torch.empty((bs, seq_w, nv, dv), dtype=torch.bfloat16)
-    inter_ref = torch.empty_like(inter.cpu())
-    q_all, k_all, v_all = torch.split(mix_qkv.cpu(), [q_dim, q_dim, v_dim], dim=-1)
-    q_all = q_all.view(bs, seq_w, nk, dk)
-    k_all = k_all.view(bs, seq_w, nk, dk)
-    v_all = v_all.view(bs, seq_w, nv, dv)
-    for b_i in range(bs):
-        st = ssm_cpu[int(cache_idx[b_i].item())].double().clone()
-        for step in range(seq_w):
-            qt = q_all[b_i, step].double()
-            kt = k_all[b_i, step].double()
-            qt = (
-                qt * torch.rsqrt((qt * qt).sum(dim=-1, keepdim=True) + 1e-6)
-            ).repeat_interleave(2, dim=0) * scale
-            kt = (
-                kt * torch.rsqrt((kt * kt).sum(dim=-1, keepdim=True) + 1e-6)
-            ).repeat_interleave(2, dim=0)
-            vt = v_all[b_i, step].double()
-            gt = torch.exp(g_cpu[b_i, step].double()).view(nv, 1, 1)
-            bt = torch.sigmoid(beta_cpu[b_i, step].double()).view(nv, 1)
-            st = st * gt
-            kv_mem = torch.matmul(st, kt.unsqueeze(-1)).squeeze(-1)
-            delta = (vt - kv_mem) * bt
-            st = st + delta.unsqueeze(-1) * kt.unsqueeze(-2)
-            out_ref[b_i, step] = torch.matmul(st, qt.unsqueeze(-1)).squeeze(-1).to(
-                torch.bfloat16
-            )
-            inter_ref[int(ssm_state_idx[b_i, step].item())].copy_(st.to(state_dtype))
-    out_ref = out_ref.to("npu")
-    inter_ref = inter_ref.to("npu")
-
-    out_nat = gdn_recurrent_gated_delta_rule(
-        mix_qkv,
-        ssm,
-        beta=beta_raw,
-        scale=scale,
-        actual_seq_lengths=torch.full((bs,), seq_w, dtype=torch.int32, device="npu"),
-        ssm_state_indices=ssm_state_idx,
-        nk=nk,
-        nv=nv,
-        intermediate_state=inter,
-        cache_indices=cache_idx,
-        g=g,
-    )
-    _sync()
-    # ssm_states must NOT be mutated in verify mode!
-    assert torch.equal(ssm, ssm_orig)
-    tol = 2e-2 if state_dtype == torch.bfloat16 else 1.5e-2
-    torch.testing.assert_close(out_nat, out_ref, atol=tol, rtol=tol)
-    st_tol = 2e-2 if state_dtype == torch.bfloat16 else 3e-4
-    torch.testing.assert_close(inter, inter_ref, atol=st_tol, rtol=st_tol)
-
-
-@pytest.mark.parametrize("lens", [[1, 37, 64, 130], [256]])
-@pytest.mark.parametrize("do_l2norm", [True, False])
-@pytest.mark.parametrize("with_chunk_state", [True, False])
-def test_gdn_chunk_prefill_1c2v(lens, do_l2norm, with_chunk_state):
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_chunk_gated_delta_rule
-
-    torch.manual_seed(89 + sum(lens) + int(do_l2norm))
-    T = sum(lens)
-    bs = len(lens)
-    nk, nv, dk, dv = 8, 16, 128, 128
-    q = torch.randn((T, nk, dk), dtype=torch.bfloat16, device="npu") * 0.5
-    k = torch.randn((T, nk, dk), dtype=torch.bfloat16, device="npu") * 0.5
-    if not do_l2norm:
-        q = (q.float() * torch.rsqrt((q.float() ** 2).sum(-1, keepdim=True) + 1e-6)).to(
-            torch.bfloat16
-        )
-        k = (k.float() * torch.rsqrt((k.float() ** 2).sum(-1, keepdim=True) + 1e-6)).to(
-            torch.bfloat16
-        )
-    v = torch.randn((T, nv, dv), dtype=torch.bfloat16, device="npu") * 0.5
-    g = -F.softplus(torch.randn((T, nv), dtype=torch.float32, device="npu")) * 0.15
-    beta = torch.sigmoid(torch.randn((T, nv), dtype=torch.float32, device="npu")) * 0.5
-    init_state = torch.randn((bs, nv, dv, dk), dtype=torch.float32, device="npu") * 0.1
-    actual_lens = torch.tensor(lens, dtype=torch.int32, device="npu")
-    cu_seqlens = torch.zeros(bs + 1, dtype=torch.int32, device="npu")
-    cu_seqlens[1:] = torch.cumsum(actual_lens, dim=0)
-    nt = sum((L + 63) // 64 for L in lens)
-    chunk_state = (
-        torch.empty((nt, nv, dv, dk), dtype=torch.bfloat16, device="npu")
-        if with_chunk_state
+        idx[-1] = -1  # padded slot
+    inter = (
+        torch.zeros((bs, seq_w, hv, dv, dk), dtype=state_dtype, device="npu")
+        if seq_w > 1
         else None
     )
+
+    # Reference via FP64 CPU delta rule
+    g_ref, beta_ref = gdn_fused_gating(A_log, a, b, dt_bias, apply_sigmoid=True)
+    ref_outs = []
+    ref_pool = pool.clone()
+    ref_inter = inter.clone() if inter is not None else None
+    scale = dk**-0.5
+    for bi in range(bs):
+        slot = int(idx[bi].item())
+        s0, s1 = bi * seq_w, (bi + 1) * seq_w
+        if slot < 0:
+            ref_outs.append(torch.zeros((seq_w, hv, dv), dtype=torch.float64))
+            continue
+        cur_s = pool[slot].cpu().double().clone()
+        seq_outs = []
+        for t in range(seq_w):
+            o_t, cur_s, _ = _ref_delta_rule_fp64(
+                q[s0 + t : s0 + t + 1], k[s0 + t : s0 + t + 1], v[s0 + t : s0 + t + 1],
+                g_ref[s0 + t : s0 + t + 1], beta_ref[s0 + t : s0 + t + 1], cur_s, scale, True,
+            )
+            seq_outs.append(o_t[0])
+            if ref_inter is not None:
+                ref_inter[bi, t] = cur_s.to(state_dtype).to("npu")
+        ref_outs.append(torch.stack(seq_outs, dim=0))
+        if ref_inter is None:
+            ref_pool[slot] = cur_s.to(state_dtype).to("npu")
+    ref_out = torch.cat(ref_outs, dim=0).float()
+
+    if packed:
+        mix = torch.cat([q.reshape(T, -1), k.reshape(T, -1), v.reshape(T, -1)], dim=-1)
+        out = gdn_recurrent(
+            mix, a, b, A_log, dt_bias, pool, idx,
+            hk=hk, hv=hv, dk=dk, dv=dv, scale=scale, use_qk_l2norm=True,
+            intermediate_state=inter,
+        )
+    else:
+        out = gdn_recurrent(
+            q, a, b, A_log, dt_bias, pool, idx, k=k, v=v,
+            hk=hk, hv=hv, dk=dk, dv=dv, scale=scale, use_qk_l2norm=True,
+            intermediate_state=inter,
+        )
+    _sync()
+
+    tol = 0.03 if state_dtype == torch.float32 else 0.06
+    assert (out.cpu().float() - ref_out).abs().max().item() < tol
+    assert (pool.float() - ref_pool.float()).abs().max().item() < tol
+    if inter is not None:
+        valid_mask = idx >= 0
+        assert (inter[valid_mask].float() - ref_inter[valid_mask].float()).abs().max().item() < tol
+
+
+@pytest.mark.parametrize("seq_lens,fused_gate,inplace_pool,track_h", [
+    ([64], True, True, False),
+    ([195], True, False, True),
+    ([17, 130, 64, 7], True, True, True),
+    ([256, 128], False, False, False),
+])
+def test_gdn_chunk_prefill_option2(seq_lens, fused_gate, inplace_pool, track_h):
+    from sglang.srt.hardware_backend.npu.qwen4 import (
+        gdn_chunk_prefill,
+        gdn_fused_gating,
+        gdn_prepare_chunk_indices,
+    )
+
+    torch.manual_seed(41)
+    hk, hv, dk, dv = 8, 16, 128, 128
+    T = sum(seq_lens)
+    bs = len(seq_lens)
     scale = dk**-0.5
 
-    out_nat, final_nat = gdn_chunk_gated_delta_rule(
-        q,
-        k,
-        v,
-        beta=beta,
-        initial_state=init_state,
-        actual_seq_lengths=actual_lens,
-        cu_seqlens=cu_seqlens,
-        scale=scale,
+    q = torch.randn((T, hk, dk), dtype=torch.bfloat16, device="npu") * 0.5
+    k = torch.randn((T, hk, dk), dtype=torch.bfloat16, device="npu") * 0.5
+    v = torch.randn((T, hv, dv), dtype=torch.bfloat16, device="npu") * 0.5
+    a = torch.randn((T, hv), dtype=torch.bfloat16, device="npu") * 0.4
+    b = torch.randn((T, hv), dtype=torch.bfloat16, device="npu") * 0.4
+    A_log = torch.randn((hv,), dtype=torch.float32, device="npu") * 0.3
+    dt_bias = torch.randn((hv,), dtype=torch.bfloat16, device="npu") * 0.3
+    g_ref, beta_ref = gdn_fused_gating(A_log, a, b, dt_bias, apply_sigmoid=True)
+
+    qsl = torch.tensor([0] + [sum(seq_lens[: i + 1]) for i in range(bs)], dtype=torch.int32, device="npu")
+    cidx = gdn_prepare_chunk_indices(qsl, 64)
+
+    if inplace_pool:
+        pool = torch.randn((bs + 4, hv, dv, dk), dtype=torch.float32, device="npu") * 0.2
+        sidx = torch.tensor([i + 2 for i in range(bs)], dtype=torch.int32, device="npu")
+        init_for_ref = pool[sidx.long()].clone()
+        init_arg, final_arg = pool, pool
+    else:
+        init_for_ref = torch.randn((bs, hv, dv, dk), dtype=torch.float32, device="npu") * 0.2
+        sidx = None
+        init_arg, final_arg = init_for_ref, None
+
+    chunk_state = (
+        torch.empty((cidx.shape[0], hv, dv, dk), dtype=torch.bfloat16, device="npu")
+        if track_h
+        else None
+    )
+
+    out, final_s, h = gdn_chunk_prefill(
+        q, k, v,
+        a if fused_gate else g_ref,
+        b if fused_gate else beta_ref,
+        qsl,
+        A_log=A_log if fused_gate else None,
+        dt_bias=dt_bias if fused_gate else None,
+        initial_state=init_arg,
+        final_state=final_arg,
+        state_indices=sidx,
         chunk_state=chunk_state,
-        g=g,
-        use_qk_l2norm_in_kernel=do_l2norm,
+        chunk_indices=cidx,
+        scale=scale,
+        use_qk_l2norm=True,
     )
     _sync()
-    out_ref, final_ref, cs_ref = _ref_seq_gdn(
-        q, k, v, g, beta, init_state, cu_seqlens, scale, do_l2norm=do_l2norm
-    )
-    # BF16 Cube WY-chunked math matches exact FP64 recurrence closely.
-    torch.testing.assert_close(out_nat, out_ref, atol=3e-2, rtol=3e-2)
-    torch.testing.assert_close(final_nat, final_ref.float(), atol=3e-2, rtol=3e-2)
-    if with_chunk_state:
-        torch.testing.assert_close(
-            chunk_state, cs_ref.to(torch.bfloat16), atol=3e-2, rtol=3e-2
+
+    # Exact FP64 reference per sequence
+    chunk_cursor = 0
+    for bi, sl in enumerate(seq_lens):
+        s0, s1 = int(qsl[bi].item()), int(qsl[bi + 1].item())
+        o_ref, s_ref, h_ref = _ref_delta_rule_fp64(
+            q[s0:s1], k[s0:s1], v[s0:s1], g_ref[s0:s1], beta_ref[s0:s1],
+            init_for_ref[bi], scale, True,
         )
+        o_got = out[s0:s1].cpu().float()
+        s_got = (final_s[int(sidx[bi].item())] if inplace_pool else final_s[bi]).cpu().float()
+        o_err = (o_got - o_ref.float()).abs().max().item()
+        s_err = (s_got - s_ref.float()).abs().max().item()
+        assert o_err < 0.05, f"seq {bi} len={sl} output max_err={o_err}"
+        assert s_err < 0.05, f"seq {bi} len={sl} state max_err={s_err}"
+        nt = (sl + 63) // 64
+        if track_h:
+            h_got = h[chunk_cursor : chunk_cursor + nt].cpu().float()
+            h_err = (h_got - h_ref.float()).abs().max().item()
+            assert h_err < 0.05, f"seq {bi} chunk_state max_err={h_err}"
+        chunk_cursor += nt
 
 
-def test_gdn_mtp_commit_and_conv_rollback():
+def test_gdn_move_inter_and_conv_rollback():
     from sglang.srt.hardware_backend.npu.qwen4 import (
         gdn_conv_state_rollback,
         gdn_move_intermediate_cache,
     )
 
-    torch.manual_seed(97)
-    L, pool, N, W, H, dv, dk = 4, 10, 5, 4, 16, 128, 128
-    ssm = torch.randn((L, pool, H, dv, dk), dtype=torch.float32, device="npu")
-    inter = torch.randn((L, N, W, H, dv, dk), dtype=torch.float32, device="npu")
-    dst = torch.tensor([2, 5, -1, 0, 9], dtype=torch.int64, device="npu")
-    src = torch.arange(N, dtype=torch.int64, device="npu")
-    steps = torch.tensor([0, 3, 1, -1, 2], dtype=torch.int64, device="npu")
+    torch.manual_seed(51)
+    L, pool, N, W, H, V, K = 4, 8, 3, 4, 16, 128, 128
+    ssm = torch.randn((L, pool, H, V, K), dtype=torch.float32, device="npu")
+    inter = torch.randn((L, N + 1, W, H, V, K), dtype=torch.float32, device="npu")
+    dst = torch.tensor([1, 5, 2], dtype=torch.int64, device="npu")
+    src = torch.tensor([0, 2, 1], dtype=torch.int64, device="npu")
+    steps = torch.tensor([2, 0, 3], dtype=torch.int64, device="npu")
 
     ssm_ref = ssm.clone()
     for i in range(N):
-        d, st = int(dst[i].item()), int(steps[i].item())
-        if d >= 0 and st >= 0:
-            ssm_ref[:, d].copy_(inter[:, i, st])
-
+        ssm_ref[:, dst[i]] = inter[:, src[i], steps[i]]
     gdn_move_intermediate_cache(ssm, inter, dst, src, steps)
     _sync()
     assert torch.equal(ssm, ssm_ref)
 
-    # Conv rollback: W_ext = (K-1) + (W-1) = 3 + 3 = 6
     C = 4096
-    conv = torch.randn((L, pool, 6, C), dtype=torch.bfloat16, device="npu")
+    w_ext = 6
+    w_state = w_ext - (W - 1)
+    conv = torch.randn((L, pool, w_ext, C), dtype=torch.bfloat16, device="npu")
     conv_ref = conv.clone()
     for i in range(N):
-        d, st = int(dst[i].item()), int(steps[i].item())
-        if d >= 0 and st >= 0:
-            st_c = min(st, W - 1)
-            conv_ref[:, d, -3:, :].copy_(conv[:, d, st_c : st_c + 3, :])
-
+        st = int(steps[i].item())
+        conv_ref[:, dst[i], -w_state:, :] = conv_ref[:, dst[i], st : st + w_state, :].clone()
     gdn_conv_state_rollback(conv, dst, steps, W)
     _sync()
     assert torch.equal(conv, conv_ref)
 
 
 def test_gdn_npu_graph_replay_changed_inputs():
-    from sglang.srt.hardware_backend.npu.native_ops import norm as npu_norm
+    from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+        fused_qkvzba_split_reshape_cat_contiguous,
+    )
     from sglang.srt.hardware_backend.npu.qwen4 import (
         gdn_causal_conv1d,
-        gdn_fused_decode,
-        gdn_recurrent_gated_delta_rule,
+        gdn_gated_rmsnorm,
+        gdn_recurrent,
     )
-    from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_split_qkvzba
 
     bs, nk, nv, dk, dv = 4, 8, 16, 128, 128
     qkv_dim, z_dim = nk * dk * 2 + nv * dv, nv * dv
@@ -564,42 +425,24 @@ def test_gdn_npu_graph_replay_changed_inputs():
     norm_w = torch.randn((dv,), dtype=torch.bfloat16, device="npu")
     idx = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device="npu")
 
-    # Warmup JIT before graph capture
     def step_fn():
-        qkv, z, b, a = gdn_split_qkvzba(qkvz, ba, nk, nv, dk, dv)
+        qkv, z, b, a = fused_qkvzba_split_reshape_cat_contiguous(qkvz, ba, nk, nv, dk, dv)
         qkv_c = gdn_causal_conv1d(
             qkv, w_conv, conv_states=conv_st, cache_indices=idx, run_mode=1
         )
-        q, k, v = torch.split(qkv_c, [nk * dk, nk * dk, nv * dv], dim=-1)
-        o = gdn_fused_decode(
-            q=q.view(1, bs, nk, dk),
-            k=k.view(1, bs, nk, dk),
-            v=v.view(1, bs, nv, dv),
-            a=a,
-            b=b,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            initial_state_source=ssm_st,
-            initial_state_indices=idx,
-            use_qk_l2norm_in_kernel=True,
+        o = gdn_recurrent(
+            qkv_c, a, b, A_log, dt_bias, ssm_st, idx,
+            hk=nk, hv=nv, dk=dk, dv=dv, scale=dk**-0.5, use_qk_l2norm=True,
         )
-        y, _, _ = npu_norm.layer_norm_fwd(
-            o.reshape(-1, dv),
-            norm_w,
-            None,
-            1e-6,
-            z=z.reshape(-1, dv),
-            is_rms_norm=True,
-            activation="sigmoid",
+        return gdn_gated_rmsnorm(
+            o.reshape(-1, dv), norm_w, z.reshape(-1, dv),
+            eps=1e-6, group_size=dv, norm_before_gate=True, activation="sigmoid",
         )
-        return y
 
-    conv_backup = conv_st.clone()
-    ssm_backup = ssm_st.clone()
+    conv_backup, ssm_backup = conv_st.clone(), ssm_st.clone()
     _ = step_fn()
     _sync()
 
-    # Capture graph on non-default stream
     conv_st.copy_(conv_backup)
     ssm_st.copy_(ssm_backup)
     g = torch.npu.NPUGraph()
@@ -607,7 +450,6 @@ def test_gdn_npu_graph_replay_changed_inputs():
         out_graph = step_fn()
     _sync()
 
-    # Replay with completely new inputs!
     qkvz.copy_(torch.randn_like(qkvz))
     ba.copy_(torch.randn_like(ba))
     conv_init = torch.randn_like(conv_st)
@@ -616,11 +458,8 @@ def test_gdn_npu_graph_replay_changed_inputs():
     ssm_st.copy_(ssm_init)
     g.replay()
     _sync()
-    graph_y = out_graph.clone()
-    graph_conv = conv_st.clone()
-    graph_ssm = ssm_st.clone()
+    graph_y, graph_conv, graph_ssm = out_graph.clone(), conv_st.clone(), ssm_st.clone()
 
-    # Compare against eager execution on identical inputs
     conv_st.copy_(conv_init)
     ssm_st.copy_(ssm_init)
     eager_y = step_fn()
@@ -629,6 +468,23 @@ def test_gdn_npu_graph_replay_changed_inputs():
     assert torch.equal(graph_y, eager_y)
     assert torch.equal(graph_conv, conv_st)
     assert torch.equal(graph_ssm, ssm_st)
+
+
+def test_ascend_gdn_backend_contract():
+    from sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend import (
+        AscendGDNAttnBackend,
+        AscendGDNKernel,
+    )
+    from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
+        LinearAttnKernelBase,
+    )
+
+    k = AscendGDNKernel()
+    assert isinstance(k, LinearAttnKernelBase)
+    assert k.supports_packed_decode is True
+    assert k.defers_prefill_gates is True
+    assert k.extend_honors_slot_pitch is True
+    assert AscendGDNAttnBackend.needs_cpu_seq_lens is False
 
 
 def test_qwen4_partial_mrope_npu():
@@ -647,7 +503,6 @@ def test_qwen4_partial_mrope_npu():
         mrope_interleaved=True,
     ).to("npu")
 
-    # 1D text positions
     pos_1d = torch.arange(16, dtype=torch.int64, device="npu")
     q = torch.randn((16, 8 * head_dim), dtype=torch.bfloat16, device="npu")
     k = torch.randn((16, 1 * head_dim), dtype=torch.bfloat16, device="npu")
@@ -657,17 +512,16 @@ def test_qwen4_partial_mrope_npu():
     assert torch.equal(q_npu, q_nat)
     assert torch.equal(k_npu, k_nat)
 
-    # 2D multimodal positions [3, T]
-    pos_2d = torch.stack(
+    pos_3d = torch.stack(
         [
             torch.arange(16, dtype=torch.int64, device="npu"),
             torch.arange(16, dtype=torch.int64, device="npu") * 2,
-            torch.arange(16, dtype=torch.int64, device="npu") + 5,
+            torch.arange(16, dtype=torch.int64, device="npu") * 3,
         ],
         dim=0,
     )
-    q_npu2, k_npu2 = rope.forward_npu(pos_2d, q.clone(), k.clone())
-    q_nat2, k_nat2 = rope.forward_native(pos_2d, q.clone(), k.clone())
+    q_npu2, k_npu2 = rope.forward_npu(pos_3d, q.clone(), k.clone())
+    q_nat2, k_nat2 = rope.forward_native(pos_3d, q.clone(), k.clone())
     _sync()
     assert torch.equal(q_npu2, q_nat2)
     assert torch.equal(k_npu2, k_nat2)

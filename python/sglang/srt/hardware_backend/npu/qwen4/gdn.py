@@ -1,15 +1,23 @@
-"""Ascend 910B bare Ascend C GDN (Gated DeltaNet) operators for Qwen4."""
+"""Bare Ascend C native GDN (Gated DeltaNet) operators for Qwen4 on 910B.
+
+Unified operator surface (zero sgl_kernel_npu / Triton dependency):
+- gdn_gated_rmsnorm: fused RMSNorm + sigmoid/swish gate
+- gdn_causal_conv1d: decode/verify + varlen prefill (native strided mixed_qkvz read)
+- gdn_recurrent: unified decode (W=1) & MTP verify (W=draft_len), always fused gating + L2Norm
+- gdn_chunk_prefill: 3-stage 1C2V WY prefill (chunk_intra -> chunk_h -> chunk_o), fused gating + in-place pool
+- gdn_move_intermediate_cache / gdn_conv_state_rollback: MTP state commit & rollback
+"""
 
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 
-# Per-(device_idx, tag) reusable L2-hot workspaces (Graph-safe).
-_WORKSPACES: Dict[Tuple[int, str], torch.Tensor] = {}
+_CHUNK_WS_CORE_BYTES = 208 * 1024  # odd_16k_stride(192 KiB) per AIC core
+_CHUNK_WS_CACHE: dict[int, torch.Tensor] = {}
 
 
 def _native_lib():
@@ -20,90 +28,46 @@ def _native_lib():
     return load_library()
 
 
-def _odd_16k(nbytes: int) -> int:
-    blocks = (nbytes + 16383) // 16384
-    if blocks % 2 == 0:
-        blocks += 1
-    return blocks * 16384
+def _align_up(n: int, a: int) -> int:
+    return ((n + a - 1) // a) * a
 
 
-def _get_workspace(device: torch.device, tag: str, min_bytes: int) -> torch.Tensor:
-    dev_idx = device.index if device.index is not None else torch.npu.current_device()
-    key = (int(dev_idx), tag)
-    buf = _WORKSPACES.get(key)
-    if buf is None or buf.numel() < min_bytes:
-        alloc_bytes = max(min_bytes, 8 * 1024 * 1024)
-        buf = torch.empty((alloc_bytes,), dtype=torch.uint8, device=device)
-        _WORKSPACES[key] = buf
+def _get_chunk_workspace(
+    device: torch.device,
+    total_chunks: int,
+    hv: int,
+    need_h_buf: bool,
+    cube_cores: int = 32,
+) -> torch.Tensor:
+    nt_hv = total_chunks * hv
+    sz_core = cube_cores * _CHUNK_WS_CORE_BYTES
+    sz_mat = _align_up(nt_hv * 64 * 128 * 2, 512)
+    sz_gcum = _align_up(nt_hv * 64 * 4, 512)
+    sz_glast = _align_up(nt_hv * 4, 512)
+    sz_h = _align_up(nt_hv * 128 * 128 * 2, 512) if need_h_buf else 0
+    needed = _align_up(sz_core, 512) + 4 * sz_mat + sz_gcum + sz_glast + sz_h
+    dev_idx = device.index if device.index is not None else 0
+    buf = _CHUNK_WS_CACHE.get(dev_idx)
+    if buf is None or buf.device != device or buf.numel() < needed:
+        alloc = max(needed, 16 * 1024 * 1024)
+        buf = torch.empty((alloc,), dtype=torch.uint8, device=device)
+        _CHUNK_WS_CACHE[dev_idx] = buf
     return buf
 
 
-def gdn_split_qkvzba(
-    mixed_qkvz: torch.Tensor,
-    mixed_ba: torch.Tensor,
-    num_heads_qk: int,
-    num_heads_v: int,
-    head_qk: int,
-    head_v: int,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Bare Ascend C AIV fused split of contiguous [q|k|v|z] and [b|a]."""
-    qkvz_c = mixed_qkvz.contiguous()
-    ba_c = mixed_ba.contiguous()
-    rows = qkvz_c.shape[0]
-    qkv_dim = num_heads_qk * head_qk * 2 + num_heads_v * head_v
-    mixed_qkv = torch.empty((rows, qkv_dim), dtype=qkvz_c.dtype, device=qkvz_c.device)
-    z = torch.empty(
-        (rows, num_heads_v, head_v), dtype=qkvz_c.dtype, device=qkvz_c.device
-    )
-    b = torch.empty((rows, num_heads_v), dtype=ba_c.dtype, device=ba_c.device)
-    a = torch.empty((rows, num_heads_v), dtype=ba_c.dtype, device=ba_c.device)
-    if rows > 0:
-        _native_lib().qwen4_gdn_split_qkvzba(qkvz_c, ba_c, mixed_qkv, z, b, a)
-    return mixed_qkv, z, b, a
-
-
-def gdn_gated_rmsnorm(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    z: Optional[torch.Tensor] = None,
-    *,
-    group_size: Optional[int] = None,
-    activation: str = "swish",
-    norm_before_gate: bool = True,
-    eps: float = 1e-6,
-    out: Optional[torch.Tensor] = None,
+def gdn_prepare_chunk_indices(
+    cu_seqlens: torch.Tensor, chunk_size: int = 64
 ) -> torch.Tensor:
-    """Bare Ascend C AIV fused RMSNorm + optional sigmoid/swish gate."""
-    orig_shape = x.shape
-    x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
-    w_1d = weight.reshape(-1).contiguous()
-    g = orig_shape[-1] if (group_size is None or group_size <= 0) else int(group_size)
-    if z is None:
-        act_mode = 0
-        z_2d = None
-    elif activation in ("swish", "silu"):
-        act_mode = 1
-        z_2d = z.reshape(x_2d.shape).contiguous()
-    elif activation == "sigmoid":
-        act_mode = 2
-        z_2d = z.reshape(x_2d.shape).contiguous()
-    else:
-        raise ValueError(f"Unsupported activation for gdn_gated_rmsnorm: {activation}")
-
-    if out is not None and out.is_contiguous() and out.shape == orig_shape:
-        out_2d = out.reshape(x_2d.shape)
-    else:
-        out_2d = torch.empty_like(x_2d)
-
-    if x_2d.shape[0] > 0:
-        _native_lib().qwen4_gdn_gated_rmsnorm(
-            x_2d, w_1d, z_2d, out_2d, g, act_mode, bool(norm_before_gate), float(eps)
-        )
-    res = out_2d.reshape(orig_shape)
-    if out is not None and out.data_ptr() != res.data_ptr():
-        out.copy_(res)
-        return out
-    return res
+    """Build [NT, 2] int32 (seq_id, local_chunk_id) table for varlen chunk prefill."""
+    lens = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+    pairs = []
+    for seq_id, seq_len in enumerate(lens):
+        n_chunks = (int(seq_len) + chunk_size - 1) // chunk_size
+        for c in range(n_chunks):
+            pairs.append((seq_id, c))
+    if not pairs:
+        return torch.empty((0, 2), dtype=torch.int32, device=cu_seqlens.device)
+    return torch.tensor(pairs, dtype=torch.int32, device=cu_seqlens.device)
 
 
 def gdn_fused_gating(
@@ -111,132 +75,125 @@ def gdn_fused_gating(
     a: torch.Tensor,
     b: torch.Tensor,
     dt_bias: torch.Tensor,
-    *,
     apply_sigmoid: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Bare Ascend C AIV branchless FP32 softplus decay & optional sigmoid(b)."""
-    orig_shape = a.shape
-    hv = A_log.shape[0]
-    a_log_c = A_log.to(torch.float32).contiguous()
-    a_2d = a.reshape(-1, hv).contiguous()
-    b_2d = b.reshape(-1, hv).contiguous()
-    if a_2d.dtype != b_2d.dtype:
-        a_2d = a_2d.float()
-        b_2d = b_2d.float()
-    dt_c = dt_bias.contiguous()
-    rows = a_2d.shape[0]
-    g_out = torch.empty((rows, hv), dtype=torch.float32, device=a.device)
-    beta_out = torch.empty((rows, hv), dtype=torch.float32, device=a.device)
-    if rows > 0:
-        _native_lib().qwen4_gdn_fused_gating(
-            a_log_c, a_2d, b_2d, dt_c, g_out, beta_out, bool(apply_sigmoid)
-        )
-    return g_out.reshape(orig_shape), beta_out.reshape(orig_shape)
+    """Lightweight PyTorch gating helper for callers outside fused recurrent/chunk paths."""
+    g = -A_log.float().exp() * F.softplus(a.float() + dt_bias.float())
+    beta = torch.sigmoid(b.float()) if apply_sigmoid else b.float()
+    return g, beta
 
 
-def gdn_l2norm_fwd(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """Bare Ascend C AIV batched L2 normalization along dim=-1."""
-    x_c = x.contiguous()
-    out = torch.empty_like(x_c)
-    if x_c.numel() > 0:
-        _native_lib().qwen4_gdn_l2norm(x_c, out, float(eps))
-    return out
+def gdn_gated_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    z: Optional[torch.Tensor],
+    eps: float = 1e-6,
+    group_size: Optional[int] = None,
+    norm_before_gate: bool = True,
+    activation: str = "swish",
+) -> torch.Tensor:
+    """Fused Gated RMSNorm matching Qwen4/Qwen3.5 RMSNormGated."""
+    orig_shape = x.shape
+    H = orig_shape[-1]
+    G = H if group_size is None else int(group_size)
+    act_mode = 0 if z is None else (2 if activation == "sigmoid" else 1)
+
+    if (
+        x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and (z is None or z.dtype == torch.bfloat16)
+        and G % 64 == 0
+        and G <= 512
+        and H % G == 0
+    ):
+        x2d = x.reshape(-1, H).contiguous()
+        w1d = weight.contiguous()
+        z2d = z.reshape(-1, H).contiguous() if z is not None else None
+        out = torch.empty_like(x2d)
+        if x2d.shape[0] > 0:
+            _native_lib().qwen4_gdn_gated_rmsnorm(
+                x2d, w1d, z2d, out, G, act_mode, bool(norm_before_gate), float(eps)
+            )
+        return out.reshape(orig_shape)
+
+    # Generic fallback for non-BF16 or unusual group sizes
+    xf = x.float()
+    wf = weight.float()
+    if z is not None and not norm_before_gate:
+        zf = z.float()
+        gate = torch.sigmoid(zf) if activation == "sigmoid" else F.silu(zf)
+        xf = xf * gate
+    xf_g = xf.reshape(*orig_shape[:-1], H // G, G)
+    inv_rms = torch.rsqrt(xf_g.pow(2).mean(dim=-1, keepdim=True) + eps)
+    yf = (xf_g * inv_rms).reshape(orig_shape)
+    yf = yf * (wf.view(*([1] * (len(orig_shape) - 1)), G) if wf.numel() == G and H != G else wf)
+    if z is not None and norm_before_gate:
+        zf = z.float()
+        gate = torch.sigmoid(zf) if activation == "sigmoid" else F.silu(zf)
+        yf = yf * gate
+    return yf.to(x.dtype)
 
 
 def gdn_causal_conv1d(
     x: torch.Tensor,
     weight_t: torch.Tensor,
-    *,
     conv_states: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
     query_start_loc: Optional[torch.Tensor] = None,
-    cache_indices: torch.Tensor,
+    cache_indices: Optional[torch.Tensor] = None,
     has_initial_state: Optional[torch.Tensor] = None,
+    num_accepted_tokens: Optional[torch.Tensor] = None,
     activation_mode: int = 1,
     pad_slot_id: int = -1,
-    run_mode: int = 0,
+    run_mode: int = 1,
 ) -> torch.Tensor:
-    """Bare Ascend C AIV causal_conv1d (run_mode=1 decode/verify & run_mode=0 varlen prefill)."""
-    x_c = x.contiguous()
+    """Graph-safe causal_conv1d accepting contiguous OR row-strided x[:, :C]."""
+    del num_accepted_tokens
+    if x.dim() == 3:
+        x_in = x.reshape(-1, x.shape[-1])
+    else:
+        x_in = x
+    # Keep zero-copy strided view if row-major with unit inner stride!
+    if not (x_in.stride(1) == 1 and x_in.stride(0) >= x_in.shape[1]):
+        x_in = x_in.contiguous()
     w_c = weight_t.contiguous()
     b_c = bias.contiguous() if bias is not None else None
+    assert cache_indices is not None
+    c_idx = cache_indices.to(torch.int32).contiguous()
     qsl_c = (
         query_start_loc.to(torch.int32).contiguous()
         if query_start_loc is not None
         else None
     )
-    idx_c = cache_indices.to(torch.int32).contiguous()
-    init_c = (
-        has_initial_state.to(torch.uint8).contiguous()
+    h_init_c = (
+        has_initial_state.to(torch.bool).contiguous()
         if has_initial_state is not None
         else None
     )
-    out = torch.empty_like(x_c)
-    if x_c.shape[0] > 0 and idx_c.shape[0] > 0:
+    out = torch.empty(x_in.shape, dtype=x_in.dtype, device=x_in.device)
+    if x_in.shape[0] > 0:
         _native_lib().qwen4_gdn_causal_conv1d(
-            x_c,
+            x_in,
             w_c,
             b_c,
             conv_states,
             qsl_c,
-            idx_c,
-            init_c,
+            c_idx,
+            h_init_c,
             out,
             int(activation_mode),
             int(pad_slot_id),
             int(run_mode),
         )
-    return out
+    return out.reshape(x.shape) if x.dim() == 3 else out
 
 
-def gdn_recurrent_verify(
-    mix_qkv: torch.Tensor,
-    recurrent_state: torch.Tensor,
-    *,
-    beta: torch.Tensor,
-    scale: float,
-    ssm_state_indices: torch.Tensor,
-    nk: int,
-    nv: int,
-    intermediate_state: Optional[torch.Tensor] = None,
-    cache_indices: torch.Tensor,
-    g: torch.Tensor,
-) -> torch.Tensor:
-    """Bare Ascend C Split-V Bank-1 resident recurrent GDN for MTP verify."""
-    mix_c = mix_qkv.contiguous()
-    bs, seq_w, _ = mix_c.shape
-    dv = recurrent_state.shape[-2]
-    g_c = g.to(torch.float32).reshape(bs, seq_w, nv).contiguous()
-    beta_c = beta.to(torch.bfloat16).reshape(bs, seq_w, nv).contiguous()
-    idx_c = cache_indices.to(torch.int32).reshape(bs).contiguous()
-    ssm_idx_c = ssm_state_indices.to(torch.int32).reshape(bs, seq_w).contiguous()
-    inter_c = (
-        intermediate_state.view(-1, nv, dv, recurrent_state.shape[-1])
-        if intermediate_state is not None
-        else None
-    )
-    out = torch.empty((bs, seq_w, nv, dv), dtype=mix_c.dtype, device=mix_c.device)
-    if bs > 0 and seq_w > 0:
-        _native_lib().qwen4_gdn_recurrent_verify(
-            mix_c,
-            g_c,
-            beta_c,
-            recurrent_state,
-            idx_c,
-            inter_c,
-            ssm_idx_c,
-            out,
-            int(nk),
-            int(nv),
-            float(scale),
-        )
-    return out
+gdn_causal_conv1d_update = gdn_causal_conv1d
 
 
-def gdn_recurrent_decode(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
+def gdn_recurrent(
+    q_or_mix: torch.Tensor,
     a: torch.Tensor,
     b: torch.Tensor,
     A_log: torch.Tensor,
@@ -244,98 +201,183 @@ def gdn_recurrent_decode(
     ssm_states: torch.Tensor,
     cache_indices: torch.Tensor,
     *,
+    k: Optional[torch.Tensor] = None,
+    v: Optional[torch.Tensor] = None,
+    hk: int,
+    hv: int,
+    dk: int = 128,
+    dv: int = 128,
     scale: Optional[float] = None,
     use_qk_l2norm: bool = True,
+    intermediate_state: Optional[torch.Tensor] = None,
+    inter_indices: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Bare Ascend C Split-V fused gating + L2Norm + recurrent GDN single-token decode."""
-    orig_shape = v.shape
-    q_3d = q.reshape(-1, q.shape[-2], q.shape[-1]).contiguous()
-    k_3d = k.reshape(-1, k.shape[-2], k.shape[-1]).contiguous()
-    v_3d = v.reshape(-1, v.shape[-2], v.shape[-1]).contiguous()
-    bs, _, dk = q_3d.shape
-    hv, dv = v_3d.shape[1], v_3d.shape[2]
+    """Unified GDN recurrent kernel for BOTH decode (W=1) and MTP verify (W=draft_len).
+
+    Always fuses A_log/dt_bias gating and optional Q/K L2Norm; supports both packed
+    ``mixed_qkv`` ([B*W, 2*hk*dk+hv*dv]) and separate ``(q, k, v)`` tensors.
+    """
     if scale is None:
         scale = 1.0 / math.sqrt(dk)
-    a_2d = a.reshape(bs, hv).to(torch.bfloat16).contiguous()
-    b_2d = b.reshape(bs, hv).to(torch.bfloat16).contiguous()
-    a_log_c = A_log.to(torch.float32).contiguous()
-    dt_c = dt_bias.contiguous()
-    idx_c = cache_indices.to(torch.int32).reshape(bs).contiguous()
-    out = torch.empty((bs, hv, dv), dtype=v_3d.dtype, device=v_3d.device)
-    if bs > 0:
-        _native_lib().qwen4_gdn_recurrent_decode(
-            q_3d,
-            k_3d,
-            v_3d,
-            a_2d,
-            b_2d,
-            a_log_c,
-            dt_c,
+    packed = k is None and v is None
+    if packed:
+        q_in = q_or_mix.reshape(-1, 2 * hk * dk + hv * dv).contiguous()
+        k_in, v_in = None, None
+        total_tokens = q_in.shape[0]
+    else:
+        assert k is not None and v is not None
+        q_in = q_or_mix.reshape(-1, hk, dk).contiguous()
+        k_in = k.reshape(-1, hk, dk).contiguous()
+        v_in = v.reshape(-1, hv, dv).contiguous()
+        total_tokens = q_in.shape[0]
+
+    a_in = a.reshape(total_tokens, hv).contiguous()
+    b_in = b.reshape(total_tokens, hv).contiguous()
+    if a_in.dtype != b_in.dtype:
+        a_in = a_in.float()
+        b_in = b_in.float()
+    a_log_in = A_log.float().contiguous()
+    dt_in = dt_bias.contiguous()
+    if dt_in.dtype not in (torch.bfloat16, torch.float32):
+        dt_in = dt_in.float()
+    c_idx = cache_indices.to(torch.int32).contiguous()
+    i_idx = (
+        inter_indices.to(torch.int32).contiguous()
+        if inter_indices is not None
+        else None
+    )
+
+    out_buf = (
+        out.reshape(total_tokens, hv, dv)
+        if out is not None
+        else torch.empty((total_tokens, hv, dv), dtype=torch.bfloat16, device=q_in.device)
+    )
+    if total_tokens > 0 and c_idx.shape[0] > 0:
+        _native_lib().qwen4_gdn_recurrent(
+            q_in,
+            k_in,
+            v_in,
+            a_in,
+            b_in,
+            a_log_in,
+            dt_in,
             ssm_states,
-            idx_c,
-            out,
+            c_idx,
+            intermediate_state,
+            i_idx,
+            out_buf,
+            int(hk),
+            int(hv),
+            int(dk),
+            int(dv),
             float(scale),
             bool(use_qk_l2norm),
         )
-    return out.reshape(orig_shape)
+    return out_buf
 
 
 def gdn_chunk_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    *,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    initial_state: Optional[torch.Tensor],
+    g_or_a: torch.Tensor,
+    beta_or_b: torch.Tensor,
     cu_seqlens: torch.Tensor,
-    scale: float,
+    *,
+    A_log: Optional[torch.Tensor] = None,
+    dt_bias: Optional[torch.Tensor] = None,
+    initial_state: Optional[torch.Tensor] = None,
+    final_state: Optional[torch.Tensor] = None,
+    state_indices: Optional[torch.Tensor] = None,
     chunk_state: Optional[torch.Tensor] = None,
-    do_qk_l2norm: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Bare Ascend C 1C2V Mixed Cube+Vector WY-chunked GDN prefill (C=64, D=128)."""
-    q_c = q.contiguous()
-    k_c = k.contiguous()
-    v_c = v.contiguous()
-    T, _, _ = q_c.shape
-    hv = v_c.shape[1]
-    g_c = g.to(torch.float32).reshape(T, hv).contiguous()
-    beta_c = beta.to(torch.float32).reshape(T, hv).contiguous()
-    qsl_c = cu_seqlens.to(torch.int32).contiguous()
-    bs = qsl_c.shape[0] - 1
-    state_dtype = initial_state.dtype if initial_state is not None else torch.float32
-    init_c = initial_state.contiguous() if initial_state is not None else None
-    final_state = torch.empty((bs, hv, 128, 128), dtype=state_dtype, device=q_c.device)
-    out = torch.empty((T, hv, 128), dtype=q_c.dtype, device=q_c.device)
+    chunk_indices: Optional[torch.Tensor] = None,
+    chunk_offsets: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    use_qk_l2norm: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """3-stage Option-2 1C2V GDN chunk prefill (chunk_intra -> chunk_h -> chunk_o).
 
-    chunk_offsets = None
-    if chunk_state is not None:
-        seqlens = qsl_c[1:] - qsl_c[:-1]
-        num_chunks = (seqlens + 63) // 64
-        chunk_offsets = (
-            torch.cumsum(num_chunks, dim=0) - num_chunks
-        ).to(torch.int32).contiguous()
+    Supports both fused gating (A_log + dt_bias provided) and precomputed (g, beta),
+    as well as in-place state pool updates (initial_state is final_state + state_indices).
+    """
+    squeeze_batch = q.dim() == 4
+    q_3d = q[0].contiguous() if squeeze_batch else q.contiguous()
+    k_3d = k[0].contiguous() if squeeze_batch else k.contiguous()
+    v_3d = v[0].contiguous() if squeeze_batch else v.contiguous()
+    T, hk, dk = q_3d.shape
+    hv, dv = v_3d.shape[1], v_3d.shape[2]
+    assert dk == 128 and dv == 128, f"Option-2 chunk prefill requires dk=dv=128, got {dk}/{dv}"
+    if scale is None:
+        scale = 1.0 / math.sqrt(dk)
 
-    if bs > 0:
-        ws_per_core = _odd_16k(256 * 1024)  # 272 KiB per AIC core
-        ws = _get_workspace(q_c.device, "gdn_chunk_prefill", 32 * ws_per_core)
+    ga_2d = g_or_a.reshape(T, hv).contiguous()
+    bb_2d = beta_or_b.reshape(T, hv).contiguous()
+    if A_log is not None:
+        assert dt_bias is not None
+        if ga_2d.dtype != bb_2d.dtype:
+            ga_2d, bb_2d = ga_2d.float(), bb_2d.float()
+        a_log_in = A_log.float().contiguous()
+        dt_in = dt_bias.contiguous()
+        if dt_in.dtype not in (torch.bfloat16, torch.float32):
+            dt_in = dt_in.float()
+    else:
+        ga_2d = ga_2d.float().contiguous()
+        bb_2d = bb_2d.float().contiguous()
+        a_log_in, dt_in = None, None
+
+    qsl_i32 = cu_seqlens.to(torch.int32).contiguous()
+    bs = int(qsl_i32.shape[0]) - 1
+    cidx_i32 = (
+        chunk_indices.to(torch.int32).contiguous()
+        if chunk_indices is not None
+        else gdn_prepare_chunk_indices(qsl_i32, 64)
+    )
+    total_chunks = int(cidx_i32.shape[0])
+    # chunk_h computes per-seq chunk offsets directly from cu_seqlens (avoids 135us AICPU cumsum!).
+    coff_i32 = (
+        chunk_offsets.to(torch.int32).contiguous()
+        if chunk_offsets is not None
+        else qsl_i32
+    )
+
+    if final_state is None:
+        if state_indices is not None and initial_state is not None:
+            final_state = initial_state
+        else:
+            st_dtype = initial_state.dtype if initial_state is not None else torch.float32
+            final_state = torch.empty((bs, hv, dv, dk), dtype=st_dtype, device=q_3d.device)
+    sidx_i32 = (
+        state_indices.to(torch.int32).contiguous()
+        if state_indices is not None
+        else None
+    )
+
+    out_3d = torch.empty((T, hv, dv), dtype=torch.bfloat16, device=q_3d.device)
+    if T > 0 and total_chunks > 0:
+        ws = _get_chunk_workspace(q_3d.device, total_chunks, hv, chunk_state is None)
         _native_lib().qwen4_gdn_chunk_prefill(
-            q_c,
-            k_c,
-            v_c,
-            g_c,
-            beta_c,
-            init_c,
+            q_3d,
+            k_3d,
+            v_3d,
+            ga_2d,
+            bb_2d,
+            a_log_in,
+            dt_in,
+            initial_state,
             final_state,
+            sidx_i32,
             chunk_state,
-            qsl_c,
-            chunk_offsets,
-            out,
+            qsl_i32,
+            cidx_i32,
+            coff_i32,
+            out_3d,
             ws,
             float(scale),
-            bool(do_qk_l2norm),
+            bool(use_qk_l2norm),
         )
-    return out, final_state
+    out = out_3d.unsqueeze(0) if squeeze_batch else out_3d
+    return out, final_state, chunk_state
 
 
 def gdn_move_intermediate_cache(
@@ -344,8 +386,9 @@ def gdn_move_intermediate_cache(
     dst_indices: torch.Tensor,
     src_indices: torch.Tensor,
     step_indices: torch.Tensor,
+    h_block_size: Optional[int] = None,
 ) -> None:
-    """Bare Ascend C AIV fused multi-layer MTP intermediate state commit."""
+    del h_block_size
     if dst_indices.numel() == 0:
         return
     _native_lib().qwen4_gdn_move_intermediate_cache(
@@ -363,7 +406,6 @@ def gdn_conv_state_rollback(
     last_steps: torch.Tensor,
     draft_token_num: int,
 ) -> None:
-    """Bare Ascend C AIV fused multi-layer MTP conv state rollback."""
     if slot_indices.numel() == 0:
         return
     _native_lib().qwen4_gdn_conv_state_rollback(
@@ -372,3 +414,88 @@ def gdn_conv_state_rollback(
         last_steps.to(torch.int64).contiguous(),
         int(draft_token_num),
     )
+
+
+# Compatibility adapters matching TritonGDNKernel / FLA signatures when called outside AscendGDNAttnBackend.
+def gdn_fused_decode(
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    initial_state_source: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    use_qk_l2norm_in_kernel: bool = True,
+    intermediate_state: Optional[torch.Tensor] = None,
+    intermediate_state_indices: Optional[torch.Tensor] = None,
+    **kwargs,
+) -> torch.Tensor:
+    del cu_seqlens, kwargs
+    orig_shape = v.shape
+    hv, dv = orig_shape[-2], orig_shape[-1]
+    hk, dk = k.shape[-2], k.shape[-1]
+    out = gdn_recurrent(
+        q,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        initial_state_source,
+        initial_state_indices,
+        k=k,
+        v=v,
+        hk=hk,
+        hv=hv,
+        dk=dk,
+        dv=dv,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm_in_kernel,
+        intermediate_state=intermediate_state,
+        inter_indices=intermediate_state_indices,
+    )
+    return out.reshape(orig_shape)
+
+
+def gdn_chunk_gated_delta_rule(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: Optional[float] = None,
+    initial_state: Optional[torch.Tensor] = None,
+    initial_state_indices: Optional[torch.Tensor] = None,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    use_qk_l2norm_in_kernel: bool = True,
+    inplace_update: bool = True,
+    chunk_indices: Optional[torch.Tensor] = None,
+    chunk_offsets: Optional[torch.Tensor] = None,
+    chunk_state: Optional[torch.Tensor] = None,
+    **kwargs,
+):
+    del kwargs
+    if cu_seqlens is None:
+        T = q.shape[1] if q.dim() == 4 else q.shape[0]
+        cu_seqlens = torch.tensor([0, T], dtype=torch.int32, device=q.device)
+    final_s = initial_state if (inplace_update and initial_state_indices is not None) else None
+    out, final_s, h = gdn_chunk_prefill(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        cu_seqlens,
+        initial_state=initial_state,
+        final_state=final_s,
+        state_indices=initial_state_indices,
+        chunk_state=chunk_state,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm_in_kernel,
+    )
+    return out, final_s, h

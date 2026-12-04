@@ -185,6 +185,9 @@ def gather_ple_bf16(
     return out
 
 
+ple_gather_bf16 = gather_ple_bf16
+
+
 def grouped_gemma_rmsnorm(
     x: torch.Tensor,
     weight: torch.Tensor,

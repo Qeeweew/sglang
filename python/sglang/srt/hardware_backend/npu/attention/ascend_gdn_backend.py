@@ -1,3 +1,12 @@
+"""Clean Ascend NPU GDN attention backend backed by bare Ascend C kernels.
+
+Implements ``AscendGDNKernel(LinearAttnKernelBase)`` with unified decode, MTP
+target_verify, and 3-stage Option-2 chunk prefill (fused gating + in-place pool
+updates; zero ``sgl_kernel_npu`` legacy glue).
+"""
+
+from __future__ import annotations
+
 from typing import Optional, Tuple, Union
 
 import torch
@@ -22,17 +31,195 @@ from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 fused_gdn_gating = fused_gdn_gating_npu
 
 
+class AscendGDNKernel(LinearAttnKernelBase):
+    """Unified bare Ascend C GDN kernel implementing LinearAttnKernelBase."""
+
+    supports_packed_decode: bool = True
+    defers_prefill_gates: bool = True
+    extend_honors_slot_pitch: bool = True
+
+    def packed_decode(
+        self,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        scale: float,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        num_k_heads: int,
+        num_v_heads: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        **kwargs,
+    ) -> torch.Tensor:
+        del kwargs
+        bs = cache_indices.shape[0]
+        out = gdn_recurrent(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            ssm_states,
+            cache_indices,
+            hk=num_k_heads,
+            hv=num_v_heads,
+            dk=head_k_dim,
+            dv=head_v_dim,
+            scale=scale,
+            use_qk_l2norm=True,
+        )
+        return out.view(1, bs, num_v_heads, head_v_dim)
+
+    def decode(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        del query_start_loc, kwargs
+        hk, dk = k.shape[-2], k.shape[-1]
+        hv, dv = v.shape[-2], v.shape[-1]
+        out = gdn_recurrent(
+            q,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            ssm_states,
+            cache_indices,
+            k=k,
+            v=v,
+            hk=hk,
+            hv=hv,
+            dk=dk,
+            dv=dv,
+            use_qk_l2norm=True,
+        )
+        return out.reshape(v.shape)
+
+    def target_verify(
+        self,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        intermediate_state: Optional[torch.Tensor] = None,
+        inter_indices: Optional[torch.Tensor] = None,
+        num_k_heads: Optional[int] = None,
+        num_v_heads: Optional[int] = None,
+        head_k_dim: int = 128,
+        head_v_dim: int = 128,
+        **kwargs,
+    ) -> torch.Tensor:
+        del query_start_loc, kwargs
+        hk = num_k_heads if num_k_heads is not None else k.shape[-2]
+        hv = num_v_heads if num_v_heads is not None else v.shape[-2]
+        dk = head_k_dim if k is None else k.shape[-1]
+        dv = head_v_dim if v is None else v.shape[-1]
+        return gdn_recurrent(
+            q,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            ssm_states,
+            cache_indices,
+            k=k,
+            v=v,
+            hk=hk,
+            hv=hv,
+            dk=dk,
+            dv=dv,
+            use_qk_l2norm=True,
+            intermediate_state=intermediate_state,
+            inter_indices=inter_indices,
+        )
+
+    def extend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: Optional[torch.Tensor],
+        beta: Optional[torch.Tensor],
+        *,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        a: Optional[torch.Tensor] = None,
+        b: Optional[torch.Tensor] = None,
+        A_log: Optional[torch.Tensor] = None,
+        dt_bias: Optional[torch.Tensor] = None,
+        has_initial_states: Optional[torch.Tensor] = None,
+        track_chunk_states: bool = False,
+        **kwargs,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        del kwargs
+        ga = a if (A_log is not None and a is not None) else g
+        bb = b if (A_log is not None and b is not None) else beta
+        assert ga is not None and bb is not None
+        qsl_i32 = query_start_loc.to(torch.int32)
+        cidx = gdn_prepare_chunk_indices(qsl_i32, 64)
+        hv, dk, dv = v.shape[-2], k.shape[-1], v.shape[-1]
+        chunk_state = (
+            torch.empty(
+                (cidx.shape[0], hv, dv, dk),
+                dtype=torch.bfloat16,
+                device=q.device,
+            )
+            if track_chunk_states and cidx.shape[0] > 0
+            else None
+        )
+        # In-place pool update via state_indices (zero gather/scatter, zero CPU sync!).
+        # MambaPool zeroes freshly allocated slots, matching CUDA Triton/CuteDSL extend().
+        out, _, h = gdn_chunk_prefill(
+            q,
+            k,
+            v,
+            ga,
+            bb,
+            qsl_i32,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=ssm_states,
+            final_state=ssm_states,
+            state_indices=cache_indices,
+            chunk_state=chunk_state,
+            chunk_indices=cidx,
+            use_qk_l2norm=True,
+        )
+        return out, None, h
+
+
 class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
+    # GDN + QSA graphs do not use FIA cpu seq_lens updates (fixes P0-10).
+    needs_cpu_seq_lens: bool = False
+
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
+        conv0 = model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0]
         self.conv_states_shape = torch.Size(
-            (
-                *model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape[
-                    :-2
-                ],
-                model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape[-1],
-                model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape[-2],
-            )
+            (*conv0.shape[:-2], conv0.shape[-1], conv0.shape[-2])
         )
         backends = model_runner.linear_attn_backends
         decode_backend = backends.decode
@@ -41,41 +228,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
 
     def _prepare_mamba_track_metadata(self, forward_batch: ForwardBatch):
         if self.forward_metadata.has_mamba_track_mask:
-            mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
-                as_tuple=True
-            )[0]
+            mask_idx = forward_batch.mamba_track_mask.nonzero(as_tuple=True)[0]
             self.forward_metadata.conv_states_mask_indices = (
-                forward_batch.mamba_track_indices[mamba_track_mask_indices]
+                forward_batch.mamba_track_indices[mask_idx]
             )
-
-    def prepare_gdn_inputs(
-        self,
-        bs: int,
-        forward_mode: ForwardMode,
-        spec_info: Optional[Union[EagleDraftInput, EagleVerifyInput]],
-    ):
-        cache_indices = self.forward_metadata.mamba_cache_indices
-        self.num_accept_tokens = torch.ones(
-            [bs], dtype=torch.int32, device=cache_indices.device
-        )
-        self.actual_seq_lengths = torch.ones(
-            [bs], dtype=torch.int32, device=cache_indices.device
-        )
-        if forward_mode.is_target_verify():
-            seq_len = spec_info.draft_token_num
-            self.actual_seq_lengths = self.actual_seq_lengths * seq_len
-            # indices
-            self.ssm_state_indices = torch.arange(
-                cache_indices.shape[0] * seq_len,
-                dtype=torch.int32,
-                device=cache_indices.device,
-            )
-        else:
-            self.ssm_state_indices = cache_indices
-        if forward_mode.is_prefill():
-            self.actual_seq_lengths = torch.diff(
-                self.forward_metadata.query_start_loc
-            ).to(torch.int32)
 
     def init_forward_metadata_out_graph(
         self,
@@ -85,11 +241,6 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         if forward_batch.forward_mode.is_draft_extend_v2():
             return
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
-        self.prepare_gdn_inputs(
-            forward_batch.batch_size,
-            forward_batch.forward_mode,
-            forward_batch.spec_info,
-        )
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = True
 
@@ -97,15 +248,11 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         if forward_batch.forward_mode.is_draft_extend_v2():
             return
         super().init_forward_metadata(forward_batch)
-        self.prepare_gdn_inputs(
-            forward_batch.batch_size,
-            forward_batch.forward_mode,
-            forward_batch.spec_info,
-        )
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = False
 
-    def _get_conv_weights_t(self, layer: RadixLinearAttention) -> torch.Tensor:
+    @staticmethod
+    def _get_conv_weights_t(layer: RadixLinearAttention) -> torch.Tensor:
         w = getattr(layer, "_conv_weights_t", None)
         if w is None:
             w = layer.conv_weights.transpose(0, 1).contiguous()
@@ -121,6 +268,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         b: torch.Tensor,
         **kwargs,
     ):
+        del kwargs
         layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
@@ -140,27 +288,20 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             run_mode=1,
         )
 
-        query, key, value = torch.split(
-            mixed_qkv,
-            [layer.q_dim, layer.k_dim, layer.v_dim],
-            dim=-1,
-        )
-        bs = forward_batch.batch_size
-        query = query.view(1, bs, layer.num_q_heads, layer.head_q_dim)
-        key = key.view(1, bs, layer.num_k_heads, layer.head_k_dim)
-        value = value.view(1, bs, layer.num_v_heads, layer.head_v_dim)
-
-        core_attn_out = self.kernel_dispatcher.decode(
-            q=query,
-            k=key,
-            v=value,
+        # Packed decode: zero torch.split/contiguous overhead!
+        core_attn_out = self.kernel.packed_decode(
+            mixed_qkv=mixed_qkv,
             a=a,
             b=b,
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
+            scale=layer.head_k_dim**-0.5,
             ssm_states=ssm_states,
             cache_indices=cache_indices,
-            query_start_loc=query_start_loc,
+            num_k_heads=layer.num_k_heads,
+            num_v_heads=layer.num_v_heads,
+            head_k_dim=layer.head_k_dim,
+            head_v_dim=layer.head_v_dim,
         )
 
         self._track_mamba_state_decode(
@@ -177,11 +318,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         b: torch.Tensor,
         **kwargs,
     ):
+        del kwargs
         assert isinstance(mixed_qkv, torch.Tensor)
-        seq_len = mixed_qkv.shape[0]
         is_target_verify = forward_batch.forward_mode.is_target_verify()
         forward_metadata = self.forward_metadata
-
         query_start_loc = forward_metadata.query_start_loc
         cache_indices = forward_metadata.mamba_cache_indices
         retrieve_next_token = forward_metadata.retrieve_next_token
@@ -191,29 +331,19 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0]
         ssm_states = mamba_cache_params.temporal
+
         if is_target_verify:
             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
             intermediate_state_cache = mamba_cache_params.intermediate_ssm
-            intermediate_conv_window_cache = (
-                mamba_cache_params.intermediate_conv_window[0]
-            )
-            has_initial_states = torch.ones(
-                seq_len // forward_batch.spec_info.draft_token_num,
-                dtype=torch.bool,
-                device=forward_batch.input_ids.device,
-            )
-        else:
-            has_initial_states = forward_batch.extend_prefix_lens > 0
-        if is_target_verify:
             num_token_padding = mixed_qkv.shape[0]
             if (
                 not self.graph_mode
                 and forward_batch.global_num_token_non_padded_cpu != num_token_padding
             ):
-                mixed_qkv = mixed_qkv[: forward_batch.global_num_token_non_padded_cpu]
-                a = a[: forward_batch.global_num_token_non_padded_cpu]
-                b = b[: forward_batch.global_num_token_non_padded_cpu]
-                seq_len = forward_batch.global_num_token_non_padded_cpu
+                n_real = forward_batch.global_num_token_non_padded_cpu
+                mixed_qkv = mixed_qkv[:n_real]
+                a = a[:n_real]
+                b = b[:n_real]
 
             batch_size = cache_indices.shape[0]
             draft_token_num = forward_batch.spec_info.draft_token_num
@@ -230,7 +360,6 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 bias=layer.bias,
                 query_start_loc=query_start_loc,
                 cache_indices=cache_indices,
-                num_accepted_tokens=num_accepted_tokens,
                 activation_mode=1,
                 pad_slot_id=-1,
                 run_mode=1,
@@ -282,8 +411,12 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 g=g,
                 cache_indices=cache_indices,
                 intermediate_state=intermediate_state_cache,
+                inter_indices=None,
+                num_k_heads=layer.num_k_heads,
+                num_v_heads=layer.num_v_heads,
+                head_k_dim=layer.head_k_dim,
+                head_v_dim=layer.head_v_dim,
             )
-            core_attn_out = core_attn_out.view(-1, num_value_heads, head_v_dim)
             if (not self.graph_mode) and core_attn_out.shape[0] < num_token_padding:
                 core_attn_out = torch.cat(
                     [
@@ -295,12 +428,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     ],
                     dim=0,
                 )
-        else:
-            query, key, value = torch.split(
-                mixed_qkv,
-                [layer.q_dim, layer.k_dim, layer.v_dim],
-                dim=-1,
-            )
+            return core_attn_out
 
             actual_seq_len = query.shape[0]
             query = query.view(
@@ -418,12 +546,38 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             nv=num_value_heads,
             intermediate_state=intermediate_state,
             cache_indices=cache_indices,
-            num_accepted_tokens=num_accept_tokens,
-            g=g,
+            has_initial_state=has_initial_states,
+            activation_mode=1,
+            pad_slot_id=-1,
+            run_mode=0,
         )
 
-        if intermediate_state is not None:
-            intermediate_state = intermediate_state.view(
-                -1, seq_len, num_value_heads, head_k_dim, head_v_dim
+        actual_seq_len = mixed_qkv.shape[0]
+        query, key, value = torch.split(
+            mixed_qkv, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
+        )
+        query = query.view(actual_seq_len, layer.num_q_heads, layer.head_q_dim).contiguous()
+        key = key.view(actual_seq_len, layer.num_k_heads, layer.head_k_dim).contiguous()
+        value = value.view(actual_seq_len, layer.num_v_heads, layer.head_v_dim).contiguous()
+
+        core_attn_out, _, h = self.kernel.extend(
+            q=query,
+            k=key,
+            v=value,
+            g=None,
+            beta=None,
+            a=a,
+            b=b,
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            has_initial_states=has_initial_states,
+            track_chunk_states=bool(forward_metadata.has_mamba_track_mask),
+        )
+        if h is not None:
+            self._track_mamba_state_extend(
+                forward_batch, h, ssm_states, forward_metadata
             )
-        return attn_core_out
+        return core_attn_out
