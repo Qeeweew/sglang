@@ -88,6 +88,10 @@
     {
       "name": "qwen4_ple",
       "backend": "jit"
+    },
+    {
+      "name": "qwen4_qsa",
+      "backend": "jit"
     }
   ]
 }

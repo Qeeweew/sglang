@@ -102,6 +102,19 @@ def qsa_mqa_packed(
     n = k_2d.shape[0]
     if m == 0 or n == 0:
         return torch.full((m, n), float("-inf"), dtype=torch.float32, device=q.device)
+    if (
+        q.device.type == "npu"
+        and q.dtype == torch.bfloat16
+        and k_2d.dtype == torch.bfloat16
+        and 1 <= h_q <= 16
+        and d >= 64
+        and d % 64 == 0
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+            qsa_mqa_packed as _native_qsa_mqa_packed,
+        )
+
+        return _native_qsa_mqa_packed(q, k_2d, row_starts, row_ends)
     scale = 1.0 / math.sqrt(d)
     # [M, H_q, D] @ [D, N] -> [M, H_q, N]
     scores = torch.matmul(q.float(), k_2d.float().t()) * scale
@@ -132,6 +145,21 @@ def qsa_mqa_paged(
         ``[M, max_model_len]`` float32 logits with ``-inf`` past ``context_lens``.
     """
     m, h_q, d = q.shape
+    if (
+        q.device.type == "npu"
+        and q.dtype == torch.bfloat16
+        and k_cache.dtype == torch.bfloat16
+        and 1 <= h_q <= 16
+        and d >= 64
+        and d % 64 == 0
+        and m > 0
+        and max_model_len > 0
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+            qsa_mqa_paged as _native_qsa_mqa_paged,
+        )
+
+        return _native_qsa_mqa_paged(q, k_cache, page_table, context_lens, max_model_len)
     logits = torch.full(
         (m, max_model_len), float("-inf"), dtype=torch.float32, device=q.device
     )
@@ -205,6 +233,18 @@ def qsa_expand_blocks(
     token_topk: int,
 ) -> torch.Tensor:
     """Graph-safe expansion of compressed block indices + causal tail."""
+    if block_indices.device.type == "npu":
+        from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+            qsa_expand_blocks as _native_qsa_expand_blocks,
+        )
+
+        return _native_qsa_expand_blocks(
+            block_indices,
+            query_positions,
+            sequence_lengths,
+            compress_ratio,
+            token_topk,
+        )
     from sglang.srt.layers.attention.qsa.kernel import torch_expand_qsa_block_indices
 
     return torch_expand_qsa_block_indices(
@@ -229,6 +269,23 @@ def qsa_sparse_attention(
     s = token_slots.shape[1]
     if m == 0:
         return torch.empty_like(q)
+    g = h_q // h_kv
+    if (
+        q.device.type == "npu"
+        and q.dtype == torch.bfloat16
+        and k_cache.dtype == torch.bfloat16
+        and v_cache.dtype == torch.bfloat16
+        and 1 <= g <= 16
+        and d >= 64
+        and d % 64 == 0
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+            qsa_sparse_attention as _native_qsa_sparse_attention,
+        )
+
+        return _native_qsa_sparse_attention(
+            q, k_cache, v_cache, token_slots, softmax_scale=softmax_scale
+        )
     scale = softmax_scale if softmax_scale is not None else (d ** -0.5)
     valid = token_slots >= 0  # [M, S]
     safe_slots = torch.where(valid, token_slots.to(torch.int64), torch.zeros_like(token_slots, dtype=torch.int64))
