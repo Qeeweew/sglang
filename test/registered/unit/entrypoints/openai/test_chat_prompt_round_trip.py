@@ -91,9 +91,11 @@ class TestRenderAndEncode(unittest.TestCase):
 
 
 class TestEnginePrompt(unittest.TestCase):
-    def _server(self, lossy):
+    def _server(self, lossy, is_qwen4_tokenizer=False):
         return SimpleNamespace(
-            _prompt_text_round_trip_is_lossy=lossy, chat_encoding_spec=None
+            _prompt_text_round_trip_is_lossy=lossy,
+            chat_encoding_spec=None,
+            is_qwen4_tokenizer=is_qwen4_tokenizer,
         )
 
     def test_lossy_text_only_sends_ids(self):
