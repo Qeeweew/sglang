@@ -106,6 +106,25 @@ class GroupedGemmaRMSNorm(nn.Module):
         )
         if (
             _is_npu
+            and x.device.type == "npu"
+            and x.ndim == 2
+            and effective_group_size > 0
+            and x.shape[1] > 0
+            and x.shape[1] % effective_group_size == 0
+            and x.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and self.weight.is_contiguous()
+        ):
+            from sglang.srt.hardware_backend.npu.qwen4 import (
+                grouped_gemma_rmsnorm as _npu_grouped_gemma_rmsnorm,
+            )
+
+            return _npu_grouped_gemma_rmsnorm(
+                x, self.weight, effective_group_size, self.variance_epsilon
+            )
+        if (
+            _is_npu
             and x.ndim == 2
             and effective_group_size > 0
             and x.shape[1] > 0

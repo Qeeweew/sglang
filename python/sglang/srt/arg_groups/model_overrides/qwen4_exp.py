@@ -53,8 +53,9 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.ple_offload_embedding is None:
         import torch
 
+        platform = get_platform()
         overrides["ple_offload_embedding"] = (
-            get_platform().is_cuda
+            (platform.is_cuda or platform.is_npu)
             and model_config_of(server_args).dtype == torch.bfloat16
         )
 

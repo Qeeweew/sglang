@@ -637,6 +637,25 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
         )
         if (
             _is_npu
+            and x.device.type == "npu"
+            and x.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and x.ndim == 2
+            and effective_group_size > 0
+            and x.shape[1] > 0
+            and x.shape[1] % effective_group_size == 0
+            and x.is_contiguous()
+            and self.weight.is_contiguous()
+        ):
+            from sglang.srt.hardware_backend.npu.qwen4 import (
+                grouped_gemma_rmsnorm as _npu_grouped_gemma_rmsnorm,
+            )
+
+            return _npu_grouped_gemma_rmsnorm(
+                x, self.weight, effective_group_size, self.eps
+            )
+        if (
+            _is_npu
             and x.dtype == torch.bfloat16
             and self.weight.dtype == torch.bfloat16
             and x.ndim == 2
@@ -1082,44 +1101,94 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.quant_method = None
 
         source_weight = embedding.weight
-        host_table = allocate_ple_host_table(
-            shape=source_weight.shape,
-            dtype=source_weight.dtype,
-            backend=backend,
-            table_dir=table_dir,
-            # Each TP rank holds a different vocabulary shard of the same shape.
-            tag=(
-                f"rows{self.shard_indices.org_vocab_start_index}"
-                f"-{self.shard_indices.org_vocab_end_index}"
-            ),
-        )
-        # CUDA prefill gathers may stage file-backed rows on the host.
-        table_path = getattr(host_table, "_sglang_ple_file_path", None)
-        self._stages_on_host = (
-            not _is_npu
-            and table_path is not None
-            and torch.cuda.is_available()
-            and device_faults_pageable_pages(torch.cuda.current_device())
-        )
-        # The host copy advises its rows' pages through this descriptor first.
-        self._table_fd = (
-            os.open(table_path, os.O_RDONLY) if self._stages_on_host else None
-        )
-        cpu_weight = nn.Parameter(host_table, requires_grad=False)
-        for name, value in vars(source_weight).items():
-            setattr(cpu_weight, name, value)
-        cpu_weight.weight_loader = self.weight_loader
-        self.register_parameter("weight", cpu_weight)
+        self._npu_shared_table = None
         self._npu_uva_table = None
-        if _is_npu:
-            from sglang.srt.hardware_backend.npu.ple import create_ple_uva_table
+        if (
+            _is_npu
+            and source_weight.dtype == torch.bfloat16
+            and backend == "pinned"
+        ):
+            from sglang.srt.hardware_backend.npu.qwen4.ple import SharedHostPleTable
 
-            self._npu_uva_table = create_ple_uva_table(self.weight, backend=backend)
+            tp_group = None
+            if self.tp_size > 1:
+                try:
+                    parallel = get_parallel()
+                    cand = (
+                        parallel.attn_tp_group
+                        if self.use_attn_tp_group
+                        else parallel.tp_group
+                    )
+                    if (
+                        cand is not None
+                        and getattr(cand, "world_size", 1) == self.tp_size
+                    ):
+                        tp_group = cand
+                except Exception:
+                    tp_group = None
+            self._npu_shared_table = SharedHostPleTable(
+                total_rows=self.org_vocab_size,
+                local_rows=source_weight.shape[0],
+                embedding_dim=self.embedding_dim,
+                dtype=source_weight.dtype,
+                vocab_start=self.shard_indices.org_vocab_start_index,
+                vocab_end=self.shard_indices.org_vocab_end_index,
+                device=torch.npu.current_device(),
+                group=tp_group,
+                tag=f"rows{self.shard_indices.org_vocab_start_index}-{self.shard_indices.org_vocab_end_index}",
+            )
+            host_table = self._npu_shared_table.weight_tensor
+            self._stages_on_host = False
+            self._table_fd = None
+            cpu_weight = nn.Parameter(host_table, requires_grad=False)
+            for name, value in vars(source_weight).items():
+                setattr(cpu_weight, name, value)
+            cpu_weight.weight_loader = self.weight_loader
+            self.register_parameter("weight", cpu_weight)
             self._file_prefetcher = None
-            logger.info("NPU PLE lookup route: uva (backend=%s)", backend)
+            self._file_rss_trimmer = None
+            logger.info(
+                "NPU PLE lookup route: native bare Ascend C UVA (layout=%s)",
+                self._npu_shared_table.layout,
+            )
         else:
-            self._file_prefetcher = make_ple_file_prefetcher(host_table)
-        self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)
+            host_table = allocate_ple_host_table(
+                shape=source_weight.shape,
+                dtype=source_weight.dtype,
+                backend=backend,
+                table_dir=table_dir,
+                # Each TP rank holds a different vocabulary shard of the same shape.
+                tag=(
+                    f"rows{self.shard_indices.org_vocab_start_index}"
+                    f"-{self.shard_indices.org_vocab_end_index}"
+                ),
+            )
+            # CUDA prefill gathers may stage file-backed rows on the host.
+            table_path = getattr(host_table, "_sglang_ple_file_path", None)
+            self._stages_on_host = (
+                not _is_npu
+                and table_path is not None
+                and torch.cuda.is_available()
+                and device_faults_pageable_pages(torch.cuda.current_device())
+            )
+            # The host copy advises its rows' pages through this descriptor first.
+            self._table_fd = (
+                os.open(table_path, os.O_RDONLY) if self._stages_on_host else None
+            )
+            cpu_weight = nn.Parameter(host_table, requires_grad=False)
+            for name, value in vars(source_weight).items():
+                setattr(cpu_weight, name, value)
+            cpu_weight.weight_loader = self.weight_loader
+            self.register_parameter("weight", cpu_weight)
+            if _is_npu:
+                from sglang.srt.hardware_backend.npu.ple import create_ple_uva_table
+
+                self._npu_uva_table = create_ple_uva_table(self.weight, backend=backend)
+                self._file_prefetcher = None
+                logger.info("NPU PLE lookup route: uva (backend=%s)", backend)
+            else:
+                self._file_prefetcher = make_ple_file_prefetcher(host_table)
+            self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)
         # The scale is tiny; keep it with the model instead of offloading it
         # with the table.
         self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
@@ -1155,6 +1224,11 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                     "PLE prefetch output must be bfloat16 on the id device"
                 )
             output = out
+
+        if self._npu_shared_table is not None:
+            if input_ids.numel():
+                self._npu_shared_table.gather(input_ids, out=output)
+            return output
 
         flat_ids = input_ids.reshape(-1).long()
         if flat_ids.numel():
@@ -1224,7 +1298,39 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         staged = staged.to(device, non_blocking=True).view(self.weight.dtype)
         return staged, local.pin_memory().to(device, non_blocking=True)
 
+    def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+        if (
+            self._npu_shared_table is not None
+            and self._npu_shared_table.is_shared_full
+        ):
+            start = self.shard_indices.org_vocab_start_index
+            end = self.shard_indices.org_vocab_end_index
+            param.data[start:end].copy_(
+                loaded_weight[start:end].to(device="cpu", dtype=param.dtype)
+            )
+            return
+        super().weight_loader(param, loaded_weight)
+
+    def finish_load(self) -> None:
+        if self._npu_shared_table is not None:
+            self._npu_shared_table.finish_load()
+
+    def _apply(self, fn, recurse=True):
+        if self._npu_shared_table is not None:
+            # Keep the registered HostBuffer weight on CPU; only move device buffers (e.g. weight_scale).
+            for key, buf in self._buffers.items():
+                if buf is not None:
+                    self._buffers[key] = fn(buf)
+            return self
+        return super()._apply(fn, recurse=recurse)
+
     def reduce(self, output: torch.Tensor) -> torch.Tensor:
+        if (
+            self._npu_shared_table is not None
+            and self._npu_shared_table.is_shared_full
+        ):
+            # Shared full host table: every TP rank gathers the full row directly.
+            return output
         if self.tp_size > 1 and not get_attn_tp_context().input_scattered:
             if self.use_attn_tp_group:
                 return attn_tp_all_reduce(output)
@@ -2796,7 +2902,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ov_start = max(row_start, tp_start)
             ov_end = min(row_end, tp_end)
             if ov_start < ov_end:
-                local_start = ov_start - tp_start
+                shared_table = getattr(emb, "_npu_shared_table", None)
+                local_start = (
+                    ov_start
+                    if (shared_table is not None and shared_table.is_shared_full)
+                    else (ov_start - tp_start)
+                )
                 src_start = ov_start - row_start
                 n_rows = ov_end - ov_start
                 emb.weight.data[local_start : local_start + n_rows].copy_(
@@ -3077,6 +3188,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 f"[language_model_only] Qwen4 load_weights: skipped "
                 f"{skipped_visual_count} visual weights"
             )
+
+        for ple_mod in ple_modules.values():
+            finish_load = getattr(ple_mod.ngram_embedding, "finish_load", None)
+            if finish_load is not None:
+                finish_load()
 
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):

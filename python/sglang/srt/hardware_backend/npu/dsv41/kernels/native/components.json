@@ -84,6 +84,10 @@
     {
       "name": "attention",
       "backend": "jit"
+    },
+    {
+      "name": "qwen4_ple",
+      "backend": "jit"
     }
   ]
 }
