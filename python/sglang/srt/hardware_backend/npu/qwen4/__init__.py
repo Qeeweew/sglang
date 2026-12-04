@@ -25,6 +25,15 @@ from sglang.srt.hardware_backend.npu.qwen4.gdn import (
     gdn_prepare_chunk_indices,
     gdn_recurrent,
 )
+from sglang.srt.hardware_backend.npu.qwen4.hc import (
+    hc_combine,
+    hc_combine_and_norm,
+    hc_mix,
+)
+from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+    qsa_fp4_fake_quant_kv,
+    qsa_logical_to_physical,
+)
 
 
 def ple_short_conv(
@@ -258,6 +267,11 @@ __all__ = [
     "qsa_topk",
     "qsa_expand_blocks",
     "qsa_sparse_attention",
+    "qsa_fp4_fake_quant_kv",
+    "qsa_logical_to_physical",
+    "hc_combine",
+    "hc_combine_and_norm",
+    "hc_mix",
     "gdn_prepare_chunk_indices",
     "gdn_fused_gating",
     "gdn_gated_rmsnorm",

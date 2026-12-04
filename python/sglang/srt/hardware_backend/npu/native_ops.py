@@ -667,9 +667,40 @@ class speculative:
         device = candidates.device
         bs, num_draft = candidates.shape
         num_spec = accept_index.shape[1]
+        if bs == 0:
+            return
+
+        flat_target = target_predict.reshape(-1).to(predicts.dtype)
+
+        # Chain fast-path (topk == 1 iff num_draft == num_spec): 10 vectorized ops
+        # instead of O(num_spec * num_draft) eager Python loop iterations.
+        if num_draft == num_spec:
+            flat_ridx = retrive_index.reshape(-1).to(torch.int64)
+            target_at_node = flat_target.index_select(0, flat_ridx).view(bs, num_draft)
+            if num_draft > 1:
+                matches = candidates[:, 1:].to(predicts.dtype) == target_at_node[:, :-1]
+                alive = matches.to(torch.int32).cumprod(dim=1)
+                num_accept = alive.sum(dim=1).to(torch.int64)
+            else:
+                num_accept = torch.zeros(bs, device=device, dtype=torch.int64)
+            cols = torch.arange(num_spec, device=device, dtype=torch.int64).unsqueeze(0)
+            acc_mask = cols <= num_accept.unsqueeze(1)
+            accept_index.copy_(
+                torch.where(
+                    acc_mask,
+                    retrive_index.to(accept_index.dtype),
+                    torch.full_like(accept_index, -1),
+                )
+            )
+            prev_pred = predicts.index_select(0, flat_ridx)
+            new_pred = torch.where(
+                acc_mask.reshape(-1), target_at_node.reshape(-1), prev_pred
+            )
+            predicts.scatter_(0, flat_ridx, new_pred)
+            accept_token_num.copy_(num_accept.to(accept_token_num.dtype))
+            return
 
         row_arange = torch.arange(bs, device=device, dtype=torch.int64)
-        flat_target = target_predict.reshape(-1).to(predicts.dtype)
         # Keep a dense copy of predicts to scatter into without dynamic boolean indexing.
         predicts_buf = predicts.clone()
         accept_buf = accept_index.clone()

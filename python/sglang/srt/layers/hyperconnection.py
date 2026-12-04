@@ -1,4 +1,3 @@
-import inspect
 from functools import lru_cache
 from typing import Optional
 
@@ -19,46 +18,6 @@ from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 
 _use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
 _is_npu = is_npu()
-
-
-@lru_cache(None)
-def _npu_hc_combine_supports_norm() -> bool:
-    try:
-        from sgl_kernel_npu.operators.hyper_conn import hc_combine
-
-        return "norm_weight" in inspect.signature(hc_combine).parameters
-    except Exception:
-        return False
-
-
-@lru_cache(None)
-def _npu_norm_supports_general_shapes() -> bool:
-    try:
-        from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
-
-        return bool(getattr(grouped_gemma_rmsnorm, "SUPPORTS_GENERAL_SHAPES", False))
-    except Exception:
-        return False
-
-
-@lru_cache(None)
-def _npu_hc_mix_supports_general_shapes() -> bool:
-    try:
-        from sgl_kernel_npu.operators.hyper_conn import hc_mix
-
-        return bool(getattr(hc_mix, "SUPPORTS_GENERAL_SHAPES", False))
-    except Exception:
-        return False
-
-
-@lru_cache(None)
-def _npu_hc_combine_supports_general_shapes() -> bool:
-    try:
-        from sgl_kernel_npu.operators.hyper_conn import hc_combine
-
-        return bool(getattr(hc_combine, "SUPPORTS_GENERAL_SHAPES", False))
-    except Exception:
-        return False
 
 
 @lru_cache(None)
@@ -123,29 +82,6 @@ class GroupedGemmaRMSNorm(nn.Module):
             return _npu_grouped_gemma_rmsnorm(
                 x, self.weight, effective_group_size, self.variance_epsilon
             )
-        if (
-            _is_npu
-            and x.ndim == 2
-            and effective_group_size > 0
-            and x.shape[1] > 0
-            and x.shape[1] % effective_group_size == 0
-            and x.dtype == torch.bfloat16
-            and self.weight.dtype == torch.bfloat16
-            and x.is_contiguous()
-            and self.weight.is_contiguous()
-            and (
-                _npu_norm_supports_general_shapes()
-                or (effective_group_size == 2560 and x.shape[1] == 10240)
-            )
-        ):
-            try:
-                from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
-            except ImportError:
-                grouped_gemma_rmsnorm = None
-            if grouped_gemma_rmsnorm is not None:
-                return grouped_gemma_rmsnorm(
-                    x, self.weight, effective_group_size, self.variance_epsilon
-                )
         if (
             not _is_npu
             and self._jit_group_size is not None
@@ -424,8 +360,11 @@ class GatedResidual(nn.Module):
         mixed_input = None
         if (
             _is_npu
-            and self.hc_count >= 1
-            and self.hidden_size >= 1
+            and hyper_input_normed.device.type == "npu"
+            and 1 <= self.hc_count <= 8
+            and self.hidden_size >= 64
+            and self.hidden_size % 64 == 0
+            and (self.hidden_size // 16) <= 65535
             and hyper_input_normed.ndim == 2
             and hyper_input_normed.dtype == torch.bfloat16
             and self.input_mix_weight_down.weight.dtype == torch.bfloat16
@@ -433,27 +372,16 @@ class GatedResidual(nn.Module):
             and hyper_input_normed.is_contiguous()
             and self.input_mix_weight_down.weight.is_contiguous()
             and self.input_mix_weight_up.weight.is_contiguous()
-            and (
-                _npu_hc_mix_supports_general_shapes()
-                or (
-                    self.hc_count == 4
-                    and self.hidden_size == 2560
-                    and self.input_mix_weight_down.weight.shape[0] == 320
-                )
-            )
         ):
-            try:
-                from sgl_kernel_npu.operators.hyper_conn import hc_mix
-            except ImportError:
-                hc_mix = None
-            if hc_mix is not None:
-                mixed_input = hc_mix(
-                    hyper_input_normed,
-                    self.input_mix_weight_down.weight,
-                    self.input_mix_weight_up.weight,
-                    self.hc_count,
-                    self.hidden_size,
-                ).to(self.params_dtype)
+            from sglang.srt.hardware_backend.npu.qwen4.hc import hc_mix as _npu_hc_mix
+
+            mixed_input = _npu_hc_mix(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            ).to(self.params_dtype)
         if mixed_input is not None:
             pass
         elif (
@@ -578,10 +506,12 @@ class GatedResidual(nn.Module):
         hyper_input_normed = residuals[1]
         if (
             _is_npu
+            and block_output.device.type == "npu"
             and next_norm is not None
             and hyper_input_normed is not None
-            and self.hc_count >= 1
-            and self.hidden_size >= 1
+            and 1 <= self.hc_count <= 8
+            and 64 <= self.hidden_size <= 4096
+            and self.hidden_size % 64 == 0
             and block_output.ndim == 2
             and hyper_input.ndim == 2
             and hyper_input_normed.ndim == 2
@@ -597,23 +527,20 @@ class GatedResidual(nn.Module):
             and hyper_input.is_contiguous()
             and hyper_input_normed.is_contiguous()
             and self.block_inject_weight.weight.is_contiguous()
-            and _npu_hc_combine_supports_norm()
-            and (
-                _npu_hc_combine_supports_general_shapes()
-                or (self.hc_count == 4 and self.hidden_size == 2560)
-            )
         ):
-            from sgl_kernel_npu.operators.hyper_conn import hc_combine
+            from sglang.srt.hardware_backend.npu.qwen4.hc import (
+                hc_combine_and_norm as _npu_hc_combine_and_norm,
+            )
 
-            return hc_combine(
+            return _npu_hc_combine_and_norm(
                 block_output,
                 hyper_input,
                 hyper_input_normed,
                 self.block_inject_weight.weight,
+                next_norm.weight,
                 self.hc_count,
                 self.hidden_size,
-                norm_weight=next_norm.weight,
-                norm_eps=next_norm.variance_epsilon,
+                next_norm.variance_epsilon,
             )
         return self.combine(block_output, residuals), None
 
@@ -645,8 +572,10 @@ class GatedResidual(nn.Module):
 
         if (
             _is_npu
-            and self.hc_count >= 1
-            and self.hidden_size >= 1
+            and block_output.device.type == "npu"
+            and 1 <= self.hc_count <= 8
+            and 64 <= self.hidden_size <= 4096
+            and self.hidden_size % 64 == 0
             and block_output.ndim == 2
             and hyper_input.ndim == 2
             and hyper_input_normed.ndim == 2
@@ -658,24 +587,19 @@ class GatedResidual(nn.Module):
             and hyper_input.is_contiguous()
             and hyper_input_normed.is_contiguous()
             and self.block_inject_weight.weight.is_contiguous()
-            and (
-                _npu_hc_combine_supports_general_shapes()
-                or (self.hc_count == 4 and self.hidden_size == 2560)
-            )
         ):
-            try:
-                from sgl_kernel_npu.operators.hyper_conn import hc_combine
-            except ImportError:
-                hc_combine = None
-            if hc_combine is not None:
-                return hc_combine(
-                    block_output,
-                    hyper_input,
-                    hyper_input_normed,
-                    self.block_inject_weight.weight,
-                    self.hc_count,
-                    self.hidden_size,
-                ).to(self.params_dtype)
+            from sglang.srt.hardware_backend.npu.qwen4.hc import (
+                hc_combine as _npu_hc_combine,
+            )
+
+            return _npu_hc_combine(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                self.hc_count,
+                self.hidden_size,
+            ).to(self.params_dtype)
 
         if (
             not _is_npu

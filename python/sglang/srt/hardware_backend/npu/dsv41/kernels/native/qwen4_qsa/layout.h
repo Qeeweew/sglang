@@ -415,4 +415,78 @@ template <uint32_t GroupHeads, uint32_t Dim> struct SparseMergePlan {
     }
 };
 
+// ---------------------------------------------------------------------------
+// 6. Compressed-KV FP4 (E4M3FN block-16 + E2M1) Fake Quant Plan (AIV-only)
+//    3-Bank isolated, BG0 x BG1 paired dual-source operands, double-buffered DMA.
+// ---------------------------------------------------------------------------
+struct Fp4FakeQuantPlan {
+    static constexpr uint32_t kBlockElems = 16u;
+    static constexpr uint32_t kTileBlocks = 256u; // 4096 elems = 8 KiB BF16 = 16 KiB FP32
+    static constexpr uint32_t kTileElems = kTileBlocks * kBlockElems;
+    static constexpr uint32_t kBf16Bytes = kTileElems * uint32_t(sizeof(uint16_t)); // 8 KiB
+    static constexpr uint32_t kF32Bytes = kTileElems * uint32_t(sizeof(float));     // 16 KiB
+    static constexpr uint32_t kRedBytes = (kTileElems / 8u) * uint32_t(sizeof(float)); // 2 KiB
+    static constexpr uint32_t kScDupBytes = (kTileBlocks * 2u) * uint32_t(sizeof(float)); // 2 KiB
+
+    // Bank 0: double-buffered BF16 input, buf_a0 (BG0), buf_a1 (BG1), reduce & scale scratch
+    static constexpr uint32_t ub_x_bf_0 = 0u;
+    static constexpr uint32_t ub_x_bf_1 = ub_x_bf_0 + kBf16Bytes;
+    static constexpr uint32_t ub_buf_a0 = ub_x_bf_1 + kBf16Bytes;          // 0x04000, BG0
+    static constexpr uint32_t ub_buf_a1 = ub_buf_a0 + kF32Bytes + 256u;    // 0x08100, BG1
+    static constexpr uint32_t ub_red = align_up(ub_buf_a1 + kF32Bytes, 256u);
+    static constexpr uint32_t ub_sc_dup = ub_red + kRedBytes;
+    static constexpr uint32_t bank0_end = ub_sc_dup + kScDupBytes;
+
+    // Bank 1: buf_b0 (BG0: x_f / s2 / q2 / deq) and buf_b1 (BG1: s0 / q0)
+    static constexpr uint32_t ub_buf_b0 = kUbBankBytes;                    // 0x10000, BG0
+    static constexpr uint32_t ub_buf_b1 = ub_buf_b0 + kF32Bytes + 256u;    // 0x14100, BG1
+    static constexpr uint32_t bank1_end = ub_buf_b1 + kF32Bytes;
+
+    // Bank 2: double-buffered BF16 output, buf_c0 (BG0: abs_f / r1 / tmp_i2), scale_exp (BG1)
+    static constexpr uint32_t ub_out_bf_0 = 2u * kUbBankBytes;             // 0x20000, BG0
+    static constexpr uint32_t ub_out_bf_1 = ub_out_bf_0 + kBf16Bytes;      // 0x22000, BG0
+    static constexpr uint32_t ub_buf_c0 = ub_out_bf_1 + kBf16Bytes;        // 0x24000, BG0
+    static constexpr uint32_t ub_scale_exp = ub_buf_c0 + kF32Bytes + 256u; // 0x28100, BG1
+    static constexpr uint32_t bank2_end = ub_scale_exp + kF32Bytes;
+
+    static constexpr bool fits() {
+        return in_bank(ub_x_bf_0, kBf16Bytes, 0u) && in_bank(ub_x_bf_1, kBf16Bytes, 0u) &&
+               in_bank(ub_buf_a0, kF32Bytes, 0u) && in_bank(ub_buf_a1, kF32Bytes, 0u) &&
+               bank0_end <= kUbBankBytes && in_bank(ub_buf_b0, kF32Bytes, 1u) &&
+               in_bank(ub_buf_b1, kF32Bytes, 1u) && bank1_end <= 2u * kUbBankBytes &&
+               in_bank(ub_out_bf_0, kBf16Bytes, 2u) && in_bank(ub_out_bf_1, kBf16Bytes, 2u) &&
+               in_bank(ub_buf_c0, kF32Bytes, 2u) && in_bank(ub_scale_exp, kF32Bytes, 2u) &&
+               bank2_end <= kUbBytes && is_bg(ub_buf_a0, 0u) && is_bg(ub_buf_a1, 1u) &&
+               is_bg(ub_buf_b0, 0u) && is_bg(ub_buf_b1, 1u) && is_bg(ub_buf_c0, 0u) &&
+               is_bg(ub_scale_exp, 1u);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 7. Logical-to-Physical Slot Mapping Plan (AIV-only, 3-Bank Double-Buffered)
+// ---------------------------------------------------------------------------
+struct LogicalToPhysicalPlan {
+    static constexpr uint32_t kTileS = 256u;
+    static constexpr uint32_t kTileBytes = kTileS * uint32_t(sizeof(int32_t)); // 1024 B
+
+    // Bank 0: double-buffered logical_indices tile
+    static constexpr uint32_t ub_in_0 = 0u;
+    static constexpr uint32_t ub_in_1 = ub_in_0 + kTileBytes;
+    static constexpr uint32_t bank0_end = ub_in_1 + kTileBytes;
+
+    // Bank 1: double-buffered physical slot outputs
+    static constexpr uint32_t ub_out_0 = kUbBankBytes;
+    static constexpr uint32_t ub_out_1 = ub_out_0 + kTileBytes;
+    static constexpr uint32_t bank1_end = ub_out_1 + kTileBytes;
+
+    // Bank 2: prefilled -1 sentinel tile for fast invalid-row stores
+    static constexpr uint32_t ub_neg1 = 2u * kUbBankBytes;
+    static constexpr uint32_t bank2_end = ub_neg1 + kTileBytes;
+
+    static constexpr bool fits() {
+        return bank0_end <= kUbBankBytes && bank1_end <= 2u * kUbBankBytes &&
+               bank2_end <= kUbBytes && (kTileBytes % kDmaBlockBytes) == 0u;
+    }
+};
+
 } // namespace qwen4_qsa

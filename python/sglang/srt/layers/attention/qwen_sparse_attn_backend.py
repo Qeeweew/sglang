@@ -1488,8 +1488,16 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Each request's last row by scatter-max: nonzero() would read its size back
         # (a stream sync); requests with no rows write the trash row.
         last_row = torch.full_like(metadata.req_pool_indices, -1, dtype=torch.long)
-        rows = torch.arange(row_to_req.numel(), device=row_to_req.device)
-        last_row.scatter_reduce_(0, row_to_req, rows, "amax")
+        if _is_npu and row_to_req.device.type == "npu":
+            # Avoid aten::scatter_reduce CPU fallback on Ascend NPU: row_to_req is
+            # contiguous and monotonic per request (with possible empty requests).
+            counts = torch.zeros_like(last_row)
+            counts.scatter_add_(0, row_to_req, torch.ones_like(row_to_req))
+            ends = counts.cumsum(0) - 1
+            last_row = torch.where(counts > 0, ends, last_row)
+        else:
+            rows = torch.arange(row_to_req.numel(), device=row_to_req.device)
+            last_row.scatter_reduce_(0, row_to_req, rows, "amax")
         anchor_rows = last_row.clamp(min=0)
         req_rows = torch.where(
             last_row >= 0, metadata.req_pool_indices.long(), state.trash_row
@@ -1583,13 +1591,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         sequence_ids = metadata.token_to_batch_idx
         if row_slice is not None:
             sequence_ids = sequence_ids[row_slice]
-        sequence_ids = sequence_ids.long()
         if sequence_ids.numel() != logical_indices.shape[0]:
             raise ValueError("QSA top-k rows do not match query rows")
-        row_lengths = metadata.sequence_lengths.to(torch.int32).index_select(
-            0, sequence_ids
-        )
-        valid = (logical_indices >= 0) & (logical_indices < row_lengths.unsqueeze(1))
         if metadata.is_cuda_graph:
             # Graph metadata holds a dummy token_slot_table, not the live KV
             # mapping. Read the persistent request table so replay observes
@@ -1598,10 +1601,38 @@ class QwenSparseAttnBackend(AttentionBackend):
                 raise RuntimeError(
                     "QSA graph fallback requires the live request-to-token mapping"
                 )
+            table = metadata.req_to_token
+            row_map = metadata.row_req_pool_indices
+        else:
+            table = metadata.token_slot_table
+            row_map = None
+        if (
+            _is_npu
+            and logical_indices.device.type == "npu"
+            and table.device.type == "npu"
+            and table.is_contiguous()
+            and table.numel() > 0
+        ):
+            from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+                qsa_logical_to_physical,
+            )
+
+            return qsa_logical_to_physical(
+                logical_indices,
+                sequence_ids,
+                metadata.sequence_lengths,
+                table,
+                row_map=row_map,
+            )
+        sequence_ids = sequence_ids.long()
+        row_lengths = metadata.sequence_lengths.to(torch.int32).index_select(
+            0, sequence_ids
+        )
+        valid = (logical_indices >= 0) & (logical_indices < row_lengths.unsqueeze(1))
+        if metadata.is_cuda_graph:
             request_ids = metadata.row_req_pool_indices.long().index_select(
                 0, sequence_ids
             )
-            table = metadata.req_to_token
             safe = logical_indices.clamp(min=0, max=table.shape[1] - 1).long()
             if _is_npu and table.is_contiguous() and table.numel() > 0:
                 # 2D advanced indexing routes to AI CPU (aclnnIndex_IndexAiCpu_Index);
@@ -1613,7 +1644,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             else:
                 slots = table[request_ids[:, None], safe]
         else:
-            table = metadata.token_slot_table
             safe = logical_indices.clamp(min=0, max=table.shape[1] - 1).long()
             if _is_npu and table.numel() > 0:
                 table_c = table if table.is_contiguous() else table.contiguous()

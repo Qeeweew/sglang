@@ -252,7 +252,7 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
             )
 
     def get_cuda_graph_seq_len_fill_value(self):
-        return 0  # Mamba attn does not use seq lens to index kv cache
+        return 1  # Match MambaAttnBackendBase / QwenSparseAttnBackend fill value
 
 
 class AscendMamba2AttnBackend(AscendMambaAttnBackendBase):

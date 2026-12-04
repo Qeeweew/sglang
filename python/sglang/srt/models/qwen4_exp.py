@@ -655,28 +655,6 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
                 x, self.weight, effective_group_size, self.eps
             )
         if (
-            _is_npu
-            and x.dtype == torch.bfloat16
-            and self.weight.dtype == torch.bfloat16
-            and x.ndim == 2
-            and effective_group_size > 0
-            and x.shape[1] > 0
-            and x.shape[1] % effective_group_size == 0
-            and x.is_contiguous()
-            and self.weight.is_contiguous()
-        ):
-            try:
-                from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
-            except ImportError:
-                grouped_gemma_rmsnorm = None
-            if grouped_gemma_rmsnorm is not None and (
-                getattr(grouped_gemma_rmsnorm, "SUPPORTS_GENERAL_SHAPES", False)
-                or (effective_group_size == 2560 and x.shape[1] == 10240)
-            ):
-                return grouped_gemma_rmsnorm(
-                    x, self.weight, effective_group_size, self.eps
-                )
-        if (
             not _is_npu
             and x.is_cuda
             and self._jit_group_size is not None

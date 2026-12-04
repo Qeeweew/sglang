@@ -83,6 +83,28 @@ native_jit::Kernel &sparse_attn_merge_entry(uint32_t G, uint32_t D, uint32_t vec
                                                     std::move(flags), vector_cores);
     });
 }
+
+native_jit::Kernel &fp4_fake_quant_entry(uint32_t vector_cores) {
+    static thread_local native_jit::ActualEntries<1> entries;
+    const native_jit::ActualEntries<1>::Key key{vector_cores};
+    return entries.get(key, [&] {
+        std::string tag = "qwen4_qsa_fp4_fake_quant_" + std::to_string(vector_cores);
+        std::vector<std::string> flags{"--cce-auto-sync=off"};
+        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/fp4_fake_quant.asc",
+                                                    std::move(flags), vector_cores);
+    });
+}
+
+native_jit::Kernel &logical_to_physical_entry(uint32_t vector_cores) {
+    static thread_local native_jit::ActualEntries<1> entries;
+    const native_jit::ActualEntries<1>::Key key{vector_cores};
+    return entries.get(key, [&] {
+        std::string tag = "qwen4_qsa_logical_to_physical_" + std::to_string(vector_cores);
+        std::vector<std::string> flags{"--cce-auto-sync=off"};
+        return std::make_unique<native_jit::Kernel>(
+            tag.c_str(), "qwen4_qsa/logical_to_physical.asc", std::move(flags), vector_cores);
+    });
+}
 } // namespace
 
 extern "C" void qwen4_qsa_expand_blocks_launch(void *stream, uint32_t blocks, uint8_t *blk,
@@ -136,4 +158,25 @@ extern "C" void qwen4_qsa_sparse_attn_launch(void *stream, uint32_t cube_cores,
             .launch_persistent(stream, uint64_t(M) * uint64_t(H_kv) * uint64_t(G), ws + o_off,
                                ws + ml_off, out, M, H_kv, int64_t(num_splits));
     }
+}
+
+extern "C" void qwen4_qsa_fp4_fake_quant_kv_launch(void *stream, uint32_t vector_cores, uint8_t *x,
+                                                   uint8_t *out, int64_t total_blocks) {
+    fp4_fake_quant_entry(vector_cores)
+        .launch_persistent(stream, uint64_t(total_blocks), x, out, total_blocks);
+}
+
+extern "C" void qwen4_qsa_logical_to_physical_launch(void *stream, uint32_t vector_cores,
+                                                     uint8_t *logical_indices,
+                                                     uint8_t *sequence_ids,
+                                                     uint8_t *sequence_lengths, uint8_t *row_map,
+                                                     uint8_t *table, uint8_t *out, int64_t M,
+                                                     int64_t S, int64_t B, int64_t R, int64_t W) {
+    const uint64_t tiles_per_row =
+        (uint64_t(S) + uint64_t(qwen4_qsa::LogicalToPhysicalPlan::kTileS) - 1u) /
+        uint64_t(qwen4_qsa::LogicalToPhysicalPlan::kTileS);
+    const uint64_t total_tiles = uint64_t(M) * tiles_per_row;
+    logical_to_physical_entry(vector_cores)
+        .launch_persistent(stream, total_tiles, logical_indices, sequence_ids, sequence_lengths,
+                           row_map, table, out, M, S, B, R, W);
 }

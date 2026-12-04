@@ -418,7 +418,8 @@ def adapt_prefill(original_prefill):
     @wraps(original_prefill)
     def prefill(worker, *args, **kwargs):
         backend = worker.model_runner.attn_backend
-        if backend.pool.request_window is not None:
+        pool = getattr(backend, "pool", None)
+        if getattr(pool, "request_window", None) is not None:
             args = (merged_prefill(args[0], worker.model_runner), *args[1:])
         if not getattr(backend, "ced_enabled", False):
             return original_prefill(worker, *args, **kwargs)
@@ -489,7 +490,8 @@ def adapt_worker_forward(original_worker):
     def worker_forward(worker, batch=None, *args, **kwargs):
         if (
             batch is not None
-            and worker.model_runner.token_to_kv_pool.request_window is not None
+            and getattr(worker.model_runner.token_to_kv_pool, "request_window", None)
+            is not None
         ):
             batch = merged_prefill(batch, worker.model_runner)
         return original_worker(worker, batch, *args, **kwargs)
@@ -503,7 +505,10 @@ def adapt_replay(original_replay):
 
     @wraps(original_replay)
     def replay(worker, batch):
-        if worker.model_runner.token_to_kv_pool.request_window is None:
+        if (
+            getattr(worker.model_runner.token_to_kv_pool, "request_window", None)
+            is None
+        ):
             return original_replay(worker, batch)
 
     return replay
@@ -560,11 +565,12 @@ def adapt_init_batch(original_batch):
             else cls
         )
         fb = original_batch(batch_type, batch, runner, *args, **kwargs)
-        for name in ("_dsv41_main_prefix", "_dsv41_swa_floor"):
-            setattr(fb, name, getattr(batch, name, None))
-        fb._dsv41_prompt_lengths = [
-            max(r.extend_end, len(r.origin_input_ids)) for r in batch.reqs
-        ]
+        if runner.model_config.hf_config.model_type == "deepseek_v41":
+            for name in ("_dsv41_main_prefix", "_dsv41_swa_floor"):
+                setattr(fb, name, getattr(batch, name, None))
+            fb._dsv41_prompt_lengths = [
+                max(r.extend_end, len(r.origin_input_ids)) for r in batch.reqs
+            ]
         return fb
 
     return init_batch

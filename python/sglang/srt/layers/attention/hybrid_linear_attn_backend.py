@@ -2065,6 +2065,17 @@ class HybridLinearAttnBackend(AttentionBackend):
             & (dst_indices < dst.shape[1])
             & (src_indices < src.shape[1])
         )
+        if dst.device.type == "npu":
+            # Avoid valid.nonzero() which forces an aclrtSynchronizeStream mid-MTP step.
+            # Slot 0 is the reserved pad slot in SGLang's Mamba/PLE state pools.
+            safe_dst = torch.where(valid, dst_indices.clamp(0, dst.shape[1] - 1), 0)
+            safe_src = src_indices.clamp(0, src.shape[1] - 1)
+            safe_step = steps.clamp(0, src.shape[2] - 1)
+            mask = valid.view(1, -1, *([1] * (dst.ndim - 2)))
+            dst[:, safe_dst] = torch.where(
+                mask, src[:, safe_src, safe_step], dst[:, safe_dst]
+            )
+            return
         valid_indices = valid.nonzero(as_tuple=True)[0]
         if valid_indices.numel() == 0:
             return

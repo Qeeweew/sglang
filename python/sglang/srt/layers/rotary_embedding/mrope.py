@@ -47,7 +47,24 @@ if _is_xpu:
 from sglang.kernels.ops.attention.mrope import apply_interleaved_rope_triton
 
 
+_NPU_INTERLEAVED_MASKS: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
 def apply_interleaved_rope(x: torch.Tensor, mrope_section: list) -> torch.Tensor:
+    if _is_npu and x.device.type == "npu":
+        num_pairs = x.shape[-1]
+        key = (x.device, tuple(int(s) for s in mrope_section), num_pairs)
+        masks = _NPU_INTERLEAVED_MASKS.get(key)
+        if masks is None:
+            axes = [0] * num_pairs
+            for axis in (1, 2):
+                for lane in range(axis, min(3 * mrope_section[axis], num_pairs), 3):
+                    axes[lane] = axis
+            axis_map = torch.tensor(axes, dtype=torch.int32, device=x.device)
+            masks = (axis_map == 1, axis_map == 2)
+            _NPU_INTERLEAVED_MASKS[key] = masks
+        m1, m2 = masks
+        return torch.where(m2, x[2], torch.where(m1, x[1], x[0]))
     x_t = x[0].clone()
     x_t[..., 1 : mrope_section[1] * 3 : 3] = x[1, ..., 1 : mrope_section[1] * 3 : 3]
     x_t[..., 2 : mrope_section[2] * 3 : 3] = x[2, ..., 2 : mrope_section[2] * 3 : 3]
@@ -104,6 +121,21 @@ class MRotaryEmbedding(RotaryEmbedding):
                 )
 
         self.register_buffer("axis_map", self._build_axis_map(), persistent=False)
+        axis_full = (
+            torch.cat([self.axis_map, self.axis_map], dim=0)
+            if self.axis_map is not None
+            else None
+        )
+        self.register_buffer(
+            "_mrope_mask1",
+            (axis_full == 1) if axis_full is not None else None,
+            persistent=False,
+        )
+        self.register_buffer(
+            "_mrope_mask2",
+            (axis_full == 2) if axis_full is not None else None,
+            persistent=False,
+        )
         if self._force_native:
             self._forward_method = self.forward_native
 
@@ -146,29 +178,46 @@ class MRotaryEmbedding(RotaryEmbedding):
         assert self.mrope_section
         cos_sin = self.cos_sin_cache[positions]
         last_dim = cos_sin.size()[-1]
-        cos, sin = cos_sin.chunk(2, dim=-1)
-        if self.mrope_interleaved:
-            # Runs in prefill and decode: both halves must support triton.
-            prefill_backend, decode_backend = attention_backends()
-            if (
-                not _is_npu
-                and support_triton(prefill_backend)
-                and support_triton(decode_backend)
-            ):
-                cos = apply_interleaved_rope_triton(cos, self.mrope_section)
-                sin = apply_interleaved_rope_triton(sin, self.mrope_section)
-            else:
-                cos = apply_interleaved_rope(cos, self.mrope_section)
-                sin = apply_interleaved_rope(sin, self.mrope_section)
+        if (
+            _is_npu
+            and self.mrope_interleaved
+            and self._mrope_mask1 is not None
+            and self._mrope_mask2 is not None
+            and cos_sin.device.type == "npu"
+        ):
+            if self._mrope_mask1.device != cos_sin.device:
+                self._mrope_mask1 = self._mrope_mask1.to(cos_sin.device)
+                self._mrope_mask2 = self._mrope_mask2.to(cos_sin.device)
+            cos_sin = torch.where(
+                self._mrope_mask2,
+                cos_sin[2],
+                torch.where(self._mrope_mask1, cos_sin[1], cos_sin[0]),
+            )
+            cos, sin = cos_sin.chunk(2, dim=-1)
         else:
-            cos = torch.cat(
-                [m[i] for i, m in enumerate(cos.split(self.mrope_section, dim=-1))],
-                dim=-1,
-            )
-            sin = torch.cat(
-                [m[i] for i, m in enumerate(sin.split(self.mrope_section, dim=-1))],
-                dim=-1,
-            )
+            cos, sin = cos_sin.chunk(2, dim=-1)
+            if self.mrope_interleaved:
+                # Runs in prefill and decode: both halves must support triton.
+                prefill_backend, decode_backend = attention_backends()
+                if (
+                    not _is_npu
+                    and support_triton(prefill_backend)
+                    and support_triton(decode_backend)
+                ):
+                    cos = apply_interleaved_rope_triton(cos, self.mrope_section)
+                    sin = apply_interleaved_rope_triton(sin, self.mrope_section)
+                else:
+                    cos = apply_interleaved_rope(cos, self.mrope_section)
+                    sin = apply_interleaved_rope(sin, self.mrope_section)
+            else:
+                cos = torch.cat(
+                    [m[i] for i, m in enumerate(cos.split(self.mrope_section, dim=-1))],
+                    dim=-1,
+                )
+                sin = torch.cat(
+                    [m[i] for i, m in enumerate(sin.split(self.mrope_section, dim=-1))],
+                    dim=-1,
+                )
         self.position_cos = cos.repeat(1, 2).view(-1, 1, 1, last_dim).contiguous()
         self.position_sin = sin.repeat(1, 2).view(-1, 1, 1, last_dim).contiguous()
 
@@ -185,6 +234,12 @@ class MRotaryEmbedding(RotaryEmbedding):
                 self.cos_sin_cache = self.cos_sin_cache.to(
                     query.device, dtype=query.dtype
                 )
+            if self.axis_map is not None and self.axis_map.device != query.device:
+                self.axis_map = self.axis_map.to(query.device)
+            if self._mrope_mask1 is not None and self._mrope_mask1.device != query.device:
+                self._mrope_mask1 = self._mrope_mask1.to(query.device)
+            if self._mrope_mask2 is not None and self._mrope_mask2.device != query.device:
+                self._mrope_mask2 = self._mrope_mask2.to(query.device)
 
     def forward_native(
         self,
@@ -199,33 +254,80 @@ class MRotaryEmbedding(RotaryEmbedding):
         assert positions.ndim == 1 or positions.ndim == 2
 
         cos_sin = self.cos_sin_cache[positions]
-        cos, sin = cos_sin.chunk(2, dim=-1)
-        if positions.ndim == 2:
-            assert self.mrope_section
-            if self.mrope_interleaved:
-                cos = apply_interleaved_rope(cos, self.mrope_section)
-                sin = apply_interleaved_rope(sin, self.mrope_section)
-            else:
-                cos = torch.cat(
-                    [m[i] for i, m in enumerate(cos.split(self.mrope_section, dim=-1))],
-                    dim=-1,
-                )
-                sin = torch.cat(
-                    [m[i] for i, m in enumerate(sin.split(self.mrope_section, dim=-1))],
-                    dim=-1,
-                )
+        if (
+            _is_npu
+            and positions.ndim == 2
+            and self.mrope_section
+            and self._mrope_mask1 is not None
+            and self._mrope_mask2 is not None
+            and cos_sin.device.type == "npu"
+        ):
+            # Two AIV torch.where ops (~3.6us total) replace strided slice writes (180us AI_CPU ViewCopy)
+            # and avoid gather(0)'s 3x Transpose overhead (57us).
+            if self._mrope_mask1.device != cos_sin.device:
+                self._mrope_mask1 = self._mrope_mask1.to(cos_sin.device)
+                self._mrope_mask2 = self._mrope_mask2.to(cos_sin.device)
+            cos_sin = torch.where(
+                self._mrope_mask2,
+                cos_sin[2],
+                torch.where(self._mrope_mask1, cos_sin[1], cos_sin[0]),
+            )
+            cos, sin = cos_sin.chunk(2, dim=-1)
+        else:
+            cos, sin = cos_sin.chunk(2, dim=-1)
+            if positions.ndim == 2:
+                assert self.mrope_section
+                if self.mrope_interleaved:
+                    cos = apply_interleaved_rope(cos, self.mrope_section)
+                    sin = apply_interleaved_rope(sin, self.mrope_section)
+                else:
+                    cos = torch.cat(
+                        [m[i] for i, m in enumerate(cos.split(self.mrope_section, dim=-1))],
+                        dim=-1,
+                    )
+                    sin = torch.cat(
+                        [m[i] for i, m in enumerate(sin.split(self.mrope_section, dim=-1))],
+                        dim=-1,
+                    )
 
         seq_len_q = query.shape[0]
         query_shape = query.shape
         query = query.view(seq_len_q, -1, self.head_size)
+        seq_len_k = key.shape[0]
+        key_shape = key.shape
+        key = key.view(seq_len_k, -1, self.head_size)
+        if _is_npu and self.is_neox_style and query.device.type == "npu":
+            cos_full = torch.cat((cos, cos), dim=-1).unsqueeze(0).unsqueeze(2)
+            sin_full = torch.cat((sin, sin), dim=-1).unsqueeze(0).unsqueeze(2)
+            query_rot = npu_rope_ops.rotary_mul(
+                query[..., : self.rotary_dim].contiguous().unsqueeze(0),
+                cos_full,
+                sin_full,
+                rotary_mode="half",
+            ).squeeze(0)
+            key_rot = npu_rope_ops.rotary_mul(
+                key[..., : self.rotary_dim].contiguous().unsqueeze(0),
+                cos_full,
+                sin_full,
+                rotary_mode="half",
+            ).squeeze(0)
+            if self.rotary_dim < self.head_size:
+                query = torch.cat(
+                    (query_rot, query[..., self.rotary_dim :]), dim=-1
+                ).reshape(query_shape)
+                key = torch.cat(
+                    (key_rot, key[..., self.rotary_dim :]), dim=-1
+                ).reshape(key_shape)
+            else:
+                query = query_rot.reshape(query_shape)
+                key = key_rot.reshape(key_shape)
+            return query, key
+
         query_rot = query[..., : self.rotary_dim]
         query_pass = query[..., self.rotary_dim :]
         query_rot = apply_rotary_emb(query_rot, cos, sin, self.is_neox_style)
         query = torch.cat((query_rot, query_pass), dim=-1).reshape(query_shape)
 
-        seq_len_k = key.shape[0]
-        key_shape = key.shape
-        key = key.view(seq_len_k, -1, self.head_size)
         key_rot = key[..., : self.rotary_dim]
         key_pass = key[..., self.rotary_dim :]
         key_rot = apply_rotary_emb(key_rot, cos, sin, self.is_neox_style)

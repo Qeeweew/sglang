@@ -91,6 +91,7 @@ def gdn_gated_rmsnorm(
     group_size: Optional[int] = None,
     norm_before_gate: bool = True,
     activation: str = "swish",
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Fused Gated RMSNorm matching Qwen4/Qwen3.5 RMSNormGated."""
     orig_shape = x.shape
@@ -110,12 +111,23 @@ def gdn_gated_rmsnorm(
         x2d = x.reshape(-1, H).contiguous()
         w1d = weight.contiguous()
         z2d = z.reshape(-1, H).contiguous() if z is not None else None
-        out = torch.empty_like(x2d)
+        direct_out = (
+            out is not None
+            and out.is_contiguous()
+            and out.shape == orig_shape
+            and out.dtype == x.dtype
+            and out.device == x.device
+        )
+        out2d = out.reshape(-1, H) if direct_out else torch.empty_like(x2d)
         if x2d.shape[0] > 0:
             _native_lib().qwen4_gdn_gated_rmsnorm(
-                x2d, w1d, z2d, out, G, act_mode, bool(norm_before_gate), float(eps)
+                x2d, w1d, z2d, out2d, G, act_mode, bool(norm_before_gate), float(eps)
             )
-        return out.reshape(orig_shape)
+        if out is not None:
+            if not direct_out:
+                out.copy_(out2d.reshape(orig_shape))
+            return out
+        return out2d.reshape(orig_shape)
 
     # Generic fallback for non-BF16 or unusual group sizes
     xf = x.float()
@@ -132,7 +144,11 @@ def gdn_gated_rmsnorm(
         zf = z.float()
         gate = torch.sigmoid(zf) if activation == "sigmoid" else F.silu(zf)
         yf = yf * gate
-    return yf.to(x.dtype)
+    res = yf.to(x.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 
 def gdn_causal_conv1d(
