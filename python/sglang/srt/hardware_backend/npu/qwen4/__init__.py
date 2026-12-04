@@ -31,6 +31,15 @@ def ple_short_conv(
         dilation: stride between taps (3 for Qwen4 PLE).
         single_token: when True (decode, W=1) return ``[B, C]``; else ``[B, W, C]``.
     """
+    if conv_input.device.type == "npu" and conv_input.dtype == torch.bfloat16:
+        from sglang.srt.hardware_backend.npu.qwen4.ple import (
+            ple_short_conv as _native_ple_short_conv,
+        )
+
+        return _native_ple_short_conv(
+            conv_input, weight, dilation, single_token=single_token
+        )
+
     b, c, l_in = conv_input.shape
     k = weight.shape[-1]
     w_len = l_in - (k - 1) * dilation
@@ -53,6 +62,20 @@ def ple_short_conv(
             1, c, 1
         )
     return acc.transpose(1, 2).contiguous().to(conv_input.dtype)
+
+
+def grouped_gemma_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    group_size: int,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Bare Ascend C GroupedGemmaRMSNorm on Ascend 910B."""
+    from sglang.srt.hardware_backend.npu.qwen4.ple import (
+        grouped_gemma_rmsnorm as _native_grouped_norm,
+    )
+
+    return _native_grouped_norm(x, weight, group_size, eps)
 
 
 # ---------------------------------------------------------------------------
