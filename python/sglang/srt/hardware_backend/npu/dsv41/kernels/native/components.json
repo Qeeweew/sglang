@@ -92,6 +92,10 @@
     {
       "name": "qwen4_qsa",
       "backend": "jit"
+    },
+    {
+      "name": "qwen4_gdn",
+      "backend": "jit"
     }
   ]
 }
