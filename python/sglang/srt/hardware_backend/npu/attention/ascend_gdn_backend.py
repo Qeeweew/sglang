@@ -247,14 +247,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 conv_states[forward_metadata.conv_states_mask_indices] = (
                     mixed_qkv_to_track
                 )
-            kernel_size = layer.conv_weights.shape[-1]
-            conv_states_for_prefill = conv_states[
-                :, -(kernel_size - 1) :, :
-            ].contiguous()
             mixed_qkv = causal_conv1d(
                 mixed_qkv,
                 self._get_conv_weights_t(layer),
-                conv_states=conv_states_for_prefill,
+                conv_states=conv_states,
                 bias=layer.bias,
                 query_start_loc=query_start_loc,
                 cache_indices=cache_indices,
@@ -263,7 +259,6 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 pad_slot_id=-1,
                 run_mode=0,
             )
-            conv_states[:, -(kernel_size - 1) :, :] = conv_states_for_prefill
         if is_target_verify:
             g, beta = fused_gdn_gating_without_sigmoid(layer.A_log, a, b, layer.dt_bias)
             beta = beta.unsqueeze(0)
@@ -345,8 +340,6 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         initial_state,
         cu_seqlens,
     ):
-        q = l2norm_fwd(q)  # [T, Nk, Dk]
-        k = l2norm_fwd(k)  # [T, Nk, Dk]
         g = g.to(torch.float32)  # [T, Nv]
         scale = k.shape[-1] ** -0.5
 
@@ -356,8 +349,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             if cu_seqlens is not None
             else None
         )
-        h = k.new_empty(
-            len(chunk_indices), v.shape[-2], v.shape[-1], k.shape[-1]
+        h = (
+            k.new_empty(len(chunk_indices), v.shape[-2], v.shape[-1], k.shape[-1])
+            if chunk_indices is not None
+            else None
         )  # [NT, NH, DV, Dk]
 
         core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
@@ -367,9 +362,11 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             beta=beta,
             initial_state=initial_state,
             actual_seq_lengths=self.actual_seq_lengths,
+            cu_seqlens=cu_seqlens,
             scale=scale,
             chunk_state=h,
             g=g,
+            use_qk_l2norm_in_kernel=True,
         )
         return core_attn_out, last_recurrent_state, h
 

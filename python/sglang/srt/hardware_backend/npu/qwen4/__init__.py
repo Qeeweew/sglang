@@ -340,6 +340,17 @@ def gdn_prepare_chunk_indices(
 
 
 def gdn_l2norm_fwd(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    if (
+        x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and x.ndim >= 2
+        and x.shape[-1] in (64, 128, 192, 256)
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+            gdn_l2norm_fwd as _native_gdn_l2norm,
+        )
+
+        return _native_gdn_l2norm(x, eps=eps)
     x_f = x.float()
     return (x_f * torch.rsqrt((x_f * x_f).sum(dim=-1, keepdim=True) + eps)).to(x.dtype)
 
@@ -353,6 +364,21 @@ def gdn_fused_gating(
     apply_sigmoid: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute decay ``g = -exp(A_log) * softplus(a + dt_bias)`` and ``beta``."""
+    if (
+        a.device.type == "npu"
+        and a.dtype in (torch.bfloat16, torch.float32)
+        and b.dtype in (torch.bfloat16, torch.float32)
+        and dt_bias.dtype in (torch.bfloat16, torch.float32)
+        and A_log.ndim == 1
+        and 1 <= A_log.shape[0] <= 256
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+            gdn_fused_gating as _native_gdn_fused_gating,
+        )
+
+        return _native_gdn_fused_gating(
+            A_log, a, b, dt_bias, apply_sigmoid=apply_sigmoid
+        )
     g = -torch.exp(A_log.float()) * F.softplus(a.float() + dt_bias.float())
     beta = torch.sigmoid(b.float()) if apply_sigmoid else b.float()
     return g, beta
@@ -383,6 +409,40 @@ def gdn_causal_conv1d(
     """
     t_total, c = x.shape
     k = weight_t.shape[0]
+    if (
+        x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and weight_t.dtype == torch.bfloat16
+        and conv_states.dtype == torch.bfloat16
+        and (bias is None or bias.dtype == torch.bfloat16)
+        and cache_indices is not None
+        and 1 <= k <= 8
+        and (k - 1) <= conv_states.shape[1] <= 16
+        and (
+            run_mode == 0
+            or (
+                cache_indices.shape[0] > 0
+                and t_total % cache_indices.shape[0] == 0
+                and (t_total // cache_indices.shape[0]) <= 16
+            )
+        )
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+            gdn_causal_conv1d as _native_gdn_causal_conv1d,
+        )
+
+        return _native_gdn_causal_conv1d(
+            x,
+            weight_t,
+            conv_states=conv_states,
+            bias=bias,
+            query_start_loc=query_start_loc,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            activation_mode=activation_mode,
+            pad_slot_id=pad_slot_id,
+            run_mode=run_mode,
+        )
     w_state = k - 1
     w_f = weight_t.float()  # [K, C]
     b_f = bias.float() if bias is not None else None
@@ -467,33 +527,85 @@ def gdn_chunk_gated_delta_rule(
     v: torch.Tensor,
     *,
     beta: torch.Tensor,
-    initial_state: Optional[torch.Tensor],
-    actual_seq_lengths: torch.Tensor,
-    scale: float,
+    initial_state: Optional[torch.Tensor] = None,
+    actual_seq_lengths: Optional[torch.Tensor] = None,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
     chunk_state: Optional[torch.Tensor] = None,
     g: torch.Tensor,
     chunk_size: int = 64,
+    use_qk_l2norm_in_kernel: bool = False,
+    head_first: bool = False,
+    **kwargs,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Exact WY-chunked Gated DeltaNet prefill (reference; bare Ascend C 1C2V replaces hot path).
+    """WY-chunked Gated DeltaNet prefill (bare Ascend C 1C2V dispatch + exact reference)."""
+    del head_first, kwargs
+    q_3d = q.squeeze(0) if q.ndim == 4 else q
+    k_3d = k.squeeze(0) if k.ndim == 4 else k
+    v_3d = v.squeeze(0) if v.ndim == 4 else v
+    t_total, h_qk, d_k = q_3d.shape
+    h_v, d_v = v_3d.shape[1], v_3d.shape[2]
+    if scale is None:
+        scale = d_k**-0.5
+    if cu_seqlens is None:
+        assert actual_seq_lengths is not None
+        qsl = torch.zeros(
+            actual_seq_lengths.shape[0] + 1, dtype=torch.int32, device=q_3d.device
+        )
+        qsl[1:] = torch.cumsum(actual_seq_lengths.to(torch.int32), dim=0)
+    else:
+        qsl = cu_seqlens.to(torch.int32)
 
-    Args:
-        q: ``[T, H_qk, D_k]`` (already L2-normalized)
-        k: ``[T, H_qk, D_k]`` (already L2-normalized)
-        v: ``[T, H_v, D_v]``
-        beta: ``[T, H_v]`` (after sigmoid)
-        initial_state: ``[B, H_v, D_v, D_k]`` (note AscendGDNAttnBackend layout ``[NH, DV, DK]``)
-        actual_seq_lengths: ``[B]`` int32
-        chunk_state: optional ``[NT, H_v, D_v, D_k]`` output buffer filled with per-chunk start states
-        g: ``[T, H_v]`` float32 log-decay (negative)
-    Returns:
-        ``(out [T, H_v, D_v], final_state [B, H_v, D_v, D_k])``
-    """
-    t_total, h_qk, d_k = q.shape
-    h_v, d_v = v.shape[1], v.shape[2]
+    if (
+        q_3d.device.type == "npu"
+        and q_3d.dtype == torch.bfloat16
+        and k_3d.dtype == torch.bfloat16
+        and v_3d.dtype == torch.bfloat16
+        and d_k == 128
+        and d_v == 128
+        and h_v % h_qk == 0
+        and chunk_size == 64
+        and (
+            initial_state is None
+            or initial_state.dtype in (torch.float32, torch.bfloat16)
+        )
+        and (
+            chunk_state is None
+            or chunk_state.dtype in (torch.float32, torch.bfloat16)
+        )
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+            gdn_chunk_prefill as _native_gdn_chunk_prefill,
+        )
+
+        out, final_states = _native_gdn_chunk_prefill(
+            q_3d,
+            k_3d,
+            v_3d,
+            g=g.squeeze(0) if g.ndim == 3 else g,
+            beta=beta.squeeze(0) if beta.ndim == 3 else beta,
+            initial_state=initial_state,
+            cu_seqlens=qsl,
+            scale=float(scale),
+            chunk_state=chunk_state,
+            do_qk_l2norm=bool(use_qk_l2norm_in_kernel),
+        )
+        return (out.unsqueeze(0) if q.ndim == 4 else out), final_states
+
+    if use_qk_l2norm_in_kernel:
+        q_3d = gdn_l2norm_fwd(q_3d)
+        k_3d = gdn_l2norm_fwd(k_3d)
     repeats = h_v // h_qk
-    lens = actual_seq_lengths.detach().cpu().tolist()
+    lens = (
+        actual_seq_lengths.detach().cpu().tolist()
+        if actual_seq_lengths is not None
+        else torch.diff(qsl).detach().cpu().tolist()
+    )
     bs = len(lens)
-    orig_dtype = q.dtype
+    orig_dtype = q_3d.dtype
+    q, k, v = q_3d, k_3d, v_3d
+    g = g.squeeze(0) if g.ndim == 3 else g
+    beta = beta.squeeze(0) if beta.ndim == 3 else beta
 
     out = torch.empty((t_total, h_v, d_v), dtype=orig_dtype, device=q.device)
     final_states = torch.zeros(
@@ -615,6 +727,35 @@ def gdn_recurrent_gated_delta_rule(
     bs, seq_w, total_dim = mix_qkv.shape
     dk = recurrent_state.shape[-1]
     dv = recurrent_state.shape[-2]
+    if (
+        mix_qkv.device.type == "npu"
+        and mix_qkv.dtype == torch.bfloat16
+        and dk == 128
+        and dv == 128
+        and nv % nk == 0
+        and cache_indices is not None
+        and recurrent_state.dtype in (torch.float32, torch.bfloat16)
+        and (
+            intermediate_state is None
+            or intermediate_state.dtype == recurrent_state.dtype
+        )
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+            gdn_recurrent_verify as _native_gdn_recurrent_verify,
+        )
+
+        return _native_gdn_recurrent_verify(
+            mix_qkv,
+            recurrent_state,
+            beta=beta,
+            scale=scale,
+            ssm_state_indices=ssm_state_indices,
+            nk=nk,
+            nv=nv,
+            intermediate_state=intermediate_state,
+            cache_indices=cache_indices,
+            g=g,
+        )
     q_dim = nk * dk
     v_dim = nv * dv
     repeats = nv // nk
@@ -669,22 +810,77 @@ def gdn_fused_decode(
     beta: Optional[torch.Tensor] = None,
     scale: Optional[float] = None,
     initial_state: Optional[torch.Tensor] = None,
+    initial_state_source: Optional[torch.Tensor] = None,
     inplace_final_state: bool = True,
     cu_seqlens: Optional[torch.Tensor] = None,
     ssm_state_indices: Optional[torch.Tensor] = None,
+    initial_state_indices: Optional[torch.Tensor] = None,
     num_accepted_tokens: Optional[torch.Tensor] = None,
     use_qk_l2norm_in_kernel: bool = True,
     a: Optional[torch.Tensor] = None,
     b: Optional[torch.Tensor] = None,
     A_log: Optional[torch.Tensor] = None,
     dt_bias: Optional[torch.Tensor] = None,
+    disable_state_update: bool = False,
+    intermediate_states_buffer: Optional[torch.Tensor] = None,
+    intermediate_state_indices: Optional[torch.Tensor] = None,
+    cache_steps: Optional[int] = None,
     **kwargs,
 ):
-    """Graph-safe single-token GDN decode matching TritonGDNKernel's interface."""
-    del cu_seqlens, num_accepted_tokens, kwargs
+    """Graph-safe single-token GDN decode matching fused_sigmoid_gating_delta_rule_update.
+
+    Returns ``out`` tensor matching ``v.shape`` (single tensor, matching TritonGDNKernel).
+    """
+    del cu_seqlens, num_accepted_tokens, cache_steps, kwargs
+    state_pool = (
+        initial_state_source if initial_state_source is not None else initial_state
+    )
+    state_idx = (
+        initial_state_indices
+        if initial_state_indices is not None
+        else ssm_state_indices
+    )
+    assert state_pool is not None
     orig_shape = v.shape
     orig_dtype = q.dtype
-    # q, k: [1, B, H_qk, D_k] or [B, H_qk, D_k]; v: [..., H_v, D_v]
+
+    # Fast bare Ascend C Split-V decode path (single fused launch!).
+    if (
+        q.device.type == "npu"
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and v.dtype == torch.bfloat16
+        and q.shape[-1] == 128
+        and v.shape[-1] == 128
+        and v.shape[-2] % q.shape[-2] == 0
+        and a is not None
+        and b is not None
+        and A_log is not None
+        and dt_bias is not None
+        and state_idx is not None
+        and inplace_final_state
+        and not disable_state_update
+        and intermediate_states_buffer is None
+        and state_pool.dtype in (torch.float32, torch.bfloat16)
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+            gdn_recurrent_decode as _native_gdn_recurrent_decode,
+        )
+
+        return _native_gdn_recurrent_decode(
+            q,
+            k,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state_pool,
+            state_idx,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm_in_kernel,
+        )
+
     q_3d = q.reshape(-1, q.shape[-2], q.shape[-1])
     k_3d = k.reshape(-1, k.shape[-2], k.shape[-1])
     v_3d = v.reshape(-1, v.shape[-2], v.shape[-1])
@@ -692,7 +888,7 @@ def gdn_fused_decode(
     nv, dv = v_3d.shape[1], v_3d.shape[2]
     repeats = nv // nk
     if scale is None:
-        scale = dk ** -0.5
+        scale = dk**-0.5
 
     if g is None or beta is None:
         assert a is not None and b is not None and A_log is not None and dt_bias is not None
@@ -714,18 +910,15 @@ def gdn_fused_decode(
         k_f = k_f.repeat_interleave(repeats, dim=1)
     v_f = v_3d.float()
 
-    assert initial_state is not None
-    # Handle both [pool, nv, dv, dk] (Ascend) and [pool, nv, dk, dv] (standard)
-    # Note: for Qwen4 dk == dv == 128; AscendGDNAttnBackend stores [pool, nv, dv, dk]
-    if ssm_state_indices is not None:
-        idx = ssm_state_indices.reshape(-1).to(torch.int64)
+    if state_idx is not None:
+        idx = state_idx.reshape(-1).to(torch.int64)
         valid = idx >= 0
         safe_idx = torch.where(valid, idx, torch.zeros_like(idx))
-        state = initial_state.index_select(0, safe_idx).float()  # [B, nv, dv, dk]
+        state = state_pool.index_select(0, safe_idx).float()  # [B, nv, dv, dk]
     else:
         valid = None
         safe_idx = None
-        state = initial_state.float()
+        state = state_pool.float()
 
     gt = torch.exp(g).unsqueeze(-1).unsqueeze(-1)  # [B, nv, 1, 1]
     bt = beta.unsqueeze(-1)  # [B, nv, 1]
@@ -736,17 +929,14 @@ def gdn_fused_decode(
     state = state + delta.unsqueeze(-1) * k_f.unsqueeze(-2)
     out = torch.matmul(state, q_f.unsqueeze(-1)).squeeze(-1)  # [B, nv, dv]
 
-    if inplace_final_state and safe_idx is not None:
-        cur = initial_state.index_select(0, safe_idx)
+    if inplace_final_state and not disable_state_update and safe_idx is not None:
+        cur = state_pool.index_select(0, safe_idx)
         updated = torch.where(
-            valid[:, None, None, None], state.to(initial_state.dtype), cur
+            valid[:, None, None, None], state.to(state_pool.dtype), cur
         )
-        initial_state.index_copy_(0, safe_idx, updated)
-        final_state = initial_state
-    else:
-        final_state = state.to(initial_state.dtype)
+        state_pool.index_copy_(0, safe_idx, updated)
 
-    return out.to(orig_dtype).reshape(orig_shape), final_state
+    return out.to(orig_dtype).reshape(orig_shape)
 
 
 def gdn_move_intermediate_cache(
@@ -760,6 +950,26 @@ def gdn_move_intermediate_cache(
     """Graph-safe gather-scatter from [L, N, W, H, Dv, Dk] -> [L, pool, H, Dv, Dk]."""
     del h_block_size
     if dst_indices.numel() == 0:
+        return
+    if (
+        ssm_states.device.type == "npu"
+        and ssm_states.is_contiguous()
+        and intermediate_state_cache.is_contiguous()
+        and ssm_states.dtype == intermediate_state_cache.dtype
+        and ssm_states.ndim == 5
+        and intermediate_state_cache.ndim == 6
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+            gdn_move_intermediate_cache as _native_move_inter,
+        )
+
+        _native_move_inter(
+            ssm_states,
+            intermediate_state_cache,
+            dst_indices,
+            src_indices,
+            step_indices,
+        )
         return
     valid = (step_indices >= 0) & (dst_indices >= 0)
     safe_dst = torch.where(valid, dst_indices.to(torch.int64), torch.zeros_like(dst_indices, dtype=torch.int64))
@@ -779,14 +989,19 @@ def gdn_conv_state_rollback(
     last_steps: torch.Tensor,
     draft_token_num: int,
 ) -> None:
-    """Graph-safe rollback of GDN conv state window [L, pool, W_ext, C] after MTP verify.
-
-    During verify with ``draft_token_num = D``, the conv window of width
-    ``W_ext = (K - 1) + (D - 1)`` holds the states for steps ``0..D-1``:
-    step ``s``'s ending window of length ``K - 1`` starts at column ``s``.
-    Rolling back copies columns ``[s, s + K - 1)`` into the tail ``[W_ext - (K - 1), W_ext)``.
-    """
+    """Graph-safe rollback of GDN conv state window [L, pool, W_ext, C] after MTP verify."""
     if slot_indices.numel() == 0:
+        return
+    if (
+        conv_states.device.type == "npu"
+        and conv_states.is_contiguous()
+        and conv_states.ndim == 4
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+            gdn_conv_state_rollback as _native_conv_rollback,
+        )
+
+        _native_conv_rollback(conv_states, slot_indices, last_steps, draft_token_num)
         return
     w_ext = conv_states.shape[2]
     w_state = w_ext - (draft_token_num - 1)

@@ -362,6 +362,8 @@ class RotaryEmbedding(BaseFusedOp):
         assert fused_set_kv_buffer_arg is None, (
             "fused_set_kv_buffer_arg is not supported for npu implementation"
         )
+        if self.rotary_dim != self.head_size:
+            return self.forward_native(positions, query, key, offsets)
         if (
             query.dtype == torch.bfloat16
             and self.cos_sin_cache.dtype == torch.float

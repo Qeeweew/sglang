@@ -150,7 +150,11 @@ class MRotaryEmbedding(RotaryEmbedding):
         if self.mrope_interleaved:
             # Runs in prefill and decode: both halves must support triton.
             prefill_backend, decode_backend = attention_backends()
-            if support_triton(prefill_backend) and support_triton(decode_backend):
+            if (
+                not _is_npu
+                and support_triton(prefill_backend)
+                and support_triton(decode_backend)
+            ):
                 cos = apply_interleaved_rope_triton(cos, self.mrope_section)
                 sin = apply_interleaved_rope_triton(sin, self.mrope_section)
             else:
@@ -261,7 +265,7 @@ class MRotaryEmbedding(RotaryEmbedding):
             return query, key
         self._match_cos_sin_cache_dtype(query)
         if positions.ndim == 2 and self.mrope_section:
-            return self.forward_triton(positions, query, key)
+            return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
     def forward_triton(
@@ -301,8 +305,10 @@ class MRotaryEmbedding(RotaryEmbedding):
         if query.shape[0] == 0:
             return query, key
         self._match_cos_sin_cache_dtype(query)
+        if self.rotary_dim != self.head_size:
+            return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
         if positions.ndim == 2 and self.mrope_section:
-            return self.forward_triton(positions, query, key)
+            return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
         # 1-D text: the fused CANN op; an all-zero section means plain RoPE.
         if query.shape[1] > 4096:
             return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)

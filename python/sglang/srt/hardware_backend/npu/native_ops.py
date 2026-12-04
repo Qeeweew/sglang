@@ -128,9 +128,38 @@ class norm:
         activation: str = "swish",
         **kwargs,
     ):
-        """Gated RMSNorm / LayerNorm reference (replaced by bare Ascend C when loaded)."""
+        """Gated RMSNorm / LayerNorm (bare Ascend C fast path + exact fallback)."""
         del kwargs
         orig_dtype = x.dtype
+        n_dim = x.shape[-1]
+        g_dim = n_dim if (group_size is None or group_size <= 0) else int(group_size)
+        if (
+            is_rms_norm
+            and bias is None
+            and x.device.type == "npu"
+            and x.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and (z is None or z.dtype == torch.bfloat16)
+            and n_dim % g_dim == 0
+            and g_dim in (64, 128, 192, 256)
+            and weight.numel() in (g_dim, n_dim)
+            and activation in ("swish", "silu", "sigmoid")
+        ):
+            from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+                gdn_gated_rmsnorm as _native_gdn_gated_rmsnorm,
+            )
+
+            y = _native_gdn_gated_rmsnorm(
+                x,
+                weight,
+                z=z,
+                group_size=g_dim,
+                activation=activation,
+                norm_before_gate=norm_before_gate,
+                eps=eps,
+                out=out,
+            )
+            return y, None, None
         x_f = x.float()
         if z is not None:
             z_f = z.float()

@@ -427,30 +427,13 @@ def rms_norm_gated(
     if bias is not None:
         bias = bias.contiguous()
     if _is_npu:
-        if activation == "sigmoid":
-            # Qwen3.8-Flash-Next needs output = RMSNorm(x) * sigmoid(z).
-            #
-            # The current NPU _layer_norm_fwd computes the following, where
-            # norm is RMSNorm if is_rms_norm=True, otherwise LayerNorm:
-            #   z provided, norm_before_gate=True:  y = norm(x) * swish(z)
-            #   z provided, norm_before_gate=False: y = norm(x * swish(z))
-            #   z=None, either order:               y = norm(x)
-            # Its activation argument is currently ignored: with z provided,
-            # the gate is always swish(z) = z * sigmoid(z), not sigmoid(z).
-            # With z=None, gating is skipped entirely, so even specifying
-            # activation="swish" would not apply swish to anything.
-            #
-            # We therefore pass z=None and omit activation to use only the
-            # kernel's normalization, then apply sigmoid(z) ourselves:
-            #   norm_before_gate=True:
-            #     norm_input = x; y = norm(x); output = y * sigmoid(z).
-            #   norm_before_gate=False:
-            #     norm_input = x * sigmoid(z); output = y = norm(norm_input).
-            # For this model, the first case gives RMSNorm(x) * sigmoid(z).
-            #
-            # TODO: Replace this adapter with a fused sgl-kernel-npu kernel
-            # once it supports sigmoid gating and passes accuracy and NPU
-            # graph tests for both gate orders and supported layouts.
+        if activation == "sigmoid" and not (
+            is_rms_norm
+            and bias is None
+            and x.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and (z is None or z.dtype == torch.bfloat16)
+        ):
             gate = None
             if z is not None:
                 gate = torch.sigmoid(z.reshape_as(x).float())
@@ -473,7 +456,9 @@ def rms_norm_gated(
                 y = (y.float() * gate).to(x.dtype)
 
             return y.reshape(x_shape_og)
-        assert activation == "swish", "NPU only supports swish or sigmoid activation"
+        assert activation in ("swish", "silu", "sigmoid"), (
+            "NPU only supports swish/silu or sigmoid activation"
+        )
     y, mean, rstd = _layer_norm_fwd(
         x,
         weight,
