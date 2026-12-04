@@ -46,8 +46,9 @@ inline void check(const at::Tensor &t, at::ScalarType type, const at::Device &de
                           t.scalar_type() == type && t.is_contiguous(),
                       "expected contiguous ", type, " on ", device);
     const auto format = at_npu::native::get_npu_format(t);
-    TORCH_CHECK_VALUE(format == ACL_FORMAT_ND || format == ACL_FORMAT_NCHW,
-                      "expected ND storage (format 0 or 2)");
+    TORCH_CHECK_VALUE(format == ACL_FORMAT_ND || format == ACL_FORMAT_NCHW ||
+                          format == ACL_FORMAT_NCDHW,
+                      "expected ND storage (format 0, 2, or 30; got ", format, ")");
 }
 inline void check(const at::Tensor &t, at::ScalarType type, const at::Device &device,
                   at::IntArrayRef shape) {

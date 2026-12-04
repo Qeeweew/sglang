@@ -70,6 +70,16 @@ def fake_quant_compressed_kv(x: torch.Tensor) -> torch.Tensor:
     Round amax / 6 to E4M3 with ties to even, clamping the scale to its
     positive finite range [2**-9, 448]. Zero blocks remain zero.
     """
+    if (
+        x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and x.ndim >= 1
+        and x.shape[-1] > 0
+        and x.shape[-1] % 16 == 0
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_fp4_fake_quant_kv
+
+        return qsa_fp4_fake_quant_kv(x)
     blocks = x.float().unflatten(-1, (-1, 16))
     amax = blocks.abs().amax(dim=-1, keepdim=True)
     scale = (amax * (1.0 / FP4_MAX)).clamp(min=2**-9, max=FP8_MAX)

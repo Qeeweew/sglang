@@ -176,6 +176,69 @@ void qwen4_qsa_sparse_attn(const at::Tensor &q, const at::Tensor &k_cache,
                                  S, u32(G), u32(D), f32(softmax_scale));
 }
 
+void qwen4_qsa_fp4_fake_quant_kv(const at::Tensor &x, const at::Tensor &out) {
+    check(x, at::kBFloat16, x.device());
+    TORCH_CHECK_VALUE(x.dim() == 2, "x must be [rows, D]");
+    const int64_t rows = x.size(0);
+    const int64_t D = x.size(1);
+    TORCH_CHECK_VALUE(D >= 16 && (D % 16) == 0,
+                      "qwen4_qsa_fp4_fake_quant_kv requires D >= 16 and divisible by 16");
+    check(out, at::kBFloat16, x.device(), {rows, D});
+    disjoint({out}, {x});
+    if (rows == 0)
+        return;
+
+    const uint32_t vector_cores = u32(core_count(x.get_device(), false));
+    c10_npu::NPUGuard guard(x.device());
+    auto stream = c10_npu::getCurrentNPUStream(x.get_device());
+    track(x, stream);
+    track(out, stream);
+
+    const int64_t total_blocks = rows * (D / 16);
+    qwen4_qsa_fp4_fake_quant_kv_launch(stream.stream(), vector_cores, ptr(x), ptr(out),
+                                       total_blocks);
+}
+
+void qwen4_qsa_logical_to_physical(const at::Tensor &logical_indices,
+                                   const at::Tensor &sequence_ids,
+                                   const at::Tensor &sequence_lengths,
+                                   const std::optional<at::Tensor> &row_map,
+                                   const at::Tensor &table, const at::Tensor &out) {
+    check(logical_indices, at::kInt, logical_indices.device());
+    TORCH_CHECK_VALUE(logical_indices.dim() == 2, "logical_indices must be [M, S]");
+    const int64_t M = logical_indices.size(0);
+    const int64_t S = logical_indices.size(1);
+    check(sequence_ids, at::kInt, logical_indices.device(), {M});
+    check(sequence_lengths, at::kInt, logical_indices.device());
+    TORCH_CHECK_VALUE(sequence_lengths.dim() == 1, "sequence_lengths must be [B]");
+    const int64_t B = sequence_lengths.size(0);
+    if (row_map) {
+        check(*row_map, at::kInt, logical_indices.device(), {B});
+    }
+    check(table, at::kInt, logical_indices.device());
+    TORCH_CHECK_VALUE(table.dim() == 2, "table must be [R, W]");
+    const int64_t R = table.size(0);
+    const int64_t W = table.size(1);
+    check(out, at::kInt, logical_indices.device(), {M, S});
+    disjoint({out}, {logical_indices, sequence_ids, sequence_lengths, row_map, table});
+    if (M == 0 || S == 0)
+        return;
+
+    const uint32_t vector_cores = u32(core_count(logical_indices.get_device(), false));
+    c10_npu::NPUGuard guard(logical_indices.device());
+    auto stream = c10_npu::getCurrentNPUStream(logical_indices.get_device());
+    track(logical_indices, stream);
+    track(sequence_ids, stream);
+    track(sequence_lengths, stream);
+    track(row_map, stream);
+    track(table, stream);
+    track(out, stream);
+
+    qwen4_qsa_logical_to_physical_launch(stream.stream(), vector_cores, ptr(logical_indices),
+                                         ptr(sequence_ids), ptr(sequence_lengths), ptr(row_map),
+                                         ptr(table), ptr(out), M, S, B, R, W);
+}
+
 } // namespace
 
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
@@ -191,5 +254,10 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("qwen4_qsa_sparse_attn(Tensor q, Tensor k_cache, Tensor v_cache, Tensor token_slots, "
           "Tensor(a!) out, Tensor(b!) workspace, float softmax_scale) -> ()",
           &qwen4_qsa_sparse_attn);
+    m.def("qwen4_qsa_fp4_fake_quant_kv(Tensor x, Tensor(a!) out) -> ()",
+          &qwen4_qsa_fp4_fake_quant_kv);
+    m.def("qwen4_qsa_logical_to_physical(Tensor logical_indices, Tensor sequence_ids, Tensor "
+          "sequence_lengths, Tensor? row_map, Tensor table, Tensor(a!) out) -> ()",
+          &qwen4_qsa_logical_to_physical);
 }
 } // namespace native_host

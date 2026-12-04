@@ -216,3 +216,212 @@ def test_qsa_sparse_attention_native_and_graph(M, Hq, Hkv, D, S):
             torch.npu.synchronize()
             ref2 = _ref_sparse_attn(q, kc, vc, slots, scale)
             torch.testing.assert_close(g_out.cpu(), ref2, atol=2e-2, rtol=2e-2)
+
+
+def _ref_fp4_fake_quant_kv(x: torch.Tensor) -> torch.Tensor:
+    from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+
+    return fake_quant_compressed_kv(x.cpu())
+
+
+def _ref_logical_to_physical(
+    logical_indices: torch.Tensor,
+    sequence_ids: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    table: torch.Tensor,
+    row_map=None,
+) -> torch.Tensor:
+    li = logical_indices.cpu().to(torch.int32)
+    sids = sequence_ids.cpu().to(torch.int32)
+    slens = sequence_lengths.cpu().to(torch.int32)
+    rmap = row_map.cpu().to(torch.int32) if row_map is not None else None
+    tbl = table.cpu().to(torch.int32)
+    m, s = li.shape
+    b = slens.shape[0]
+    r, w = tbl.shape
+    out = torch.full((m, s), -1, dtype=torch.int32)
+    for i in range(m):
+        sid = int(sids[i])
+        if sid < 0 or sid >= b:
+            continue
+        slen = int(slens[sid])
+        rid = int(rmap[sid]) if rmap is not None else sid
+        if rid < 0 or rid >= r or slen <= 0 or w <= 0:
+            continue
+        lim = min(slen, w)
+        for j in range(s):
+            idx = int(li[i, j])
+            if 0 <= idx < lim:
+                out[i, j] = tbl[rid, idx]
+    return out
+
+
+def test_qsa_fp4_fake_quant_kv_boundaries():
+    from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_fp4_fake_quant_kv
+
+    blocks = []
+    # 1. All zeros (+0.0 and -0.0)
+    z = torch.zeros(16, dtype=torch.float32)
+    z[1::2] = -0.0
+    blocks.append(z)
+    # 2. Subnormal E4M3FN range [2^-9, 2^-6) and subnormal->normal tie boundary (7.5 * 2^-9)
+    for mult in [1e-7, 2.0**-9, 1.5 * 2.0**-9, 2.5 * 2.0**-9, 7.5 * 2.0**-9, 2.0**-6]:
+        b = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32) * (6.0 * mult)
+        blocks.append(b)
+    # 3. E2M1 tie-to-even boundaries at scale = 1.0 (amax = 6.0)
+    ties_pos = torch.tensor(
+        [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 5.5, 6.0],
+        dtype=torch.float32,
+    )
+    blocks.append(ties_pos)
+    blocks.append(-ties_pos)
+    # 4. E2M1 tie boundaries under non-power-of-two E4M3FN scales (0.375 and 3.5)
+    blocks.append(ties_pos * 0.375)
+    blocks.append(-ties_pos * 3.5)
+    # 5. Normal E4M3FN tie boundaries & overflow clamp (> 448 * 6 = 2688)
+    for amax_val in [6.0 * 1.9375, 6.0 * 400.0, 6.0 * 432.0, 6.0 * 448.0, 10000.0, 1e20]:
+        b = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32) * amax_val
+        blocks.append(b)
+
+    x = torch.stack(blocks, dim=0).to(torch.bfloat16).to("npu")  # [17, 16]
+    act_direct = qsa_fp4_fake_quant_kv(x)
+    act_dispatch = fake_quant_compressed_kv(x)
+    torch.npu.synchronize()
+    ref = _ref_fp4_fake_quant_kv(x)
+    assert torch.equal(act_direct.cpu(), ref)
+    assert torch.equal(act_dispatch.cpu(), ref)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (0, 256),
+        (1, 16),
+        (1, 48),
+        (1, 256),
+        (4, 256),
+        (17, 512),
+        (7, 2, 256),
+        (13, 4096),
+        (513, 256),
+    ],
+)
+def test_qsa_fp4_fake_quant_kv_shapes_and_graph(shape):
+    from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_fp4_fake_quant_kv
+
+    torch.manual_seed(77 + len(shape) + sum(shape))
+    d = shape[-1]
+    x = torch.randn(shape, dtype=torch.bfloat16, device="npu")
+    if x.numel() > 0:
+        scales = torch.logspace(-5, 3, d, device="npu").to(torch.bfloat16)
+        x = x * scales
+        x.view(-1, 16)[0].zero_()
+
+    act = qsa_fp4_fake_quant_kv(x)
+    act_disp = fake_quant_compressed_kv(x)
+    torch.npu.synchronize()
+    ref = _ref_fp4_fake_quant_kv(x)
+    assert torch.equal(act.cpu(), ref)
+    assert torch.equal(act_disp.cpu(), ref)
+
+    if shape in ((4, 256), (513, 256)):
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            g_out = qsa_fp4_fake_quant_kv(x)
+        for seed in (101, 202):
+            torch.manual_seed(seed)
+            x.normal_(std=2.0)
+            graph.replay()
+            torch.npu.synchronize()
+            assert torch.equal(g_out.cpu(), _ref_fp4_fake_quant_kv(x))
+
+
+@pytest.mark.parametrize(
+    "M,S,use_row_map",
+    [
+        (0, 2051, False),
+        (1, 2051, True),
+        (4, 2051, True),
+        (17, 2051, False),
+        (64, 2051, True),
+        (5, 7, False),
+        (3, 512, True),
+    ],
+)
+def test_qsa_logical_to_physical_native_and_graph(M, S, use_row_map):
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_logical_to_physical
+
+    torch.manual_seed(91 + M + S + int(use_row_map))
+    B = max(M, 8)
+    R = 64
+    W = 4096
+    table = torch.randint(0, 100000, (R, W), dtype=torch.int32, device="npu")
+    slens = torch.randint(0, W + 200, (B,), dtype=torch.int32, device="npu")
+    slens[0] = 0  # zero-length request
+    slens[1] = W + 50  # exceeds W to verify idx < W guard
+
+    if use_row_map:
+        row_map = torch.randperm(R, dtype=torch.int32, device="npu")[:B]
+        row_map[min(2, B - 1)] = -1  # invalid row_map entry
+        row_map[min(3, B - 1)] = R + 5  # out-of-range row_map entry
+        sids = torch.arange(M, dtype=torch.int32, device="npu") % B
+    else:
+        row_map = None
+        # Multi-request prefill mapping with repeated sequence IDs
+        sids = (torch.arange(M, dtype=torch.int32, device="npu") // 2) % B
+
+    li = torch.randint(-5, W + 100, (M, S), dtype=torch.int32, device="npu")
+    if M > 0 and S >= 16:
+        # Inject realistic 4-token contiguous runs and -1 padding tails
+        li[0, :8] = torch.tensor([0, 1, 2, 3, 12, 13, 14, 15], dtype=torch.int32, device="npu")
+        li[0, -4:] = -1
+
+    act = qsa_logical_to_physical(li, sids, slens, table, row_map=row_map)
+    torch.npu.synchronize()
+    ref = _ref_logical_to_physical(li, sids, slens, table, row_map=row_map)
+    assert torch.equal(act.cpu(), ref)
+
+    if M in (4, 17) and S == 2051:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            g_out = qsa_logical_to_physical(li, sids, slens, table, row_map=row_map)
+        for seed in (301, 402):
+            torch.manual_seed(seed)
+            li.copy_(torch.randint(-3, W + 50, (M, S), dtype=torch.int32, device="npu"))
+            slens.copy_(torch.randint(0, W + 50, (B,), dtype=torch.int32, device="npu"))
+            table.copy_(torch.randint(0, 100000, (R, W), dtype=torch.int32, device="npu"))
+            if row_map is not None:
+                row_map.copy_(torch.randperm(R, dtype=torch.int32, device="npu")[:B])
+            graph.replay()
+            torch.npu.synchronize()
+            ref2 = _ref_logical_to_physical(li, sids, slens, table, row_map=row_map)
+            assert torch.equal(g_out.cpu(), ref2)
+
+
+def test_qsa_capture_last_row_npu_matches_scatter_reduce():
+    # Verify the zero-CPU-fallback scatter_add_ + cumsum formula used in
+    # QwenSparseAttnBackend.capture_mtp_sparse_indices matches scatter_reduce_("amax").
+    cases = [
+        (5, [3, 0, 2, 0, 1], 6),
+        (4, [0, 0, 2, 1], 3),
+        (5, [2, 0, 3, 1, 0], 4),  # truncated num_rows
+        (1, [4], 4),
+    ]
+    for bs, lens, num_rows in cases:
+        row_to_req_cpu = torch.repeat_interleave(
+            torch.arange(bs, dtype=torch.long), torch.tensor(lens, dtype=torch.long)
+        )[:num_rows]
+        ref = torch.full((bs,), -1, dtype=torch.long)
+        rows = torch.arange(row_to_req_cpu.numel(), dtype=torch.long)
+        ref.scatter_reduce_(0, row_to_req_cpu, rows, "amax")
+
+        row_to_req = row_to_req_cpu.to("npu")
+        last_row = torch.full((bs,), -1, dtype=torch.long, device="npu")
+        counts = torch.zeros_like(last_row)
+        counts.scatter_add_(0, row_to_req, torch.ones_like(row_to_req))
+        ends = counts.cumsum(0) - 1
+        act = torch.where(counts > 0, ends, last_row)
+        torch.npu.synchronize()
+        assert torch.equal(act.cpu(), ref)

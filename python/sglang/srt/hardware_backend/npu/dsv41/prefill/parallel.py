@@ -145,7 +145,7 @@ def prepare_replay_dp(fb, runner):
     from sglang.srt.runtime_context import get_parallel
 
     if (
-        runner.token_to_kv_pool.request_window is not None
+        getattr(runner.token_to_kv_pool, "request_window", None) is not None
         and get_parallel().attn_dp_size > 1
         and fb.is_extend_in_batch
         and fb.global_num_tokens_cpu is not None

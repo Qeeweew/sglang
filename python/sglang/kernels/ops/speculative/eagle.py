@@ -95,13 +95,22 @@ def fill_accept_out_cache_loc_func(
         return
     if _is_npu:
         if size > 0:
-            flat_idx = accept_index.reshape(-1)[:size]
+            # Zero-sync compaction (avoids boolean indexing -> aclnnNonzero + stream sync).
+            flat_idx = accept_index.reshape(-1)[:size].to(torch.int64)
             valid = flat_idx > -1
-            selected = flat_idx[valid].to(torch.int64)
-            if selected.numel() > 0:
-                accept_out_cache_loc[: selected.numel()].copy_(
-                    out_cache_loc.index_select(0, selected).to(accept_out_cache_loc.dtype)
-                )
+            safe_idx = flat_idx.clamp(min=0)
+            vals = out_cache_loc.index_select(0, safe_idx).to(
+                accept_out_cache_loc.dtype
+            )
+            dst = torch.where(valid, valid.to(torch.int64).cumsum(0) - 1, size)
+            buf = torch.zeros(
+                (size + 1,),
+                dtype=accept_out_cache_loc.dtype,
+                device=accept_out_cache_loc.device,
+            )
+            buf[:size].copy_(accept_out_cache_loc[:size])
+            buf.scatter_(0, dst, vals)
+            accept_out_cache_loc[:size].copy_(buf[:size])
         return
     fill_accept_out_cache_loc[(size,)](
         accept_index,

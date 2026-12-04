@@ -145,3 +145,44 @@ def qsa_sparse_attention(
     ws = _get_workspace(q_c.device, "qsa_sparse_attn", 64 * ws_per_core + split_bytes)
     _native_lib().qwen4_qsa_sparse_attn(q_c, k_c, v_c, slots, out, ws, scale)
     return out
+
+
+def _as_i32_contig(t: torch.Tensor) -> torch.Tensor:
+    if t.dtype == torch.int32 and t.is_contiguous():
+        return t
+    return t.to(torch.int32).contiguous()
+
+
+def qsa_fp4_fake_quant_kv(x: torch.Tensor) -> torch.Tensor:
+    """Bare Ascend C AIV E4M3FN-block16 + E2M1 FP4 fake quant for compressed KV (Graph-safe)."""
+    if x.ndim == 0 or x.shape[-1] == 0 or x.shape[-1] % 16 != 0:
+        raise ValueError(
+            f"qsa_fp4_fake_quant_kv requires last dim divisible by 16, got shape {tuple(x.shape)}"
+        )
+    x_c = x.contiguous()
+    out = torch.empty_like(x_c)
+    if x_c.numel() == 0:
+        return out
+    d = int(x_c.shape[-1])
+    _native_lib().qwen4_qsa_fp4_fake_quant_kv(x_c.view(-1, d), out.view(-1, d))
+    return out
+
+
+def qsa_logical_to_physical(
+    logical_indices: torch.Tensor,
+    sequence_ids: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    table: torch.Tensor,
+    row_map: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Bare Ascend C AIV logical-to-physical KV slot lookup (Graph-safe)."""
+    li = _as_i32_contig(logical_indices)
+    sids = _as_i32_contig(sequence_ids)
+    slens = _as_i32_contig(sequence_lengths)
+    rmap = _as_i32_contig(row_map) if row_map is not None else None
+    tbl = _as_i32_contig(table)
+    out = torch.empty_like(li)
+    if li.numel() == 0:
+        return out
+    _native_lib().qwen4_qsa_logical_to_physical(li, sids, slens, rmap, tbl, out)
+    return out
