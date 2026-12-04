@@ -36,9 +36,11 @@ _ALL_BF16_EXCLUDES = _MIXED_EXCLUDES + [  # amd/Qwen3.5-397B-A17B-MXFP4
 
 
 class _FakeQuantConfig:
-    def __init__(self, name, exclude_layers):
+    def __init__(self, name, exclude_layers=(), quant_description=None):
         self._name = name
         self.exclude_layers = list(exclude_layers)
+        if quant_description is not None:
+            self.quant_description = dict(quant_description)
 
     def get_name(self):
         return self._name
