@@ -22,6 +22,9 @@ TODO: move dsv4 MHC into the same abstraction
 
 from __future__ import annotations
 
+from sglang.srt.hardware_backend.npu.dsv41 import mhc as _dsv41_mhc
+
+
 from functools import partial
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
@@ -296,6 +299,7 @@ def mega_moe_input_of(
     return partial(mega_moe_input_target, mlp, forward_batch=forward_batch)
 
 
+@_dsv41_mhc.adapt_boundary
 def make_boundary(
     norm: RMSNorm,
     *,
@@ -722,6 +726,7 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
     )
 
 
+@_dsv41_mhc.adapt_post_fusion
 def _post_fusion(
     hc: HcSubLayer,
     y: torch.Tensor,

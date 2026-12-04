@@ -1239,7 +1239,14 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 ),
                 kv_layout=self.kv_layout,
             )
-            self.request_window_memory = RequestWindowMemory(
+            window_memory_cls = RequestWindowMemory
+            if getattr(self, "_dsv41_910b", False):
+                from sglang.srt.hardware_backend.npu.dsv41.attention.request_window import (
+                    BF16RequestWindowMemory,
+                )
+
+                window_memory_cls = BF16RequestWindowMemory
+            self.request_window_memory = window_memory_cls(
                 window_spec,
                 dtype=dtype,
                 device=device,
