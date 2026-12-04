@@ -325,10 +325,15 @@ class mem_cache:
         value: torch.Tensor,
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
-        slot_mapping: torch.Tensor,
+        slot_mapping: Optional[torch.Tensor] = None,
+        *,
+        slot_indices: Optional[torch.Tensor] = None,
     ) -> None:
+        slots = slot_indices if slot_indices is not None else slot_mapping
+        if slots is None:
+            raise ValueError("reshape_and_cache requires slot_mapping or slot_indices")
         torch_npu._npu_reshape_and_cache(
-            key, value, key_cache, value_cache, slot_mapping
+            key, value, key_cache, value_cache, slots
         )
 
     @staticmethod

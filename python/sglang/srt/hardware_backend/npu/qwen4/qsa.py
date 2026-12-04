@@ -7,7 +7,7 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
-# Per-(device_idx, key) reusable tiny L2-hot workspaces (~1-2 MiB), Graph-safe.
+# Per-(device_idx, key) reusable L2-hot workspaces (~2-5 MiB), Graph-safe.
 _WORKSPACES: Dict[Tuple[int, str], torch.Tensor] = {}
 
 
@@ -17,6 +17,10 @@ def _native_lib():
     )
 
     return load_library()
+
+
+def _align_up(nbytes: int, align: int) -> int:
+    return ((nbytes + align - 1) // align) * align
 
 
 def _odd_16k(nbytes: int) -> int:
@@ -31,8 +35,8 @@ def _get_workspace(device: torch.device, tag: str, min_bytes: int) -> torch.Tens
     key = (int(dev_idx), tag)
     buf = _WORKSPACES.get(key)
     if buf is None or buf.numel() < min_bytes:
-        # Allocate generous power-of-2 / 2 MiB minimum so Graph capture never reallocates
-        alloc_bytes = max(min_bytes, 2 * 1024 * 1024)
+        # Allocate generous 4 MiB minimum so Graph capture never reallocates
+        alloc_bytes = max(min_bytes, 4 * 1024 * 1024)
         buf = torch.empty((alloc_bytes,), dtype=torch.uint8, device=device)
         _WORKSPACES[key] = buf
     return buf
@@ -75,7 +79,7 @@ def qsa_mqa_packed(
     out = torch.empty((m, n), dtype=torch.float32, device=q_c.device)
     if m == 0 or n == 0:
         return out
-    q_tile = 4 if h_q <= 4 else (2 if h_q <= 8 else 1)
+    q_tile = 16 if h_q <= 4 else (8 if h_q <= 8 else 4)
     m_rows = ((q_tile * h_q + 15) // 16) * 16
     ws_bytes = 64 * _odd_16k(2 * m_rows * 128 * 4)
     ws = _get_workspace(q_c.device, "qsa_mqa", ws_bytes)
@@ -118,7 +122,7 @@ def qsa_sparse_attention(
     token_slots: torch.Tensor,
     softmax_scale: Optional[float] = None,
 ) -> torch.Tensor:
-    """Bare Ascend C 1C2V Flash-Sparse online-softmax GQA (zero [M,S,D] HBM, Graph-safe)."""
+    """Bare Ascend C 1C2V Flash-Sparse online-softmax GQA with Split-S (Graph-safe)."""
     q_c = q.contiguous()
     k_c = k_cache.contiguous()
     v_c = v_cache.contiguous()
@@ -131,7 +135,13 @@ def qsa_sparse_attention(
         return out
     g = h_q // h_kv
     m_rows = ((g + 15) // 16) * 16
-    ws_per_core = _odd_16k(m_rows * 64 * 4 + 512 + m_rows * 64 * 2 + 512 + m_rows * d * 4)
-    ws = _get_workspace(q_c.device, "qsa_sparse_attn", 64 * ws_per_core)
+    tile_s = 128 if d <= 256 else 64
+    ws_probs_off = _align_up(m_rows * tile_s * 4, 512)
+    ws_pv_off = _align_up(ws_probs_off + m_rows * tile_s * 2, 512)
+    ws_per_core = _odd_16k(ws_pv_off + m_rows * d * 4)
+    # Upper bound covering up to 64 AIC cores plus Split-S partial (O_part, m/l_part) buffers.
+    # Split-S only activates when M * H_kv < cube_cores, so total_splits <= cube_cores <= 64.
+    split_bytes = 64 * (g * d * 4 + 32 * 4) + 1024
+    ws = _get_workspace(q_c.device, "qsa_sparse_attn", 64 * ws_per_core + split_bytes)
     _native_lib().qwen4_qsa_sparse_attn(q_c, k_c, v_c, slots, out, ws, scale)
     return out

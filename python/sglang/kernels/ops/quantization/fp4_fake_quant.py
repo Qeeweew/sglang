@@ -47,6 +47,23 @@ def fake_quant_fp4(x: torch.Tensor, block_size: int = FP4_BLOCK_SIZE) -> torch.T
     return deq.flatten(-2).to(x.dtype)
 
 
+def _round_e4m3fn_positive_fp32(scale: torch.Tensor) -> torch.Tensor:
+    """Bit-exact positive E4M3FN rounding in pure FP32 for ``scale in [2**-9, 448]``.
+
+    Avoids ``torch.float8_e4m3fn`` casts on backends without hardware FP8 support
+    (e.g. Ascend 910B). Uses IEEE round-to-nearest-even across both subnormal
+    (``[2**-9, 2**-6)``) and normal (``[2**-6, 448]``) E4M3FN ranges.
+    """
+    subnormal_min = 2.0**-6
+    bits = scale.contiguous().view(torch.int32)
+    exp = ((bits >> 23) & 0xFF) - 127
+    # Normal step = 2**(exp - 3); subnormal step = 2**-9
+    step_exp = (exp - 3 + 127).clamp(min=1)
+    normal_step = (step_exp << 23).view(torch.float32)
+    step = torch.where(scale < subnormal_min, torch.full_like(scale, 2.0**-9), normal_step)
+    return (torch.round(scale / step) * step).clamp(min=2.0**-9, max=FP8_MAX)
+
+
 def fake_quant_compressed_kv(x: torch.Tensor) -> torch.Tensor:
     """FP4 round-trip with one E4M3FN scale per 16 compressed-KV elements.
 
@@ -56,7 +73,10 @@ def fake_quant_compressed_kv(x: torch.Tensor) -> torch.Tensor:
     blocks = x.float().unflatten(-1, (-1, 16))
     amax = blocks.abs().amax(dim=-1, keepdim=True)
     scale = (amax * (1.0 / FP4_MAX)).clamp(min=2**-9, max=FP8_MAX)
-    scale = scale.to(torch.float8_e4m3fn).float()
+    if x.device.type == "npu":
+        scale = _round_e4m3fn_positive_fp32(scale)
+    else:
+        scale = scale.to(torch.float8_e4m3fn).float()
     scaled = (blocks / scale).clamp(-FP4_MAX, FP4_MAX)
     deq = round_fp4(scaled) * scale
     return deq.flatten(-2).to(x.dtype)

@@ -12,7 +12,8 @@ void qwen4_qsa_expand_blocks(const at::Tensor &block_indices, const at::Tensor &
     TORCH_CHECK_VALUE(block_indices.dim() == 2, "block_indices must be [M, block_topk]");
     const int64_t rows = block_indices.size(0);
     const int64_t block_topk = block_indices.size(1);
-    TORCH_CHECK_VALUE(compress_ratio >= 1 && token_topk >= 1, "invalid ratio/token_topk");
+    TORCH_CHECK_VALUE(compress_ratio >= 1 && token_topk >= 1 && block_topk >= 1,
+                      "invalid ratio/token_topk/block_topk");
     const int64_t final_topk = token_topk + compress_ratio - 1;
     check(query_positions, at::kInt, block_indices.device(), {rows});
     check(sequence_lengths, at::kInt, block_indices.device(), {rows});
@@ -54,10 +55,8 @@ void qwen4_qsa_mqa_packed(const at::Tensor &q, const at::Tensor &k, const at::Te
     check(workspace, at::kByte, q.device());
 
     const uint32_t cube_cores = u32(core_count(q.get_device(), true));
-    const uint32_t q_tile = (Hq <= 4) ? 4 : (Hq <= 8 ? 2 : 1);
-    const uint32_t m_rows = qwen4_qsa::align_up(u32(q_tile * Hq), 16);
     const uint64_t needed_ws =
-        uint64_t(cube_cores) * uint64_t(qwen4_qsa::odd_16k_stride(2 * m_rows * 128 * 4));
+        uint64_t(cube_cores) * uint64_t(qwen4_qsa::mqa_packed_ws_core_bytes(u32(Hq)));
     TORCH_CHECK_VALUE(uint64_t(workspace.numel()) >= needed_ws,
                       "qsa_mqa_packed workspace too small: need ", needed_ws, " bytes");
     disjoint({out, workspace}, {q, k2d, row_starts, row_ends});
@@ -103,9 +102,8 @@ void qwen4_qsa_mqa_paged(const at::Tensor &q, const at::Tensor &k_cache,
     check(workspace, at::kByte, q.device());
 
     const uint32_t cube_cores = u32(core_count(q.get_device(), true));
-    const uint32_t m_rows = qwen4_qsa::align_up(u32(Hq), 16);
     const uint64_t needed_ws =
-        uint64_t(cube_cores) * uint64_t(qwen4_qsa::odd_16k_stride(2 * m_rows * 128 * 4));
+        uint64_t(cube_cores) * uint64_t(qwen4_qsa::mqa_paged_ws_core_bytes(u32(Hq)));
     TORCH_CHECK_VALUE(uint64_t(workspace.numel()) >= needed_ws,
                       "qsa_mqa_paged workspace too small: need ", needed_ws, " bytes");
     disjoint({out, workspace}, {q, k_flat, page_table, context_lens});
@@ -155,12 +153,9 @@ void qwen4_qsa_sparse_attn(const at::Tensor &q, const at::Tensor &k_cache,
     check(workspace, at::kByte, q.device());
 
     const uint32_t cube_cores = u32(core_count(q.get_device(), true));
-    const uint32_t m_rows = qwen4_qsa::align_up(u32(G), 16);
-    const uint32_t ws_scores = m_rows * 64 * 4;
-    const uint32_t ws_probs_off = qwen4_qsa::align_up(ws_scores, 512);
-    const uint32_t ws_pv_off = qwen4_qsa::align_up(ws_probs_off + m_rows * 64 * 2, 512);
+    const uint32_t vector_cores = u32(core_count(q.get_device(), false));
     const uint64_t needed_ws =
-        uint64_t(cube_cores) * uint64_t(qwen4_qsa::odd_16k_stride(ws_pv_off + m_rows * u32(D) * 4));
+        qwen4_qsa::sparse_needed_ws_bytes(cube_cores, M, H_kv, S, u32(G), u32(D));
     TORCH_CHECK_VALUE(uint64_t(workspace.numel()) >= needed_ws,
                       "qsa_sparse_attn workspace too small: need ", needed_ws, " bytes");
     disjoint({out, workspace}, {q, k_cache, v_cache, token_slots});
@@ -176,9 +171,9 @@ void qwen4_qsa_sparse_attn(const at::Tensor &q, const at::Tensor &k_cache,
     track(out, stream);
     track(workspace, stream);
 
-    qwen4_qsa_sparse_attn_launch(stream.stream(), cube_cores, ptr(q), ptr(k_cache), ptr(v_cache),
-                                 ptr(token_slots), ptr(out), ptr(workspace), M, H_kv, S, u32(G),
-                                 u32(D), f32(softmax_scale));
+    qwen4_qsa_sparse_attn_launch(stream.stream(), cube_cores, vector_cores, ptr(q), ptr(k_cache),
+                                 ptr(v_cache), ptr(token_slots), ptr(out), ptr(workspace), M, H_kv,
+                                 S, u32(G), u32(D), f32(softmax_scale));
 }
 
 } // namespace

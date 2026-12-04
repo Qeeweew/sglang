@@ -307,6 +307,30 @@ def gather_qsa_compressed_keys(
     output = compressed.new_empty((total_blocks, heads, dim))
     if total_blocks == 0:
         return output
+    if compressed.device.type == "npu":
+        device = compressed.device
+        counts = (cu_blocks[1:] - cu_blocks[:-1]).to(torch.int64)
+        bs = counts.shape[0]
+        row_ids = torch.arange(total_blocks, device=device, dtype=torch.int64)
+        seq_ids = torch.repeat_interleave(
+            torch.arange(bs, device=device, dtype=torch.int64), counts
+        )
+        # Guard against total_blocks != sum(counts)
+        if seq_ids.shape[0] > total_blocks:
+            seq_ids = seq_ids[:total_blocks]
+        elif seq_ids.shape[0] < total_blocks:
+            pad = torch.zeros(
+                total_blocks - seq_ids.shape[0], device=device, dtype=torch.int64
+            )
+            seq_ids = torch.cat([seq_ids, pad], dim=0)
+        local_blk = row_ids - cu_blocks[seq_ids].to(torch.int64)
+        cols = (local_blk * compress_ratio).clamp(0, token_slot_table.shape[1] - 1)
+        flat_idx = seq_ids * token_slot_table.shape[1] + cols
+        first_slots = token_slot_table.reshape(-1).index_select(0, flat_idx).to(
+            torch.int64
+        )
+        comp_slots = (first_slots // compress_ratio).clamp(0, compressed.shape[0] - 1)
+        return compressed.index_select(0, comp_slots)
     # Copy raw bytes: one kernel for every cache dtype (bf16 or FP8).
     row = heads * dim * compressed.element_size()
     assert compressed.is_contiguous() and row == triton.next_power_of_2(row)

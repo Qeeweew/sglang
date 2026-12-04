@@ -2040,7 +2040,7 @@ class HybridLinearAttnBackend(AttentionBackend):
     ):
         if dst is None or src is None or step_indices_raw.numel() == 0:
             return
-        if dst.is_cuda and src.is_cuda:
+        if dst.device.type == "cuda" and src.device.type == "cuda":
             fused_mamba_state_scatter_with_mask(
                 dst,
                 src,

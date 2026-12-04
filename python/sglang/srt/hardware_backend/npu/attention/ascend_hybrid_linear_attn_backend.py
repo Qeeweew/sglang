@@ -171,16 +171,24 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
                 "Ascend hybrid linear attention does not support ragged verify"
             )
         # out_graph passes seq_lens_cpu=None at capture; mirror the base guard.
-        if seq_lens_cpu is None:
-            num_padding = 0
-        else:
-            num_padding = torch.count_nonzero(
-                seq_lens_cpu == self.get_cuda_graph_seq_len_fill_value()
-            )
-        # Make sure forward metadata is correctly handled for padding reqs
-        req_pool_indices[bs - num_padding :] = 0
-        mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
-        mamba_indices[bs - num_padding :] = 0
+        if num_padding is None:
+            if seq_lens_cpu is None:
+                num_padding = 0
+            else:
+                num_padding = int(
+                    torch.count_nonzero(
+                        seq_lens_cpu == self.get_cuda_graph_seq_len_fill_value()
+                    ).item()
+                )
+        # Do NOT mutate req_pool_indices in place (shared with full/QSA attention!).
+        # Mask padded rows to -1 (pad slot) so live request 0's state is never overwritten.
+        safe_req_indices = req_pool_indices.clone()
+        if num_padding > 0:
+            safe_req_indices[bs - num_padding :] = 0
+        mamba_indices = self.req_to_token_pool.get_mamba_indices(safe_req_indices)
+        if num_padding > 0:
+            mamba_indices = mamba_indices.clone()
+            mamba_indices[bs - num_padding :] = -1
         self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
         track_buf = None
         if mamba_track_indices is not None:
@@ -349,6 +357,15 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 mamba_steps_to_track,
                 draft_token_num,
             )
+
+        # Keep Qwen4 PLE short-conv speculative cache in sync after MTP verify (P0-8).
+        self._update_ple_state_after_mtp_verify(
+            state_indices_tensor,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            src_indices_tensor,
+        )
 
         return
 

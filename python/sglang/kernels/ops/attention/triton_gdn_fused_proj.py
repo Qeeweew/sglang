@@ -291,19 +291,19 @@ def fused_qkvzba_split_reshape_cat_contiguous(
         b: [num_v_heads]
         a: [num_v_heads]
     """
-    if mixed_qkvz.device.type == "npu" and mixed_qkvz.dtype == torch.bfloat16:
-        from sglang.srt.hardware_backend.npu.qwen4.gdn import (
-            gdn_split_qkvzba as _native_gdn_split_qkvzba,
+    if mixed_qkvz.device.type == "npu":
+        # Zero-copy strided mixed_qkv view (native conv1d reads row stride directly);
+        # fast CANN slice for z, b, a (~12x faster than custom copy kernel at T=4096).
+        qkv_dim = num_heads_qk * head_qk * 2 + num_heads_v * head_v
+        mixed_qkv = mixed_qkvz[:, :qkv_dim]
+        z = (
+            mixed_qkvz[:, qkv_dim:]
+            .reshape(mixed_qkvz.shape[0], num_heads_v, head_v)
+            .contiguous()
         )
-
-        return _native_gdn_split_qkvzba(
-            mixed_qkvz,
-            mixed_ba,
-            num_heads_qk,
-            num_heads_v,
-            head_qk,
-            head_v,
-        )
+        b = mixed_ba[:, :num_heads_v].contiguous()
+        a = mixed_ba[:, num_heads_v:].contiguous()
+        return mixed_qkv, z, b, a
     batch, seq_len = mixed_qkvz.shape[0], 1
     qkv_dim_t = num_heads_qk * head_qk * 2 + num_heads_v * head_v
     mixed_qkv = torch.empty(

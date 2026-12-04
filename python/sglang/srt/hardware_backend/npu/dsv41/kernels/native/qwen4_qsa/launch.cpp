@@ -13,12 +13,11 @@ native_jit::Kernel &expand_entry(uint32_t ratio, uint32_t token_topk, uint32_t b
                           std::to_string(token_topk) + "_" + std::to_string(block_topk) + "_" +
                           std::to_string(workers);
         std::vector<std::string> flags{"--cce-auto-sync=off",
-                                       "-DQWEN4_QSA_EXPAND=1",
                                        "-DQWEN4_QSA_RATIO=" + std::to_string(ratio),
                                        "-DQWEN4_QSA_TOKEN_TOPK=" + std::to_string(token_topk),
                                        "-DQWEN4_QSA_BLOCK_TOPK=" + std::to_string(block_topk),
                                        "-DQWEN4_QSA_WORKERS=" + std::to_string(workers)};
-        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/qwen4_qsa.asc",
+        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/expand_blocks.asc",
                                                     std::move(flags), workers);
     });
 }
@@ -30,11 +29,10 @@ native_jit::Kernel &mqa_packed_entry(uint32_t Hq, uint32_t D, uint32_t cube_core
         std::string tag = "qwen4_qsa_mqa_packed_" + std::to_string(Hq) + "_" + std::to_string(D) +
                           "_" + std::to_string(cube_cores);
         std::vector<std::string> flags{"--cce-auto-sync=off",
-                                       "-DQWEN4_QSA_MQA_PACKED=1",
                                        "-DQWEN4_QSA_HQ=" + std::to_string(Hq),
                                        "-DQWEN4_QSA_D=" + std::to_string(D),
                                        "-DQWEN4_QSA_WORKERS=" + std::to_string(cube_cores)};
-        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/qwen4_qsa.asc",
+        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/mqa_packed.asc",
                                                     std::move(flags), cube_cores);
     });
 }
@@ -47,12 +45,11 @@ native_jit::Kernel &mqa_paged_entry(uint32_t Hq, uint32_t D, uint32_t page_size,
         std::string tag = "qwen4_qsa_mqa_paged_" + std::to_string(Hq) + "_" + std::to_string(D) +
                           "_" + std::to_string(page_size) + "_" + std::to_string(cube_cores);
         std::vector<std::string> flags{"--cce-auto-sync=off",
-                                       "-DQWEN4_QSA_MQA_PAGED=1",
                                        "-DQWEN4_QSA_HQ=" + std::to_string(Hq),
                                        "-DQWEN4_QSA_D=" + std::to_string(D),
                                        "-DQWEN4_QSA_PAGE_SIZE=" + std::to_string(page_size),
                                        "-DQWEN4_QSA_WORKERS=" + std::to_string(cube_cores)};
-        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/qwen4_qsa.asc",
+        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/mqa_paged.asc",
                                                     std::move(flags), cube_cores);
     });
 }
@@ -64,12 +61,26 @@ native_jit::Kernel &sparse_attn_entry(uint32_t G, uint32_t D, uint32_t cube_core
         std::string tag = "qwen4_qsa_sparse_attn_" + std::to_string(G) + "_" + std::to_string(D) +
                           "_" + std::to_string(cube_cores);
         std::vector<std::string> flags{"--cce-auto-sync=off",
-                                       "-DQWEN4_QSA_SPARSE_ATTN=1",
                                        "-DQWEN4_QSA_G=" + std::to_string(G),
                                        "-DQWEN4_QSA_D=" + std::to_string(D),
                                        "-DQWEN4_QSA_WORKERS=" + std::to_string(cube_cores)};
-        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/qwen4_qsa.asc",
+        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/sparse_attn.asc",
                                                     std::move(flags), cube_cores);
+    });
+}
+
+native_jit::Kernel &sparse_attn_merge_entry(uint32_t G, uint32_t D, uint32_t vector_cores) {
+    static thread_local native_jit::ActualEntries<3> entries;
+    const native_jit::ActualEntries<3>::Key key{G, D, vector_cores};
+    return entries.get(key, [&] {
+        std::string tag = "qwen4_qsa_sparse_attn_merge_" + std::to_string(G) + "_" +
+                          std::to_string(D) + "_" + std::to_string(vector_cores);
+        std::vector<std::string> flags{"--cce-auto-sync=off",
+                                       "-DQWEN4_QSA_G=" + std::to_string(G),
+                                       "-DQWEN4_QSA_D=" + std::to_string(D),
+                                       "-DQWEN4_QSA_WORKERS=" + std::to_string(vector_cores)};
+        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/sparse_attn_merge.asc",
+                                                    std::move(flags), vector_cores);
     });
 }
 } // namespace
@@ -86,12 +97,12 @@ extern "C" void qwen4_qsa_mqa_packed_launch(void *stream, uint32_t cube_cores, u
                                             uint8_t *k, uint8_t *row_starts, uint8_t *row_ends,
                                             uint8_t *out, uint8_t *ws, int64_t M, int64_t N,
                                             uint32_t Hq, uint32_t D, float inv_sqrt_d) {
-    const uint32_t q_tile = (Hq <= 4) ? 4 : (Hq <= 8 ? 2 : 1);
-    const uint64_t q_tiles = (uint64_t(M) + q_tile - 1) / q_tile;
-    const uint64_t k_tiles = (uint64_t(N) + 127) / 128;
+    const uint32_t q_tile = qwen4_qsa::mqa_packed_q_tile(Hq);
+    const int64_t q_tiles = (M + int64_t(q_tile) - 1) / int64_t(q_tile);
+    const int64_t eff_strips = qwen4_qsa::mqa_packed_eff_strips(M, N, q_tile, cube_cores);
     mqa_packed_entry(Hq, D, cube_cores)
-        .launch_persistent(stream, q_tiles * k_tiles, q, k, row_starts, row_ends, out, ws, M, N,
-                           inv_sqrt_d);
+        .launch_persistent(stream, uint64_t(q_tiles * eff_strips), q, k, row_starts, row_ends, out,
+                           ws, M, N, inv_sqrt_d);
 }
 
 extern "C" void qwen4_qsa_mqa_paged_launch(void *stream, uint32_t cube_cores, uint8_t *q,
@@ -100,18 +111,29 @@ extern "C" void qwen4_qsa_mqa_paged_launch(void *stream, uint32_t cube_cores, ui
                                            int64_t M, int64_t max_pages, int64_t max_model_len,
                                            int64_t total_slots, uint32_t Hq, uint32_t D,
                                            uint32_t page_size, float inv_sqrt_d) {
-    const uint64_t k_tiles = (uint64_t(max_model_len) + 127) / 128;
+    // Launch all cube_cores so small-M row partitioning (M < cube_cores) covers every core lane.
+    const uint64_t task_blocks = std::max<uint64_t>(uint64_t(M), uint64_t(cube_cores));
     mqa_paged_entry(Hq, D, page_size, cube_cores)
-        .launch_persistent(stream, uint64_t(M) * k_tiles, q, k_cache, page_table, context_lens, out,
-                           ws, M, max_pages, max_model_len, total_slots, inv_sqrt_d);
+        .launch_persistent(stream, task_blocks, q, k_cache, page_table, context_lens, out, ws, M,
+                           max_pages, max_model_len, total_slots, inv_sqrt_d);
 }
 
-extern "C" void qwen4_qsa_sparse_attn_launch(void *stream, uint32_t cube_cores, uint8_t *q,
-                                             uint8_t *k_cache, uint8_t *v_cache,
-                                             uint8_t *token_slots, uint8_t *out, uint8_t *ws,
-                                             int64_t M, int64_t H_kv, int64_t S, uint32_t G,
-                                             uint32_t D, float softmax_scale) {
+extern "C" void qwen4_qsa_sparse_attn_launch(void *stream, uint32_t cube_cores,
+                                             uint32_t vector_cores, uint8_t *q, uint8_t *k_cache,
+                                             uint8_t *v_cache, uint8_t *token_slots, uint8_t *out,
+                                             uint8_t *ws, int64_t M, int64_t H_kv, int64_t S,
+                                             uint32_t G, uint32_t D, float softmax_scale) {
+    const uint32_t tile_s = qwen4_qsa::sparse_tile_s(D);
+    const uint32_t num_splits = qwen4_qsa::choose_sparse_splits(M, H_kv, S, cube_cores, tile_s);
+    const uint64_t total_tasks = uint64_t(M) * uint64_t(H_kv) * uint64_t(num_splits);
     sparse_attn_entry(G, D, cube_cores)
-        .launch_persistent(stream, uint64_t(M) * uint64_t(H_kv), q, k_cache, v_cache, token_slots,
-                           out, ws, M, H_kv, S, softmax_scale);
+        .launch_persistent(stream, total_tasks, q, k_cache, v_cache, token_slots, out, ws, M, H_kv,
+                           S, int64_t(num_splits), softmax_scale);
+    if (num_splits > 1u) {
+        const uint64_t o_off = qwen4_qsa::sparse_split_o_offset(cube_cores, G, D);
+        const uint64_t ml_off = qwen4_qsa::sparse_split_ml_offset(cube_cores, G, D, total_tasks);
+        sparse_attn_merge_entry(G, D, vector_cores)
+            .launch_persistent(stream, uint64_t(M) * uint64_t(H_kv) * uint64_t(G), ws + o_off,
+                               ws + ml_off, out, M, H_kv, int64_t(num_splits));
+    }
 }

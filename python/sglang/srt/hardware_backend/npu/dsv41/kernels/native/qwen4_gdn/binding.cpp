@@ -5,69 +5,28 @@
 namespace native_host {
 namespace {
 
-void qwen4_gdn_split_qkvzba(const at::Tensor &mixed_qkvz, const at::Tensor &mixed_ba,
-                            const at::Tensor &mixed_qkv, const at::Tensor &z, const at::Tensor &b,
-                            const at::Tensor &a) {
-    check(mixed_qkvz, at::kBFloat16, mixed_qkvz.device());
-    check(mixed_ba, at::kBFloat16, mixed_qkvz.device());
-    TORCH_CHECK_VALUE(mixed_qkvz.dim() == 2 && mixed_ba.dim() == 2,
-                      "mixed_qkvz and mixed_ba must be 2D");
-    const int64_t rows = mixed_qkvz.size(0);
-    TORCH_CHECK_VALUE(mixed_ba.size(0) == rows && (mixed_ba.size(1) % 2) == 0,
-                      "mixed_ba must be [T, 2*HV]");
-    const int64_t hv = mixed_ba.size(1) / 2;
-    const int64_t qkv_dim = mixed_qkv.size(1);
-    const int64_t z_dim = mixed_qkvz.size(1) - qkv_dim;
-    TORCH_CHECK_VALUE(z_dim > 0 && z.numel() == rows * z_dim, "invalid qkv/z dimensions");
-    check(mixed_qkv, at::kBFloat16, mixed_qkvz.device(), {rows, qkv_dim});
-    check(z, at::kBFloat16, mixed_qkvz.device());
-    check(b, at::kBFloat16, mixed_qkvz.device(), {rows, hv});
-    check(a, at::kBFloat16, mixed_qkvz.device(), {rows, hv});
-    disjoint({mixed_qkv, z, b, a}, {mixed_qkvz, mixed_ba});
-    if (rows == 0)
-        return;
-
-    const uint32_t blocks = u32(core_count(mixed_qkvz.get_device()));
-    c10_npu::NPUGuard guard(mixed_qkvz.device());
-    auto stream = c10_npu::getCurrentNPUStream(mixed_qkvz.get_device());
-    track(mixed_qkvz, stream);
-    track(mixed_ba, stream);
-    track(mixed_qkv, stream);
-    track(z, stream);
-    track(b, stream);
-    track(a, stream);
-
-    qwen4_gdn_split_qkvzba_launch(stream.stream(), blocks, ptr(mixed_qkvz), ptr(mixed_ba),
-                                  ptr(mixed_qkv), ptr(z), ptr(b), ptr(a), rows, u32(qkv_dim),
-                                  u32(z_dim), u32(hv));
-}
+uint64_t align_up_u64(uint64_t n, uint64_t a) { return ((n + a - 1u) / a) * a; }
 
 void qwen4_gdn_gated_rmsnorm(const at::Tensor &x, const at::Tensor &weight,
-                             const c10::optional<at::Tensor> &z_opt, const at::Tensor &out,
+                             const c10::optional<at::Tensor> &z, const at::Tensor &out,
                              int64_t group_size, int64_t act_mode, bool norm_before_gate,
                              double eps) {
     check(x, at::kBFloat16, x.device());
-    TORCH_CHECK_VALUE(x.dim() == 2, "x must be [M, H]");
+    TORCH_CHECK_VALUE(x.dim() == 2, "x must be 2D [M, H]");
     const int64_t rows = x.size(0);
     const int64_t H = x.size(1);
-    const int64_t G = (group_size > 0) ? group_size : H;
-    TORCH_CHECK_VALUE((H % G) == 0 && (G % 64) == 0 && G <= 256,
-                      "qwen4_gdn_gated_rmsnorm requires G in {64,128,192,256} dividing H");
+    TORCH_CHECK_VALUE(H > 0 && group_size > 0 && (H % group_size) == 0 &&
+                          (group_size % 64) == 0 && group_size <= 512,
+                      "group_size must be a multiple of 64 (<=512) dividing H");
     check(weight, at::kBFloat16, x.device());
-    TORCH_CHECK_VALUE(weight.dim() == 1 && (weight.size(0) == G || weight.size(0) == H),
-                      "weight must be [G] or [H]");
-    const uint32_t w_shared = (weight.size(0) == G) ? 1u : 0u;
-    check(out, at::kBFloat16, x.device(), {rows, H});
-
-    uint8_t *z_ptr = ptr(x);
-    if (act_mode > 0) {
-        TORCH_CHECK_VALUE(z_opt.has_value(), "z required when act_mode > 0");
-        check(*z_opt, at::kBFloat16, x.device(), {rows, H});
-        z_ptr = ptr(*z_opt);
-        disjoint({out}, {x, weight, *z_opt});
-    } else {
-        disjoint({out}, {x, weight});
+    TORCH_CHECK_VALUE(weight.dim() == 1 && (weight.size(0) == H || weight.size(0) == group_size),
+                      "weight must be [H] or [group_size]");
+    const uint32_t w_shared = (weight.size(0) == group_size && H != group_size) ? 1u : 0u;
+    if (z.has_value()) {
+        check(*z, at::kBFloat16, x.device(), {rows, H});
     }
+    check(out, at::kBFloat16, x.device(), {rows, H});
+    disjoint({out}, {x, weight});
     if (rows == 0)
         return;
 
@@ -76,388 +35,341 @@ void qwen4_gdn_gated_rmsnorm(const at::Tensor &x, const at::Tensor &weight,
     auto stream = c10_npu::getCurrentNPUStream(x.get_device());
     track(x, stream);
     track(weight, stream);
-    if (z_opt.has_value())
-        track(*z_opt, stream);
+    if (z.has_value())
+        track(*z, stream);
     track(out, stream);
 
-    qwen4_gdn_gated_rmsnorm_launch(stream.stream(), blocks, ptr(x), ptr(weight), z_ptr, ptr(out),
-                                   rows, u32(H), u32(G), w_shared, u32(act_mode),
-                                   norm_before_gate ? 1u : 0u, f32(eps));
-}
-
-void qwen4_gdn_fused_gating(const at::Tensor &A_log, const at::Tensor &a, const at::Tensor &b,
-                            const at::Tensor &dt_bias, const at::Tensor &g_out,
-                            const at::Tensor &beta_out, bool apply_sigmoid) {
-    check(A_log, at::kFloat, A_log.device());
-    TORCH_CHECK_VALUE(A_log.dim() == 1, "A_log must be [HV]");
-    const int64_t hv = A_log.size(0);
-    TORCH_CHECK_VALUE(a.dim() == 2 && b.dim() == 2 && a.sizes() == b.sizes() && a.size(1) == hv,
-                      "a and b must be [T, HV]");
-    TORCH_CHECK_VALUE(a.scalar_type() == b.scalar_type() &&
-                          (a.scalar_type() == at::kBFloat16 || a.scalar_type() == at::kFloat),
-                      "a and b must be BF16 or FP32");
-    check(a, a.scalar_type(), A_log.device());
-    check(b, b.scalar_type(), A_log.device());
-    TORCH_CHECK_VALUE(dt_bias.dim() == 1 && dt_bias.size(0) == hv &&
-                          (dt_bias.scalar_type() == at::kBFloat16 ||
-                           dt_bias.scalar_type() == at::kFloat),
-                      "dt_bias must be [HV] BF16 or FP32");
-    check(dt_bias, dt_bias.scalar_type(), A_log.device());
-    const int64_t rows = a.size(0);
-    check(g_out, at::kFloat, A_log.device(), {rows, hv});
-    check(beta_out, at::kFloat, A_log.device(), {rows, hv});
-    disjoint({g_out, beta_out}, {A_log, a, b, dt_bias});
-    if (rows == 0)
-        return;
-
-    const uint32_t blocks = u32(core_count(A_log.get_device()));
-    c10_npu::NPUGuard guard(A_log.device());
-    auto stream = c10_npu::getCurrentNPUStream(A_log.get_device());
-    track(A_log, stream);
-    track(a, stream);
-    track(b, stream);
-    track(dt_bias, stream);
-    track(g_out, stream);
-    track(beta_out, stream);
-
-    qwen4_gdn_fused_gating_launch(
-        stream.stream(), blocks, ptr(A_log), ptr(a), ptr(b), ptr(dt_bias), ptr(g_out),
-        ptr(beta_out), rows, u32(hv), apply_sigmoid ? 1u : 0u,
-        dt_bias.scalar_type() == at::kBFloat16 ? 1u : 0u,
-        a.scalar_type() == at::kBFloat16 ? 1u : 0u);
+    qwen4_gdn_gated_rmsnorm_launch(
+        stream.stream(), blocks, ptr(x), ptr(weight), z.has_value() ? ptr(*z) : nullptr, ptr(out),
+        rows, u32(H), u32(group_size), w_shared, z.has_value() ? u32(act_mode) : 0u,
+        norm_before_gate ? 1u : 0u, f32(eps));
 }
 
 void qwen4_gdn_causal_conv1d(const at::Tensor &x, const at::Tensor &weight_t,
-                             const c10::optional<at::Tensor> &bias_opt,
-                             const at::Tensor &conv_states,
-                             const c10::optional<at::Tensor> &query_start_loc_opt,
+                             const c10::optional<at::Tensor> &bias, const at::Tensor &conv_states,
+                             const c10::optional<at::Tensor> &query_start_loc,
                              const at::Tensor &cache_indices,
-                             const c10::optional<at::Tensor> &has_initial_state_opt,
+                             const c10::optional<at::Tensor> &has_initial_state,
                              const at::Tensor &out, int64_t activation_mode, int64_t pad_slot_id,
                              int64_t run_mode) {
-    check(x, at::kBFloat16, x.device());
-    TORCH_CHECK_VALUE(x.dim() == 2, "x must be [T, C]");
-    const int64_t t_total = x.size(0);
+    // Allow zero-copy strided x[:, :C] (row-major with stride(1) == 1 and stride(0) >= C)!
+    TORCH_CHECK_VALUE(x.device().is_privateuseone() && x.scalar_type() == at::kBFloat16 &&
+                          x.dim() == 2 && x.stride(1) == 1 && x.stride(0) >= x.size(1),
+                      "x must be 2D row-major BF16 NPU tensor [T, C] (contiguous or strided)");
+    const int64_t total_tokens = x.size(0);
     const int64_t C = x.size(1);
+    const int64_t x_row_stride = x.stride(0);
     check(weight_t, at::kBFloat16, x.device());
-    TORCH_CHECK_VALUE(weight_t.dim() == 2 && weight_t.size(1) == C, "weight_t must be [K, C]");
+    TORCH_CHECK_VALUE(weight_t.dim() == 2 && weight_t.size(1) == C && weight_t.size(0) >= 1 &&
+                          weight_t.size(0) <= 8,
+                      "weight_t must be [K, C] with 1 <= K <= 8");
     const int64_t K = weight_t.size(0);
-    TORCH_CHECK_VALUE(K >= 1 && K <= 8, "causal_conv1d supports 1 <= K <= 8");
+    if (bias.has_value())
+        check(*bias, at::kBFloat16, x.device(), {C});
     check(conv_states, at::kBFloat16, x.device());
     TORCH_CHECK_VALUE(conv_states.dim() == 3 && conv_states.size(2) == C,
                       "conv_states must be [pool, state_w, C]");
     const int64_t state_w = conv_states.size(1);
-    TORCH_CHECK_VALUE(state_w >= K - 1 && state_w <= 16, "invalid conv_states width");
     check(cache_indices, at::kInt, x.device());
     TORCH_CHECK_VALUE(cache_indices.dim() == 1, "cache_indices must be [B]");
     const int64_t bs = cache_indices.size(0);
-    check(out, at::kBFloat16, x.device(), {t_total, C});
-    disjoint({out}, {x, weight_t, conv_states, cache_indices});
-
-    uint8_t *bias_ptr = ptr(weight_t);
-    uint32_t has_bias = 0u;
-    if (bias_opt.has_value()) {
-        check(*bias_opt, at::kBFloat16, x.device(), {C});
-        bias_ptr = ptr(*bias_opt);
-        has_bias = 1u;
-    }
+    check(out, at::kBFloat16, x.device(), {total_tokens, C});
+    disjoint({out, conv_states}, {weight_t, cache_indices});
+    if (bs == 0 || total_tokens == 0)
+        return;
 
     int64_t tokens_per_seq = 1;
-    uint8_t *qsl_ptr = ptr(cache_indices);
-    if (run_mode == 1) {
-        TORCH_CHECK_VALUE(bs == 0 || (t_total % bs) == 0,
-                          "run_mode=1 requires T divisible by B");
-        tokens_per_seq = (bs > 0) ? (t_total / bs) : 0;
-        TORCH_CHECK_VALUE(tokens_per_seq <= 16, "run_mode=1 supports tokens_per_seq <= 16");
+    if (run_mode == 0) {
+        TORCH_CHECK_VALUE(query_start_loc.has_value(),
+                          "query_start_loc required for prefill conv1d");
+        check(*query_start_loc, at::kInt, x.device(), {bs + 1});
+        // Split L across 40 AIVs only when has_initial_state is absent (100% race-free on state).
+        const int64_t c_tiles = (C + 127) / 128;
+        if (!has_initial_state.has_value() && total_tokens >= 256 && bs * c_tiles < 40) {
+            tokens_per_seq = std::min<int64_t>(8, std::max<int64_t>(1, total_tokens / 256));
+        }
     } else {
-        TORCH_CHECK_VALUE(query_start_loc_opt.has_value(),
-                          "run_mode=0 requires query_start_loc");
-        check(*query_start_loc_opt, at::kInt, x.device(), {bs + 1});
-        qsl_ptr = ptr(*query_start_loc_opt);
+        TORCH_CHECK_VALUE((total_tokens % bs) == 0,
+                          "decode/verify total_tokens must be a multiple of B");
+        tokens_per_seq = total_tokens / bs;
     }
-
-    uint8_t *init_ptr = ptr(cache_indices);
     int32_t has_init_flag = 0;
-    at::Tensor init_u8;
-    if (has_initial_state_opt.has_value()) {
-        init_u8 = has_initial_state_opt->to(at::kByte).contiguous();
-        check(init_u8, at::kByte, x.device(), {bs});
-        init_ptr = ptr(init_u8);
+    if (has_initial_state.has_value()) {
+        check(*has_initial_state, at::kBool, x.device(), {bs});
         has_init_flag = 1;
     }
-
-    if (bs == 0 || t_total == 0)
-        return;
 
     const uint32_t blocks = u32(core_count(x.get_device()));
     c10_npu::NPUGuard guard(x.device());
     auto stream = c10_npu::getCurrentNPUStream(x.get_device());
     track(x, stream);
     track(weight_t, stream);
-    if (bias_opt.has_value())
-        track(*bias_opt, stream);
+    if (bias.has_value())
+        track(*bias, stream);
     track(conv_states, stream);
-    if (query_start_loc_opt.has_value())
-        track(*query_start_loc_opt, stream);
+    if (query_start_loc.has_value())
+        track(*query_start_loc, stream);
     track(cache_indices, stream);
-    if (has_init_flag)
-        track(init_u8, stream);
+    if (has_initial_state.has_value())
+        track(*has_initial_state, stream);
     track(out, stream);
 
     qwen4_gdn_causal_conv1d_launch(
-        stream.stream(), blocks, ptr(x), ptr(weight_t), bias_ptr, ptr(conv_states), qsl_ptr,
-        ptr(cache_indices), init_ptr, ptr(out), bs, tokens_per_seq, state_w, int32_t(pad_slot_id),
-        has_init_flag, u32(C), u32(K), u32(activation_mode == 1 ? 1 : 0), has_bias,
-        u32(run_mode == 1 ? 1 : 0));
+        stream.stream(), blocks, ptr(x), ptr(weight_t), bias.has_value() ? ptr(*bias) : nullptr,
+        ptr(conv_states), query_start_loc.has_value() ? ptr(*query_start_loc) : nullptr,
+        ptr(cache_indices), has_initial_state.has_value() ? ptr(*has_initial_state) : nullptr,
+        ptr(out), bs, tokens_per_seq, x_row_stride, state_w, static_cast<int32_t>(pad_slot_id),
+        has_init_flag, u32(C), u32(K), u32(activation_mode), bias.has_value() ? 1u : 0u,
+        u32(run_mode));
 }
 
-void qwen4_gdn_l2norm(const at::Tensor &x, const at::Tensor &out, double eps) {
-    check(x, at::kBFloat16, x.device());
-    TORCH_CHECK_VALUE(x.dim() >= 2, "x must have at least 2 dims");
-    const int64_t D = x.size(-1);
-    const int64_t rows = x.numel() / D;
-    TORCH_CHECK_VALUE((D % 64) == 0 && D <= 256, "l2norm requires D in {64,128,192,256}");
-    check(out, at::kBFloat16, x.device());
-    TORCH_CHECK_VALUE(out.sizes() == x.sizes(), "out shape must match x");
-    disjoint({out}, {x});
-    if (rows == 0)
-        return;
-
-    const uint32_t blocks = u32(core_count(x.get_device()));
-    c10_npu::NPUGuard guard(x.device());
-    auto stream = c10_npu::getCurrentNPUStream(x.get_device());
-    track(x, stream);
-    track(out, stream);
-    qwen4_gdn_l2norm_launch(stream.stream(), blocks, ptr(x), ptr(out), rows, u32(D), f32(eps));
-}
-
-void qwen4_gdn_recurrent_verify(const at::Tensor &mix_qkv, const at::Tensor &g,
-                                const at::Tensor &beta_raw, const at::Tensor &ssm_states,
-                                const at::Tensor &cache_indices,
-                                const c10::optional<at::Tensor> &intermediate_state_opt,
-                                const at::Tensor &ssm_state_indices, const at::Tensor &out,
-                                int64_t nk, int64_t nv, double scale) {
-    check(mix_qkv, at::kBFloat16, mix_qkv.device());
-    TORCH_CHECK_VALUE(mix_qkv.dim() == 3, "mix_qkv must be [B, W, total_dim]");
-    const int64_t bs = mix_qkv.size(0);
-    const int64_t seq_w = mix_qkv.size(1);
-    TORCH_CHECK_VALUE(ssm_states.dim() == 4, "ssm_states must be [pool, nv, dv, dk]");
-    const int64_t dv = ssm_states.size(2);
-    const int64_t dk = ssm_states.size(3);
-    TORCH_CHECK_VALUE(dk == 128 && dv == 128 && (nv % nk) == 0,
-                      "qwen4_gdn_recurrent requires dk=dv=128 and nv divisible by nk");
-    TORCH_CHECK_VALUE(ssm_states.scalar_type() == at::kFloat ||
-                          ssm_states.scalar_type() == at::kBFloat16,
-                      "ssm_states must be FP32 or BF16");
-    TORCH_CHECK_VALUE(ssm_states.is_contiguous() || ssm_states.stride(1) == dv * dk,
-                      "ssm_states inner dims must be contiguous");
-    check(g, at::kFloat, mix_qkv.device(), {bs, seq_w, nv});
-    check(beta_raw, at::kBFloat16, mix_qkv.device(), {bs, seq_w, nv});
-    check(cache_indices, at::kInt, mix_qkv.device(), {bs});
-    check(ssm_state_indices, at::kInt, mix_qkv.device(), {bs, seq_w});
-    check(out, at::kBFloat16, mix_qkv.device(), {bs, seq_w, nv, dv});
-
-    const uint32_t state_bf16 = (ssm_states.scalar_type() == at::kBFloat16) ? 1u : 0u;
-    uint32_t write_inter = 0u;
-    uint8_t *inter_ptr = ptr(ssm_states);
-    if (intermediate_state_opt.has_value()) {
-        check(*intermediate_state_opt, ssm_states.scalar_type(), mix_qkv.device());
-        inter_ptr = ptr(*intermediate_state_opt);
-        write_inter = 1u;
-    }
-    if (bs == 0 || seq_w == 0)
-        return;
-
-    const uint32_t blocks = u32(core_count(mix_qkv.get_device()));
-    c10_npu::NPUGuard guard(mix_qkv.device());
-    auto stream = c10_npu::getCurrentNPUStream(mix_qkv.get_device());
-    track(mix_qkv, stream);
-    track(g, stream);
-    track(beta_raw, stream);
-    track(ssm_states, stream);
-    track(cache_indices, stream);
-    if (intermediate_state_opt.has_value())
-        track(*intermediate_state_opt, stream);
-    track(ssm_state_indices, stream);
-    track(out, stream);
-
-    qwen4_gdn_recurrent_launch(stream.stream(), blocks, ptr(mix_qkv), ptr(mix_qkv), ptr(mix_qkv),
-                               ptr(g), ptr(beta_raw), ptr(g), ptr(g), ptr(ssm_states),
-                               ptr(cache_indices), inter_ptr, ptr(ssm_state_indices), ptr(out), bs,
-                               seq_w, ssm_states.stride(0), f32(scale), u32(nk), u32(nv), u32(dk),
-                               u32(dv), state_bf16, 0u, write_inter, 1u, 0u);
-}
-
-void qwen4_gdn_recurrent_decode(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
-                                const at::Tensor &a, const at::Tensor &b, const at::Tensor &A_log,
-                                const at::Tensor &dt_bias, const at::Tensor &ssm_states,
-                                const at::Tensor &cache_indices, const at::Tensor &out,
-                                double scale, bool use_qk_l2norm) {
-    check(q, at::kBFloat16, q.device());
-    check(k, at::kBFloat16, q.device());
-    check(v, at::kBFloat16, q.device());
-    TORCH_CHECK_VALUE(q.dim() == 3 && k.sizes() == q.sizes() && v.dim() == 3,
-                      "q, k must be [B, HK, DK] and v [B, HV, DV]");
-    const int64_t bs = q.size(0);
-    const int64_t hk = q.size(1);
-    const int64_t dk = q.size(2);
-    const int64_t hv = v.size(1);
-    const int64_t dv = v.size(2);
-    TORCH_CHECK_VALUE(dk == 128 && dv == 128 && (hv % hk) == 0,
-                      "qwen4_gdn_recurrent_decode requires dk=dv=128 and hv divisible by hk");
-    check(a, at::kBFloat16, q.device(), {bs, hv});
-    check(b, at::kBFloat16, q.device(), {bs, hv});
-    check(A_log, at::kFloat, q.device(), {hv});
-    TORCH_CHECK_VALUE(dt_bias.dim() == 1 && dt_bias.size(0) == hv &&
-                          (dt_bias.scalar_type() == at::kBFloat16 ||
-                           dt_bias.scalar_type() == at::kFloat),
-                      "dt_bias must be [HV] BF16 or FP32");
-    check(dt_bias, dt_bias.scalar_type(), q.device());
-    TORCH_CHECK_VALUE(ssm_states.dim() == 4 && ssm_states.size(1) == hv &&
-                          ssm_states.size(2) == dv && ssm_states.size(3) == dk,
-                      "ssm_states must be [pool, HV, DV, DK]");
-    TORCH_CHECK_VALUE(ssm_states.scalar_type() == at::kFloat ||
-                          ssm_states.scalar_type() == at::kBFloat16,
-                      "ssm_states must be FP32 or BF16");
-    check(cache_indices, at::kInt, q.device(), {bs});
-    check(out, at::kBFloat16, q.device(), {bs, hv, dv});
+void qwen4_gdn_recurrent(const at::Tensor &q_or_mix, const c10::optional<at::Tensor> &k,
+                         const c10::optional<at::Tensor> &v, const at::Tensor &a,
+                         const at::Tensor &b, const at::Tensor &a_log, const at::Tensor &dt_bias,
+                         const at::Tensor &ssm_states, const at::Tensor &cache_indices,
+                         const c10::optional<at::Tensor> &intermediate_state,
+                         const c10::optional<at::Tensor> &inter_indices, const at::Tensor &out,
+                         int64_t hk, int64_t hv, int64_t dk, int64_t dv, double scale,
+                         bool use_qk_l2norm) {
+    const uint32_t packed_qkv = (!k.has_value() && !v.has_value()) ? 1u : 0u;
+    check(q_or_mix, at::kBFloat16, q_or_mix.device());
+    const int64_t bs = cache_indices.size(0);
+    TORCH_CHECK_VALUE(bs >= 0 && hv > 0 && hk > 0 && (hv % hk) == 0 && dk == 128 && (dv % 32) == 0,
+                      "invalid recurrent head geometry");
+    check(cache_indices, at::kInt, q_or_mix.device(), {bs});
     if (bs == 0)
         return;
 
-    const uint32_t state_bf16 = (ssm_states.scalar_type() == at::kBFloat16) ? 1u : 0u;
-    const uint32_t dt_bf16 = (dt_bias.scalar_type() == at::kBFloat16) ? 1u : 0u;
-    const uint32_t blocks = u32(core_count(q.get_device()));
-    c10_npu::NPUGuard guard(q.device());
-    auto stream = c10_npu::getCurrentNPUStream(q.get_device());
-    track(q, stream);
-    track(k, stream);
-    track(v, stream);
+    int64_t total_tokens = 0;
+    if (packed_qkv) {
+        TORCH_CHECK_VALUE(q_or_mix.dim() == 2 && q_or_mix.size(1) == 2 * hk * dk + hv * dv,
+                          "packed mixed_qkv must be [B*W, 2*hk*dk + hv*dv]");
+        total_tokens = q_or_mix.size(0);
+    } else {
+        TORCH_CHECK_VALUE(k.has_value() && v.has_value(), "both k and v required when unpacked");
+        TORCH_CHECK_VALUE(q_or_mix.dim() == 3 && q_or_mix.size(1) == hk && q_or_mix.size(2) == dk,
+                          "q must be [B*W, hk, dk]");
+        total_tokens = q_or_mix.size(0);
+        check(*k, at::kBFloat16, q_or_mix.device(), {total_tokens, hk, dk});
+        check(*v, at::kBFloat16, q_or_mix.device(), {total_tokens, hv, dv});
+    }
+    TORCH_CHECK_VALUE((total_tokens % bs) == 0, "total_tokens must be divisible by B");
+    const int64_t seq_w = total_tokens / bs;
+
+    const uint32_t ab_bf16 = a.scalar_type() == at::kBFloat16 ? 1u : 0u;
+    const auto ab_dtype = ab_bf16 ? at::kBFloat16 : at::kFloat;
+    check(a, ab_dtype, q_or_mix.device(), {total_tokens, hv});
+    check(b, ab_dtype, q_or_mix.device(), {total_tokens, hv});
+    check(a_log, at::kFloat, q_or_mix.device(), {hv});
+    const uint32_t dt_bf16 = dt_bias.scalar_type() == at::kBFloat16 ? 1u : 0u;
+    check(dt_bias, dt_bf16 ? at::kBFloat16 : at::kFloat, q_or_mix.device(), {hv});
+
+    TORCH_CHECK_VALUE(ssm_states.device() == q_or_mix.device() && ssm_states.dim() == 4 &&
+                          ssm_states.size(1) == hv && ssm_states.size(2) == dv &&
+                          ssm_states.size(3) == dk && ssm_states[0].is_contiguous(),
+                      "ssm_states must be [pool, hv, dv, dk] with contiguous slot");
+    const uint32_t state_bf16 = ssm_states.scalar_type() == at::kBFloat16 ? 1u : 0u;
+    TORCH_CHECK_VALUE(state_bf16 || ssm_states.scalar_type() == at::kFloat,
+                      "ssm_states must be float32 or bfloat16");
+    const int64_t slot_stride_elems = ssm_states.stride(0);
+
+    uint8_t *inter_ptr = nullptr;
+    uint8_t *inter_idx_ptr = nullptr;
+    uint32_t write_inter = 0u;
+    if (intermediate_state.has_value()) {
+        TORCH_CHECK_VALUE(intermediate_state->device() == q_or_mix.device() &&
+                              intermediate_state->is_contiguous() &&
+                              intermediate_state->scalar_type() == ssm_states.scalar_type(),
+                          "intermediate_state must be contiguous on NPU with same dtype as state");
+        inter_ptr = ptr(*intermediate_state);
+        write_inter = 1u;
+        if (inter_indices.has_value()) {
+            check(*inter_indices, at::kInt, q_or_mix.device(), {bs});
+            inter_idx_ptr = ptr(*inter_indices);
+        }
+    }
+    check(out, at::kBFloat16, q_or_mix.device(), {total_tokens, hv, dv});
+
+    const uint32_t blocks = u32(core_count(q_or_mix.get_device()));
+    c10_npu::NPUGuard guard(q_or_mix.device());
+    auto stream = c10_npu::getCurrentNPUStream(q_or_mix.get_device());
+    track(q_or_mix, stream);
+    if (k.has_value())
+        track(*k, stream);
+    if (v.has_value())
+        track(*v, stream);
     track(a, stream);
     track(b, stream);
-    track(A_log, stream);
+    track(a_log, stream);
     track(dt_bias, stream);
     track(ssm_states, stream);
     track(cache_indices, stream);
+    if (intermediate_state.has_value())
+        track(*intermediate_state, stream);
+    if (inter_indices.has_value())
+        track(*inter_indices, stream);
     track(out, stream);
 
-    qwen4_gdn_recurrent_launch(stream.stream(), blocks, ptr(q), ptr(k), ptr(v), ptr(a), ptr(b),
-                               ptr(A_log), ptr(dt_bias), ptr(ssm_states), ptr(cache_indices),
-                               ptr(ssm_states), ptr(cache_indices), ptr(out), bs, 1,
-                               ssm_states.stride(0), f32(scale), u32(hk), u32(hv), u32(dk), u32(dv),
-                               state_bf16, 1u, 0u, use_qk_l2norm ? 1u : 0u, dt_bf16);
+    qwen4_gdn_recurrent_launch(
+        stream.stream(), blocks, ptr(q_or_mix), k.has_value() ? ptr(*k) : nullptr,
+        v.has_value() ? ptr(*v) : nullptr, ptr(a), ptr(b), ptr(a_log), ptr(dt_bias),
+        ptr(ssm_states), ptr(cache_indices), inter_ptr, inter_idx_ptr, ptr(out), bs, seq_w,
+        slot_stride_elems, f32(scale), u32(hk), u32(hv), u32(dk), u32(dv), state_bf16, write_inter,
+        use_qk_l2norm ? 1u : 0u, dt_bf16, ab_bf16, packed_qkv);
 }
 
-void qwen4_gdn_chunk_prefill(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
-                             const at::Tensor &g, const at::Tensor &beta,
-                             const c10::optional<at::Tensor> &initial_state_opt,
-                             const at::Tensor &final_state,
-                             const c10::optional<at::Tensor> &chunk_state_opt,
-                             const at::Tensor &cu_seqlens,
-                             const c10::optional<at::Tensor> &chunk_offsets_opt,
-                             const at::Tensor &out, const at::Tensor &workspace, double scale,
-                             bool do_qk_l2norm) {
+void qwen4_gdn_chunk_prefill(
+    const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &g_or_a,
+    const at::Tensor &beta_or_b, const c10::optional<at::Tensor> &a_log,
+    const c10::optional<at::Tensor> &dt_bias, const c10::optional<at::Tensor> &initial_state,
+    const at::Tensor &final_state, const c10::optional<at::Tensor> &state_indices,
+    const c10::optional<at::Tensor> &chunk_state, const at::Tensor &cu_seqlens,
+    const at::Tensor &chunk_indices, const at::Tensor &chunk_offsets, const at::Tensor &out,
+    const at::Tensor &workspace, double scale, bool do_qk_l2norm) {
     check(q, at::kBFloat16, q.device());
-    check(k, at::kBFloat16, q.device());
-    check(v, at::kBFloat16, q.device());
-    TORCH_CHECK_VALUE(q.dim() == 3 && k.sizes() == q.sizes() && v.dim() == 3,
-                      "q, k must be [T, HK, 128] and v [T, HV, 128]");
+    TORCH_CHECK_VALUE(q.dim() == 3 && q.size(2) == 128, "q must be [T, hk, 128]");
     const int64_t T = q.size(0);
     const int64_t hk = q.size(1);
-    const int64_t dk = q.size(2);
+    check(k, at::kBFloat16, q.device(), {T, hk, 128});
+    check(v, at::kBFloat16, q.device());
+    TORCH_CHECK_VALUE(v.dim() == 3 && v.size(0) == T && v.size(2) == 128, "v must be [T, hv, 128]");
     const int64_t hv = v.size(1);
-    const int64_t dv = v.size(2);
-    TORCH_CHECK_VALUE(dk == 128 && dv == 128 && (hv % hk) == 0,
-                      "qwen4_gdn_chunk_prefill requires dk=dv=128 and hv divisible by hk");
-    check(g, at::kFloat, q.device(), {T, hv});
-    check(beta, at::kFloat, q.device(), {T, hv});
+    TORCH_CHECK_VALUE(hv > 0 && hk > 0 && (hv % hk) == 0, "hv must be multiple of hk");
+
+    const uint32_t fused_gate = a_log.has_value() ? 1u : 0u;
+    uint32_t dt_bf16 = 0u;
+    uint32_t ab_bf16 = 0u;
+    if (fused_gate) {
+        TORCH_CHECK_VALUE(dt_bias.has_value(), "dt_bias required with a_log");
+        check(*a_log, at::kFloat, q.device(), {hv});
+        dt_bf16 = dt_bias->scalar_type() == at::kBFloat16 ? 1u : 0u;
+        check(*dt_bias, dt_bf16 ? at::kBFloat16 : at::kFloat, q.device(), {hv});
+        ab_bf16 = g_or_a.scalar_type() == at::kBFloat16 ? 1u : 0u;
+        const auto ab_dt = ab_bf16 ? at::kBFloat16 : at::kFloat;
+        check(g_or_a, ab_dt, q.device(), {T, hv});
+        check(beta_or_b, ab_dt, q.device(), {T, hv});
+    } else {
+        check(g_or_a, at::kFloat, q.device(), {T, hv});
+        check(beta_or_b, at::kFloat, q.device(), {T, hv});
+    }
+
     check(cu_seqlens, at::kInt, q.device());
-    TORCH_CHECK_VALUE(cu_seqlens.dim() == 1 && cu_seqlens.size(0) >= 1,
-                      "cu_seqlens must be [B+1]");
+    TORCH_CHECK_VALUE(cu_seqlens.dim() == 1 && cu_seqlens.size(0) >= 2, "cu_seqlens must be [B+1]");
     const int64_t bs = cu_seqlens.size(0) - 1;
-    check(final_state, final_state.scalar_type(), q.device(), {bs, hv, 128, 128});
-    TORCH_CHECK_VALUE(final_state.scalar_type() == at::kFloat ||
-                          final_state.scalar_type() == at::kBFloat16,
-                      "final_state must be FP32 or BF16");
+    check(chunk_indices, at::kInt, q.device());
+    TORCH_CHECK_VALUE(chunk_indices.dim() == 2 && chunk_indices.size(1) == 2,
+                      "chunk_indices must be [NT, 2]");
+    const int64_t total_chunks = chunk_indices.size(0);
+    check(chunk_offsets, at::kInt, q.device(), {bs + 1});
     check(out, at::kBFloat16, q.device(), {T, hv, 128});
-    check(workspace, at::kByte, q.device());
 
-    const uint32_t cube_cores = u32(core_count(q.get_device(), true));
-    const uint64_t needed_ws = uint64_t(cube_cores) * uint64_t(qwen4_gdn::ChunkPrefillPlan::kWsCoreBytes);
-    TORCH_CHECK_VALUE(uint64_t(workspace.numel()) >= needed_ws,
-                      "chunk_prefill workspace too small: need ", needed_ws, " bytes");
+    TORCH_CHECK_VALUE(final_state.device() == q.device() && final_state.dim() == 4 &&
+                          final_state.size(1) == hv && final_state.size(2) == 128 &&
+                          final_state.size(3) == 128 && final_state[0].is_contiguous(),
+                      "final_state must be [N/pool, hv, 128, 128] with contiguous slot");
+    const uint32_t state_bf16 = final_state.scalar_type() == at::kBFloat16 ? 1u : 0u;
+    TORCH_CHECK_VALUE(state_bf16 || final_state.scalar_type() == at::kFloat,
+                      "state must be float32 or bfloat16");
+    const int64_t slot_stride_elems = final_state.stride(0);
 
-    const uint32_t state_bf16 = (final_state.scalar_type() == at::kBFloat16) ? 1u : 0u;
+    uint8_t *init_ptr = nullptr;
     uint32_t has_init = 0u;
-    uint8_t *init_ptr = ptr(final_state);
-    if (initial_state_opt.has_value()) {
-        check(*initial_state_opt, final_state.scalar_type(), q.device(), {bs, hv, 128, 128});
-        init_ptr = ptr(*initial_state_opt);
+    if (initial_state.has_value()) {
+        TORCH_CHECK_VALUE(initial_state->device() == q.device() &&
+                              initial_state->scalar_type() == final_state.scalar_type() &&
+                              initial_state->stride(0) == slot_stride_elems,
+                          "initial_state must match final_state dtype & slot stride");
+        init_ptr = ptr(*initial_state);
         has_init = 1u;
     }
-
-    uint32_t has_cstate = 0u;
-    uint32_t cstate_bf16 = 0u;
-    int64_t max_nt = 0;
-    uint8_t *cstate_ptr = ptr(final_state);
-    uint8_t *coff_ptr = ptr(cu_seqlens);
-    if (chunk_state_opt.has_value()) {
-        TORCH_CHECK_VALUE(chunk_offsets_opt.has_value(),
-                          "chunk_offsets required when chunk_state is provided");
-        TORCH_CHECK_VALUE(chunk_state_opt->dim() == 4 && chunk_state_opt->size(1) == hv &&
-                              chunk_state_opt->size(2) == 128 && chunk_state_opt->size(3) == 128,
-                          "chunk_state must be [NT, HV, 128, 128]");
-        TORCH_CHECK_VALUE(chunk_state_opt->scalar_type() == at::kFloat ||
-                              chunk_state_opt->scalar_type() == at::kBFloat16,
-                          "chunk_state must be FP32 or BF16");
-        check(*chunk_state_opt, chunk_state_opt->scalar_type(), q.device());
-        check(*chunk_offsets_opt, at::kInt, q.device(), {bs});
-        has_cstate = 1u;
-        cstate_bf16 = (chunk_state_opt->scalar_type() == at::kBFloat16) ? 1u : 0u;
-        max_nt = chunk_state_opt->size(0);
-        cstate_ptr = ptr(*chunk_state_opt);
-        coff_ptr = ptr(*chunk_offsets_opt);
+    uint8_t *sidx_ptr = nullptr;
+    uint32_t use_state_idx = 0u;
+    if (state_indices.has_value()) {
+        check(*state_indices, at::kInt, q.device(), {bs});
+        sidx_ptr = ptr(*state_indices);
+        use_state_idx = 1u;
     }
 
-    if (bs == 0)
+    if (T == 0 || bs == 0 || total_chunks == 0)
         return;
+
+    // Carve intermediate buffers & per-core scratch from single reusable workspace tensor!
+    const uint32_t cube_cores = u32(core_count(q.get_device(), true));
+    const uint64_t nt_hv = uint64_t(total_chunks) * uint64_t(hv);
+    const uint64_t sz_core = uint64_t(cube_cores) * uint64_t(qwen4_gdn::kChunkWsCoreBytes);
+    const uint64_t sz_mat = align_up_u64(nt_hv * 64u * 128u * 2u, 512u); // w, u, k_end, v_new
+    const uint64_t sz_gcum = align_up_u64(nt_hv * 64u * 4u, 512u);
+    const uint64_t sz_glast = align_up_u64(nt_hv * 4u, 512u);
+    const uint64_t sz_h = chunk_state.has_value() ? 0u : align_up_u64(nt_hv * 128u * 128u * 2u, 512u);
+
+    const uint64_t off_w = align_up_u64(sz_core, 512u);
+    const uint64_t off_u = off_w + sz_mat;
+    const uint64_t off_ke = off_u + sz_mat;
+    const uint64_t off_vnew = off_ke + sz_mat;
+    const uint64_t off_gcum = off_vnew + sz_mat;
+    const uint64_t off_glast = off_gcum + sz_gcum;
+    const uint64_t off_h = off_glast + sz_glast;
+    const uint64_t needed_ws = off_h + sz_h;
+
+    check(workspace, at::kByte, q.device());
+    TORCH_CHECK_VALUE(uint64_t(workspace.numel()) >= needed_ws,
+                      "qwen4_gdn_chunk_prefill workspace too small: need ", needed_ws, " bytes");
+
+    uint8_t *ws_base = ptr(workspace);
+    uint8_t *h_ptr = nullptr;
+    if (chunk_state.has_value()) {
+        check(*chunk_state, at::kBFloat16, q.device(), {total_chunks, hv, 128, 128});
+        h_ptr = ptr(*chunk_state);
+    } else {
+        h_ptr = ws_base + off_h;
+    }
 
     c10_npu::NPUGuard guard(q.device());
     auto stream = c10_npu::getCurrentNPUStream(q.get_device());
     track(q, stream);
     track(k, stream);
     track(v, stream);
-    track(g, stream);
-    track(beta, stream);
-    if (initial_state_opt.has_value())
-        track(*initial_state_opt, stream);
+    track(g_or_a, stream);
+    track(beta_or_b, stream);
+    if (a_log.has_value())
+        track(*a_log, stream);
+    if (dt_bias.has_value())
+        track(*dt_bias, stream);
+    if (initial_state.has_value())
+        track(*initial_state, stream);
     track(final_state, stream);
-    if (chunk_state_opt.has_value()) {
-        track(*chunk_state_opt, stream);
-        track(*chunk_offsets_opt, stream);
-    }
+    if (state_indices.has_value())
+        track(*state_indices, stream);
+    if (chunk_state.has_value())
+        track(*chunk_state, stream);
     track(cu_seqlens, stream);
+    track(chunk_indices, stream);
+    track(chunk_offsets, stream);
     track(out, stream);
     track(workspace, stream);
 
-    qwen4_gdn_chunk_prefill_launch(stream.stream(), cube_cores, ptr(q), ptr(k), ptr(v), ptr(g),
-                                   ptr(beta), init_ptr, ptr(final_state), cstate_ptr,
-                                   ptr(cu_seqlens), coff_ptr, ptr(out), ptr(workspace), bs, max_nt,
-                                   f32(scale), u32(hk), u32(hv), state_bf16, cstate_bf16, has_init,
-                                   has_cstate, do_qk_l2norm ? 1u : 0u);
+    qwen4_gdn_chunk_prefill_launch(
+        stream.stream(), cube_cores, ptr(q), ptr(k), ptr(v), ptr(g_or_a), ptr(beta_or_b),
+        a_log.has_value() ? ptr(*a_log) : nullptr, dt_bias.has_value() ? ptr(*dt_bias) : nullptr,
+        init_ptr, ptr(final_state), sidx_ptr, h_ptr, ptr(cu_seqlens), ptr(chunk_indices),
+        ptr(chunk_offsets), ptr(out), ws_base + off_w, ws_base + off_u, ws_base + off_ke,
+        ws_base + off_vnew, ws_base + off_gcum, ws_base + off_glast, ws_base, bs, total_chunks,
+        slot_stride_elems, f32(scale), u32(hk), u32(hv), fused_gate, dt_bf16, ab_bf16, state_bf16,
+        has_init, use_state_idx, do_qk_l2norm ? 1u : 0u);
 }
 
 void qwen4_gdn_move_intermediate_cache(const at::Tensor &ssm_states,
                                        const at::Tensor &intermediate_state_cache,
-                                       const at::Tensor &dst_indices, const at::Tensor &src_indices,
+                                       const at::Tensor &dst_indices,
+                                       const at::Tensor &src_indices,
                                        const at::Tensor &step_indices) {
     TORCH_CHECK_VALUE(ssm_states.dim() == 5 && intermediate_state_cache.dim() == 6,
-                      "ssm_states [L, pool, H, Dv, Dk] and inter [L, N, W, H, Dv, Dk] required");
-    TORCH_CHECK_VALUE(ssm_states.scalar_type() == intermediate_state_cache.scalar_type(),
-                      "ssm_states and intermediate_state_cache dtypes must match");
+                      "ssm_states [L,pool,H,V,K], intermediate [L,N_inter,W,H,V,K]");
     TORCH_CHECK_VALUE(ssm_states.device().is_privateuseone() && ssm_states.is_contiguous() &&
                           intermediate_state_cache.device() == ssm_states.device() &&
-                          intermediate_state_cache.is_contiguous(),
-                      "ssm_states and intermediate_state_cache must be contiguous on same NPU");
+                          intermediate_state_cache.is_contiguous() &&
+                          ssm_states.scalar_type() == intermediate_state_cache.scalar_type(),
+                      "ssm_states and intermediate_state_cache must be contiguous NPU tensors");
     const int64_t num_layers = ssm_states.size(0);
     const int64_t pool_size = ssm_states.size(1);
     const int64_t inter_reqs = intermediate_state_cache.size(1);
@@ -468,7 +380,7 @@ void qwen4_gdn_move_intermediate_cache(const at::Tensor &ssm_states,
     const int64_t num_reqs = dst_indices.size(0);
     check(src_indices, at::kLong, ssm_states.device(), {num_reqs});
     check(step_indices, at::kLong, ssm_states.device(), {num_reqs});
-    if (num_layers == 0 || num_reqs == 0)
+    if (num_layers == 0 || num_reqs == 0 || state_bytes == 0)
         return;
 
     const uint32_t blocks = u32(core_count(ssm_states.get_device()));
@@ -488,9 +400,9 @@ void qwen4_gdn_move_intermediate_cache(const at::Tensor &ssm_states,
 
 void qwen4_gdn_conv_state_rollback(const at::Tensor &conv_states, const at::Tensor &slot_indices,
                                    const at::Tensor &last_steps, int64_t draft_token_num) {
-    TORCH_CHECK_VALUE(conv_states.dim() == 4, "conv_states must be [L, pool, W_ext, C]");
-    TORCH_CHECK_VALUE(conv_states.device().is_privateuseone() && conv_states.is_contiguous(),
-                      "conv_states must be contiguous on NPU");
+    TORCH_CHECK_VALUE(conv_states.dim() == 4 && conv_states.device().is_privateuseone() &&
+                          conv_states.is_contiguous(),
+                      "conv_states must be contiguous [L, pool, W_ext, C] on NPU");
     const int64_t num_layers = conv_states.size(0);
     const int64_t pool_size = conv_states.size(1);
     const int64_t w_ext = conv_states.size(2);
@@ -517,32 +429,23 @@ void qwen4_gdn_conv_state_rollback(const at::Tensor &conv_states, const at::Tens
 } // namespace
 
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
-    m.def("qwen4_gdn_split_qkvzba(Tensor mixed_qkvz, Tensor mixed_ba, Tensor(a!) mixed_qkv, "
-          "Tensor(b!) z, Tensor(c!) b, Tensor(d!) a) -> ()",
-          &qwen4_gdn_split_qkvzba);
     m.def("qwen4_gdn_gated_rmsnorm(Tensor x, Tensor weight, Tensor? z, Tensor(a!) out, "
           "int group_size, int act_mode, bool norm_before_gate, float eps) -> ()",
           &qwen4_gdn_gated_rmsnorm);
-    m.def("qwen4_gdn_fused_gating(Tensor A_log, Tensor a, Tensor b, Tensor dt_bias, "
-          "Tensor(a!) g_out, Tensor(b!) beta_out, bool apply_sigmoid) -> ()",
-          &qwen4_gdn_fused_gating);
     m.def("qwen4_gdn_causal_conv1d(Tensor x, Tensor weight_t, Tensor? bias, "
           "Tensor(a!) conv_states, Tensor? query_start_loc, Tensor cache_indices, "
           "Tensor? has_initial_state, Tensor(b!) out, int activation_mode, int pad_slot_id, "
           "int run_mode) -> ()",
           &qwen4_gdn_causal_conv1d);
-    m.def("qwen4_gdn_l2norm(Tensor x, Tensor(a!) out, float eps) -> ()", &qwen4_gdn_l2norm);
-    m.def("qwen4_gdn_recurrent_verify(Tensor mix_qkv, Tensor g, Tensor beta_raw, "
-          "Tensor(a!) ssm_states, Tensor cache_indices, Tensor(b!)? intermediate_state, "
-          "Tensor ssm_state_indices, Tensor(c!) out, int nk, int nv, float scale) -> ()",
-          &qwen4_gdn_recurrent_verify);
-    m.def("qwen4_gdn_recurrent_decode(Tensor q, Tensor k, Tensor v, Tensor a, Tensor b, "
+    m.def("qwen4_gdn_recurrent(Tensor q_or_mix, Tensor? k, Tensor? v, Tensor a, Tensor b, "
           "Tensor A_log, Tensor dt_bias, Tensor(a!) ssm_states, Tensor cache_indices, "
-          "Tensor(b!) out, float scale, bool use_qk_l2norm) -> ()",
-          &qwen4_gdn_recurrent_decode);
-    m.def("qwen4_gdn_chunk_prefill(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
-          "Tensor? initial_state, Tensor(a!) final_state, Tensor(b!)? chunk_state, "
-          "Tensor cu_seqlens, Tensor? chunk_offsets, Tensor(c!) out, Tensor(d!) workspace, "
+          "Tensor(b!)? intermediate_state, Tensor? inter_indices, Tensor(c!) out, "
+          "int hk, int hv, int dk, int dv, float scale, bool use_qk_l2norm) -> ()",
+          &qwen4_gdn_recurrent);
+    m.def("qwen4_gdn_chunk_prefill(Tensor q, Tensor k, Tensor v, Tensor g_or_a, Tensor beta_or_b, "
+          "Tensor? A_log, Tensor? dt_bias, Tensor? initial_state, Tensor(a!) final_state, "
+          "Tensor? state_indices, Tensor(b!)? chunk_state, Tensor cu_seqlens, "
+          "Tensor chunk_indices, Tensor chunk_offsets, Tensor(c!) out, Tensor(d!) workspace, "
           "float scale, bool do_qk_l2norm) -> ()",
           &qwen4_gdn_chunk_prefill);
     m.def("qwen4_gdn_move_intermediate_cache(Tensor(a!) ssm_states, "
@@ -553,4 +456,5 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
           "Tensor last_steps, int draft_token_num) -> ()",
           &qwen4_gdn_conv_state_rollback);
 }
+
 } // namespace native_host

@@ -106,6 +106,23 @@ def assign_draft_cache_locs_contiguous_func(
             num_cols,
         )
         return
+    if _is_npu:
+        bs = seq_lens.shape[0]
+        copy_len = topk * num_cols
+        if bs > 0 and copy_len > 0:
+            device = out_cache_loc.device
+            pool_len = req_to_token.shape[1]
+            offs = torch.arange(copy_len, device=device, dtype=torch.int64).unsqueeze(0)
+            cols = (seq_lens.to(torch.int64).unsqueeze(1) + offs).clamp(0, pool_len - 1)
+            flat_idx = req_pool_indices.to(torch.int64).unsqueeze(1) * pool_len + cols
+            gathered = req_to_token.reshape(-1).index_select(0, flat_idx.reshape(-1))
+            out_cache_loc[: bs * copy_len].copy_(gathered.to(out_cache_loc.dtype))
+        if positions is not None and bs > 0:
+            pos_vals = seq_lens.to(positions.dtype).unsqueeze(1).expand(bs, topk).reshape(-1)
+            positions[: bs * topk].copy_(pos_vals)
+            if mrope is not None:
+                mrope[:, : bs * topk].copy_(pos_vals.unsqueeze(0).expand(3, -1))
+        return
     bs = seq_lens.shape[0]
     assign_draft_cache_locs_contiguous[(bs,)](
         req_pool_indices,
@@ -782,6 +799,15 @@ def fill_front_out_cache_loc_func(
             num_front,
             front_out_cache_loc,
             window.shape[1],
+        )
+        return
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.native_ops import (
+            mem_cache as _npu_mem_cache,
+        )
+
+        _npu_mem_cache.cache_loc_update(
+            rows, window, starts, num_front, front_out_cache_loc
         )
         return
     assign_extend_cache_locs[(bs,)](
