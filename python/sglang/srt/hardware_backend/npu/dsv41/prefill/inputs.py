@@ -55,7 +55,7 @@ def adapt_validate(original):
         return original
 
     @wraps(original)
-    def validate(manager, obj, input_ids):
+    def validate(manager, obj, input_ids, *args, **kwargs):
         from sglang.srt.managers.io_struct import GenerateReqInput
         from sglang.srt.runtime_context import get_exec
 
@@ -64,7 +64,7 @@ def adapt_validate(original):
             and manager.model_config.hf_config.model_type == "deepseek_v41"
             and get_exec().features.enable_encoder_swa_bounded_replay
         ):
-            return original(manager, obj, input_ids)
+            return original(manager, obj, input_ids, *args, **kwargs)
         if (
             isinstance(obj, GenerateReqInput)
             and obj.return_logprob
@@ -72,6 +72,6 @@ def adapt_validate(original):
         ):
             raise ValueError("encoder SWA replay cannot return cached prompt logprobs")
         with get_exec().features.override(enable_encoder_swa_bounded_replay=False):
-            return original(manager, obj, input_ids)
+            return original(manager, obj, input_ids, *args, **kwargs)
 
     return validate
