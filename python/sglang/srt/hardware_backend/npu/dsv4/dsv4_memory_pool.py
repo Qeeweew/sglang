@@ -20,12 +20,7 @@ from __future__ import annotations
 from typing import List, Optional, Tuple
 
 import torch
-from sgl_kernel_npu.operators.mem_cache import (
-    kv_compress_epilog,
-    kv_compress_epilog_v2,
-    scatter_nd_update_,
-)
-from sgl_kernel_npu.operators.norm import rms_norm
+import torch_npu
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
@@ -368,6 +363,8 @@ class NPUDeepSeekV4IndexerPool(DeepSeekV4IndexerPool):
         d = self.index_head_dim
         loc_long = loc.view(-1, 1).long()
         index_k_cache = self.index_k_buffer[layer_id]
+        from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_
+
         scatter_nd_update_(
             index_k_cache.view(-1, 1, d),
             loc_long,
@@ -941,6 +938,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
         if cache_2d.shape[0] == 0:
             return
+        from sgl_kernel_npu.operators.mem_cache import kv_compress_epilog
+
         kv_compress_epilog(
             buf,
             cache_2d,
@@ -980,6 +979,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         if cache_2d.shape[0] == 0:
             return
         quant_mode, quant_group_size = layout.quant
+        from sgl_kernel_npu.operators.mem_cache import kv_compress_epilog_v2
+
         kv_compress_epilog_v2(
             buf.view(-1, buf.shape[-1]),
             cache_2d,
@@ -1000,6 +1001,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         freqs_cis: torch.Tensor,
         positions: torch.Tensor,
     ) -> None:
+        from sgl_kernel_npu.operators.norm import rms_norm
+
         kv_out = rms_norm(kv, kv_weight, eps)[0]
 
         rope_dim = freqs_cis.shape[-1] * 2

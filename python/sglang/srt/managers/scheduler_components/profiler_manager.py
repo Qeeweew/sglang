@@ -15,7 +15,6 @@ from typing import (
 )
 
 import torch
-
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqOutput, ProfileReqType
@@ -273,6 +272,10 @@ class SchedulerProfilerManager:
                 torch.mlu.memory._record_memory_history(
                     max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
                 )
+            elif _is_npu:
+                torch.npu.memory._record_memory_history(
+                    max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
+                )
             else:
                 torch.cuda.memory._record_memory_history(
                     max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
@@ -394,6 +397,11 @@ class SchedulerProfilerManager:
             if _is_mlu:
                 torch.mlu.memory._dump_snapshot(memory_profile_path)
                 torch.mlu.memory._record_memory_history(enabled=None)
+            elif _is_npu:
+                # The CUDA helper passes CUDA-only snapshot kwargs. NPU exposes its
+                # own dump API; transfer_to_npu does not adapt that helper's ABI.
+                torch.npu.memory._dump_snapshot(memory_profile_path)
+                torch.npu.memory._record_memory_history(enabled=None)
             else:
                 torch.cuda.memory._dump_snapshot(memory_profile_path)
                 torch.cuda.memory._record_memory_history(enabled=None)

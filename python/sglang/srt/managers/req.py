@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from sglang.srt.hardware_backend.npu.dsv41.prefill import replay as _dsv41_prefill
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -1171,6 +1173,7 @@ class Req(ReqDllmMixin):
                 )
             )
 
+    @_dsv41_prefill.adapt_cap
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1

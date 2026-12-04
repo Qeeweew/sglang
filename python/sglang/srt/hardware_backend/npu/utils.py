@@ -343,7 +343,7 @@ def init_npu_backend():
         from torch_npu.contrib import transfer_to_npu  # noqa: F401
 
         _patch_npu_seed_trace_rules()
-
+        logger.debug("Initialized the Ascend CUDA compatibility layer.")
         # Re-mock torch.cuda.is_available cuz transfer_to_npu mocks it True
         torch.cuda.is_available = lambda: False
         torch.cuda.get_device_capability = lambda device=None: (0, 0)

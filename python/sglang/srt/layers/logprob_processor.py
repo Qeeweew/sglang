@@ -118,6 +118,8 @@ def get_top_logprobs_raw(
     top_logprobs_idx = []
 
     if stage == LogprobStage.DECODE:
+        if no_copy_to_cpu and top_logprobs_nums and all(k == max_k for k in top_logprobs_nums):
+            return values.contiguous(), indices.contiguous()
         for i, k in enumerate(top_logprobs_nums):
             top_logprobs_val.append(values[i][:k])
             top_logprobs_idx.append(indices[i][:k])
@@ -483,6 +485,59 @@ def compute_spec_logprobs(
     token in ``accept_tokens`` [bs * width]."""
     bs = len(batch.seq_lens)
 
+    spec_cache = getattr(gathered_logits, "_dsv41_spec_logprob_cache", None)
+    if spec_cache is not None:
+        delattr(gathered_logits, "_dsv41_spec_logprob_cache")
+
+    want_top_logprobs = bool(
+        batch.top_logprobs_nums and any(x > 0 for x in batch.top_logprobs_nums)
+    )
+    want_token_ids_logprobs = bool(
+        batch.token_ids_logprobs
+        and any(x is not None for x in batch.token_ids_logprobs)
+    )
+    use_cached = (
+        spec_cache is not None
+        and not want_token_ids_logprobs
+        and not (
+            batch.sampling_info.facts.all_greedy
+            or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
+        )
+        and spec_cache[0] is batch.sampling_info.temperatures
+        and (
+            not want_top_logprobs
+            or max(batch.top_logprobs_nums) <= spec_cache[3].shape[-1]
+        )
+    )
+    if use_cached:
+        _, expanded_temperature, unmasked_topk_scaled, topk_indices, full_lse = spec_cache
+        min_val = torch.finfo(unmasked_topk_scaled.dtype).min
+        lse_col = full_lse.unsqueeze(-1)
+        selected_logits = gathered_logits.gather(
+            1, accept_tokens.long().view(-1, 1)
+        )
+        logits_output.next_token_logprobs = (
+            (selected_logits / expanded_temperature) - lse_col
+        ).clamp(min=min_val).view(bs, width)
+        if want_top_logprobs:
+            top_logprobs_nums_expanded = [
+                num for num in batch.top_logprobs_nums for _ in range(width)
+            ]
+            max_k = max(top_logprobs_nums_expanded)
+            top_vals = (unmasked_topk_scaled[:, :max_k] - lse_col).clamp(min=min_val)
+            top_idx = topk_indices[:, :max_k]
+            if all(k == max_k for k in top_logprobs_nums_expanded):
+                logits_output.next_token_top_logprobs_val = top_vals.contiguous()
+                logits_output.next_token_top_logprobs_idx = top_idx.contiguous()
+            else:
+                logits_output.next_token_top_logprobs_val = [
+                    top_vals[i][:k] for i, k in enumerate(top_logprobs_nums_expanded)
+                ]
+                logits_output.next_token_top_logprobs_idx = [
+                    top_idx[i][:k] for i, k in enumerate(top_logprobs_nums_expanded)
+                ]
+        return
+
     if (
         batch.sampling_info.facts.all_greedy
         or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
@@ -497,31 +552,37 @@ def compute_spec_logprobs(
         gathered_logprobs = torch.nn.functional.log_softmax(
             gathered_logits / temperatures, dim=-1
         )
-    gathered_logprobs.clamp_(min=torch.finfo(gathered_logprobs.dtype).min)
+    min_val = torch.finfo(gathered_logprobs.dtype).min
+    if want_token_ids_logprobs:
+        gathered_logprobs.clamp_(min=min_val)
 
-    logits_output.next_token_logprobs = gathered_logprobs.gather(
-        1, accept_tokens.long().view(-1, 1)
-    ).view(bs, width)
+    logits_output.next_token_logprobs = (
+        gathered_logprobs.gather(1, accept_tokens.long().view(-1, 1))
+        .clamp(min=min_val)
+        .view(bs, width)
+    )
 
     top_k = batch.top_logprobs_nums[0] if batch.top_logprobs_nums else 0
     if top_k > 0 and all(x == top_k for x in batch.top_logprobs_nums):
         # Every row asks for the same k: one [bs * width, k] pair, so the
         # result is copied to the host and converted to lists once per step
         # instead of once per row.
-        (
-            logits_output.next_token_top_logprobs_val,
-            logits_output.next_token_top_logprobs_idx,
-        ) = gathered_logprobs.topk(top_k, dim=-1)
-    elif batch.top_logprobs_nums and any(x > 0 for x in batch.top_logprobs_nums):
+        vals, idxs = gathered_logprobs.topk(top_k, dim=-1)
+        logits_output.next_token_top_logprobs_val = vals.clamp(min=min_val)
+        logits_output.next_token_top_logprobs_idx = idxs
+    elif want_top_logprobs:
         top_logprobs_nums_expanded = [
             num for num in batch.top_logprobs_nums for _ in range(width)
         ]
-        (
-            logits_output.next_token_top_logprobs_val,
-            logits_output.next_token_top_logprobs_idx,
-        ) = get_top_logprobs(
+        vals, idxs = get_top_logprobs(
             gathered_logprobs, top_logprobs_nums_expanded, no_copy_to_cpu=True
         )
+        if torch.is_tensor(vals):
+            vals = vals.clamp(min=min_val)
+        else:
+            vals = [v.clamp(min=min_val) if torch.is_tensor(v) else v for v in vals]
+        logits_output.next_token_top_logprobs_val = vals
+        logits_output.next_token_top_logprobs_idx = idxs
 
     if batch.token_ids_logprobs and any(
         x is not None for x in batch.token_ids_logprobs

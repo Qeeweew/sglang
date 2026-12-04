@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt.hardware_backend.npu.dsv41 import parallel as _dsv41_dp_buffers
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
@@ -38,7 +39,7 @@ from sglang.srt.models.deepseek_common.moe_transport import (
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE, AttnOutput
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
 if TYPE_CHECKING:
@@ -337,6 +338,7 @@ class NonCudaDecoderMixin:
         # cross-layer fusion, and the final layer is completed in DeepseekV4Model.
         return hidden_states, residual, post, comb
 
+    @_dsv41_dp_buffers.adapt_run
     def _run_moe_ffn_dp_sync(
         self,
         hidden_states: torch.Tensor,
@@ -573,6 +575,16 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         forward_batch: ForwardBatch,
         prev_pre: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if hidden_states.device.type == "npu":
+            from sglang.srt.hardware_backend.npu.dsv41.mhc import (
+                try_draft_stage,
+            )
+
+            fused = try_draft_stage(
+                self, positions, hidden_states, forward_batch, prev_pre
+            )
+            if fused is not None:
+                return fused
         # The draft stages run the plain four steps: no fused post, no seams, so
         # they need nothing from `bind_next` and never hand anything forward.
         assert self.attn_hc is not None and self.ffn_hc is not None

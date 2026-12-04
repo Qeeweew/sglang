@@ -53,6 +53,20 @@ for _mod, _fns in (
         )
 del _mod, _fns, _fn
 
+for _fn in (
+    "npu_peer_group_gather",
+    "npu_peer_moe_return",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.communication.npu_peer_collectives:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.NPU}),
+        )
+    )
+del _fn
+
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn in [

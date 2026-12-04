@@ -20,6 +20,9 @@
 
 from __future__ import annotations
 
+from sglang.srt.hardware_backend.npu.dsv41 import moe as _dsv41_npu_moe
+
+
 import logging
 from contextlib import contextmanager, nullcontext
 from functools import cached_property
@@ -498,13 +501,24 @@ class DeepseekV2MLP(nn.Module):
             if _is_hip:
                 x = _hip_act.silu_and_mul_clamp(self, gate_up)
             elif _is_npu:
-                x = torch.ops.npu.npu_clipped_swiglu(
-                    gate_up,
-                    alpha=1,
-                    limit=self.swiglu_limit,
-                    bias=0,
-                    interleaved=False,
+                fused = getattr(
+                    getattr(self.down_proj, "quant_method", None),
+                    "fused_swiglu_h32",
+                    None,
                 )
+                x = (
+                    None
+                    if fused is None
+                    else fused(self.down_proj, gate_up, self.swiglu_limit)
+                )
+                if x is None:
+                    x = torch.ops.npu.npu_clipped_swiglu(
+                        gate_up,
+                        alpha=1,
+                        limit=self.swiglu_limit,
+                        bias=0,
+                        interleaved=False,
+                    )
             else:
                 M, N = gate_up.shape
                 x = gate_up.new_empty((M, N // 2))
@@ -1090,6 +1104,7 @@ class DeepseekV2MoE(nn.Module):
             and get_exec().moe.ep_dispatch_algorithm not in ("fake", "lp")
         )
 
+    @_dsv41_npu_moe.adapt_forward
     def forward(
         self,
         hidden_states: torch.Tensor,

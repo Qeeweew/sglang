@@ -15,6 +15,9 @@
 
 from __future__ import annotations
 
+from sglang.srt.hardware_backend.npu.dsv41.prefill import replay as _dsv41_prefill
+
+
 import logging
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
@@ -670,6 +673,7 @@ class TpModelWorker(BaseTpWorker):
             facts.grammar or facts.custom_logit_processor
         )
 
+    @_dsv41_prefill.adapt_worker_forward
     def forward_batch_generation(
         self,
         batch: Optional[ScheduleBatch],

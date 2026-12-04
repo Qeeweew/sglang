@@ -1,6 +1,9 @@
 """One Markov draft step: add the step bias and pick one token per row, the
 argmax at temperature 0 and a Gumbel-max sample otherwise."""
 
+from sglang.srt.hardware_backend.npu.dsv41.dspark import worker as _dsv41_dspark
+
+
 import functools
 from typing import Callable, Optional
 
@@ -590,6 +593,7 @@ class MarkovSampleStep:
     Triton path computes in the candidate kernel."""
 
     @classmethod
+    @_dsv41_dspark.adapt_markov
     def execute(cls, **kwargs) -> torch.Tensor:
         if inputs_on_cuda(**kwargs):
             if _is_npu:
@@ -821,6 +825,10 @@ class MarkovSampleStep:
             [local_values.float(), local_indices.view(torch.float32)], dim=1
         )
         gathered = partial if gather is None else gather(partial)
+        return cls.finish_candidates(gathered, rows)
+
+    @staticmethod
+    def finish_candidates(gathered, rows):
         gathered = gathered.view(-1, rows, 2)
         values = gathered[..., 0].transpose(0, 1)
         indices = gathered[..., 1].contiguous().view(torch.int32) & _NO_INDEX.value

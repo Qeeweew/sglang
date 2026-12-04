@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from sglang.srt.hardware_backend.npu.dsv41.prefill import cache as _dsv41_cache
+
+
 import atexit
 import json
 import logging
@@ -259,6 +262,7 @@ class UnifiedRadixCache(BasePrefixCache):
     # The attention groups the drain gathers over, resolved on first use.
     _storage_event_groups: Optional[list] = None
 
+    @_dsv41_cache.adapt_radix_init
     def __init__(
         self,
         params: CacheInitParams,
@@ -754,6 +758,7 @@ class UnifiedRadixCache(BasePrefixCache):
             "sorted(result.window_host_hit_lengths.items())",
         ],
     )
+    @_dsv41_cache.adapt_match
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         result = self.session.try_match_prefix(params)
         if result is not None:
@@ -801,6 +806,7 @@ class UnifiedRadixCache(BasePrefixCache):
         ).page_aligned(self.page_size)
         return self.linker.skip_offload_prefix(len(skip_key))
 
+    @_dsv41_cache.adapt_fast
     def supports_fast_match_prefix(self) -> bool:
         return self.tree_core.supports_fast_match_prefix()
 
@@ -863,7 +869,6 @@ class UnifiedRadixCache(BasePrefixCache):
     def storage_kv_event_metadata(self, node_id: NodeId) -> dict:
         """The node's storage page identities, for a backend that publishes them."""
         return self.tree_core.storage_event_metadata(node_id)
-
     @rank_consensus(
         same_params=["len(params.key)"],
         same_results=["result.prefix_len"],
@@ -1751,6 +1756,7 @@ class UnifiedRadixCache(BasePrefixCache):
             ]
         )
 
+    @_dsv41_cache.adapt_checkpoint
     def checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
