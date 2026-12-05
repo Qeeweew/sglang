@@ -149,7 +149,7 @@ def _verify_commit_outputs_kernel(
     accepted = tl.load(accept_lens + row * ACCEPT_STRIDE, valid, other=1).to(tl.int64)
     length = tl.load(seq_lens + row * SEQ_STRIDE, valid, other=0).to(tl.int64)
     idx = tl.load(
-        accept_index + row * INDEX_STRIDE_0 + (accepted - 1) * INDEX_STRIDE_1,
+        accept_index + row * INDEX_STRIDE_0 + tl.maximum(accepted - 1, 0) * INDEX_STRIDE_1,
         valid,
         other=0,
     ).to(tl.int64)
@@ -178,7 +178,7 @@ def _verify_commit_outputs_kernel(
                 - row * DRAFT_WIDTH
             )
             tl.store(track_steps + row, tl.where(crossing, track, -1), valid)
-    idx = tl.where(idx < 0, idx + PREDICT_SIZE, idx)
+    idx = tl.maximum(tl.where(idx < 0, idx + PREDICT_SIZE, idx), 0)
     token = tl.load(predict + idx * PREDICT_STRIDE, valid, other=0)
     tl.store(new_seq_lens + row, length + accepted, valid)
     tl.store(bonus + row, token.to(bonus.dtype.element_ty), valid)
@@ -278,14 +278,20 @@ def _chain_accept_kernel(
         done = last != last  # noqa: PLR0124 -- Triton scalar false
         for _ in tl.static_range(1, WIDTH):
             active = ~done
-            cur = tl.load(retrieve_next_token + base + cur, mask=active, other=-1)
+            safe_cur = tl.where(cur >= 0, cur, 0)
+            cur = tl.load(retrieve_next_token + base + safe_cur, mask=active, other=-1)
             cur = cur.to(tl.int64)
             target = tl.load(target_predict + last).to(tl.int64)
             matched = last != last  # noqa: PLR0124 -- Triton scalar false
             for _ in tl.static_range(WIDTH):
                 searching = active & (cur != -1) & ~matched
-                node = tl.load(retrieve_index + base + cur, mask=searching, other=0)
-                draft = tl.load(candidates + base + cur, mask=searching, other=0)
+                safe_cur = tl.where(cur >= 0, cur, 0)
+                node = tl.load(
+                    retrieve_index + base + safe_cur, mask=searching, other=0
+                )
+                draft = tl.load(
+                    candidates + base + safe_cur, mask=searching, other=0
+                )
                 hit = searching & (draft.to(tl.int64) == target)
                 pred = tl.where(hit & (cols == last - base), target, pred)
                 num = num + hit.to(tl.int64)
@@ -293,7 +299,9 @@ def _chain_accept_kernel(
                 last = tl.where(hit, node.to(tl.int64), last)
                 matched = matched | hit
                 sibling = tl.load(
-                    retrieve_next_sibling + base + cur, mask=searching & ~hit, other=-1
+                    retrieve_next_sibling + base + safe_cur,
+                    mask=searching & ~hit,
+                    other=-1,
                 )
                 cur = tl.where(searching & ~hit, sibling.to(tl.int64), cur)
             done = done | (active & ~matched)
@@ -561,7 +569,9 @@ def _build_chain_tree_kernel(
     valid = offset < BS * WIDTH
     first = tl.load(bonus + row * BONUS_STRIDE, valid & (col == 0), other=0)
     rest = tl.load(
-        draft + row * DRAFT_ROW + (col - 1) * DRAFT_COL, valid & (col > 0), other=0
+        draft + row * DRAFT_ROW + tl.maximum(col - 1, 0) * DRAFT_COL,
+        valid & (col > 0),
+        other=0,
     )
     tl.store(tokens + offset, tl.where(col == 0, first, rest), valid)
     length = tl.load(seq + row * SEQ_STRIDE, valid, other=0).to(tl.int64)
