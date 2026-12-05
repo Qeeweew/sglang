@@ -120,6 +120,49 @@ def qsa_mqa_paged(
     return out
 
 
+def qsa_mqa_paged_topk(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    context_lens: torch.Tensor,
+    max_model_len: int,
+    topk: int = 512,
+    rows_per_request: int = 1,
+) -> torch.Tensor:
+    """Bare Ascend C 1C2V fused paged MQA indexer + online hardware Top-K (Graph-safe, 1M-ready)."""
+    q_c = q.contiguous()
+    m, h_q, d = q_c.shape
+    topk_i = int(topk)
+    out = torch.empty((m, topk_i), dtype=torch.int32, device=q_c.device)
+    if m == 0:
+        return out
+    if max_model_len <= 0:
+        out.fill_(-1)
+        return out
+    if k_cache.ndim == 4:
+        page_size = int(k_cache.shape[1])
+        k_flat = k_cache.reshape(-1, d).contiguous()
+    else:
+        page_size = 1
+        k_flat = k_cache.reshape(-1, d).contiguous()
+    pt = page_table.to(torch.int32).contiguous()
+    ctx = context_lens.to(torch.int32).contiguous()
+    rpr = int(rows_per_request)
+    max_group_q = 4 if h_q <= 4 else (2 if h_q <= 8 else 1)
+    m_rows = ((max_group_q * h_q + 15) // 16) * 16
+    k_tile = (512 if d <= 128 else 256) if page_size >= 4 else 128
+    score_bytes = 64 * _odd_16k(2 * m_rows * k_tile * 4)
+    eff_rpr = rpr if (rpr >= 1 and (m % rpr) == 0) else 1
+    num_groups = (m // eff_rpr) * ((eff_rpr + max_group_q - 1) // max_group_q)
+    max_splits = (64 + num_groups - 1) // num_groups if 0 < num_groups < 64 else 1
+    rank_bytes = m * max_splits * topk_i * 8 if max_splits > 1 else 0
+    ws = _get_workspace(q_c.device, "qsa_mqa_topk", score_bytes + rank_bytes)
+    _native_lib().qwen4_qsa_mqa_paged_topk(
+        q_c, k_flat, pt, ctx, out, ws, int(max_model_len), page_size, rpr
+    )
+    return out
+
+
 def qsa_sparse_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -260,6 +303,8 @@ def qsa_graph_metadata(
     req_to_token: torch.Tensor,
     pool,
     seq_offset: int = 0,
+    active_pages_only: bool = False,
+    skip_page_table: bool = False,
 ) -> None:
     """Bare Ascend C AIV sync-free QSA graph replay metadata builder (decode/verify/draft_extend)."""
     if bs <= 0 or num_rows <= 0:
@@ -300,6 +345,8 @@ def qsa_graph_metadata(
         int(indexer.compress_ratio),
         int(pool.qsa_ring_size),
         int(pool.qsa_compressed_page_size * indexer.compress_ratio),
+        bool(active_pages_only),
+        bool(skip_page_table),
     )
 
 

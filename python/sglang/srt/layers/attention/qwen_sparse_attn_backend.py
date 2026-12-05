@@ -1381,6 +1381,10 @@ class QwenSparseAttnBackend(AttentionBackend):
                 req_to_token=self.req_to_token,
                 pool=pool,
                 seq_offset=seq_offset,
+                active_pages_only=True,
+                skip_page_table=(
+                    mode == 0 and self._mtp_shared_sparse_indices is not None
+                ),
             )
             return
 

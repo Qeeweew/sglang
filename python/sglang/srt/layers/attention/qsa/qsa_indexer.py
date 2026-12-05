@@ -640,15 +640,46 @@ class QSAIndexer(MultiPlatformOp):
             and not is_batch_invariant_mode_enabled()
         )
         if _is_npu and q.device.type == "npu":
-            from sglang.srt.hardware_backend.npu.qwen4 import (
-                qsa_mqa_paged as _npu_qsa_mqa_paged,
-            )
-
             q_eff = (
                 q[:, : self.index_n_heads, :]
                 if q.shape[1] > self.index_n_heads
                 else q
             )
+            if (
+                q_eff.dtype == torch.bfloat16
+                and compressed_cache.dtype == torch.bfloat16
+                and 1 <= q_eff.shape[1] <= 16
+                and q_eff.shape[2] >= 64
+                and q_eff.shape[2] % 64 == 0
+                and 64 <= self.block_topk <= 2048
+                and self.block_topk % 64 == 0
+            ):
+                from sglang.srt.hardware_backend.npu.qwen4 import (
+                    qsa_mqa_paged_topk as _npu_qsa_mqa_paged_topk,
+                )
+
+                block_indices = _npu_qsa_mqa_paged_topk(
+                    q_eff,
+                    compressed_cache,
+                    compressed_page_table,
+                    compressed_lengths,
+                    max_model_len,
+                    topk=self.block_topk,
+                    rows_per_request=rows_per_request,
+                )
+                if defer_expansion:
+                    return block_indices
+                return expand_qsa_block_indices(
+                    block_indices,
+                    query_positions,
+                    sequence_lengths,
+                    compress_ratio=self.compress_ratio,
+                    token_topk=self.token_topk,
+                )
+            from sglang.srt.hardware_backend.npu.qwen4 import (
+                qsa_mqa_paged as _npu_qsa_mqa_paged,
+            )
+
             logits = _npu_qsa_mqa_paged(
                 q_eff,
                 compressed_cache,
