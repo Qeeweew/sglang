@@ -100,8 +100,12 @@ def test_build_grouped_metadata(token_dtype, group_list_type):
         # Deep-prefill BM=256, BN=128 (full 128 KiB L0C, half weight traffic)
         (2048, 512, 16, 256, 128, 256, "deep_256"),
         (256, 2048, 16, 256, 128, 256, "deep_256"),
-        # TP=1 Qwen4 gmm1 & gmm2 shapes
+        # TP=1 Qwen4 gmm1 & gmm2 shapes (BS=1 BN=64, Decode BN=128/BK=512, MTP BM=64/BK=512, Prefill)
+        (2048, 1024, 16, 16, 64, 512, "sparse8"),
         (2048, 1024, 16, 16, 128, 512, "sparse8"),
+        (2048, 1024, 16, 64, 128, 512, "non_aligned"),
+        (512, 2048, 16, 16, 64, 512, "sparse8"),
+        (512, 2048, 16, 64, 128, 512, "non_aligned"),
         (512, 2048, 16, 256, 128, 256, "deep_256"),
     ],
 )
@@ -227,3 +231,23 @@ def test_w8a16_grouped_npu_graph_capture_and_mutated_replay(act_dtype):
         rtol = 1e-2 if act_dtype == torch.bfloat16 else 3e-3
         atol = 2e-2 if act_dtype == torch.bfloat16 else 5e-3
         torch.testing.assert_close(out_buf.float(), ref.float(), rtol=rtol, atol=atol)
+
+
+def test_w8a16_grouped_select_plan_tp1_and_tp2():
+    op = W8A16GroupedGemmOp()
+    dev = torch.device("npu:0")
+    # TP=1 gmm1 (K=2048, N=1024) & gmm2 (K=512, N=2048)
+    assert op.select_plan(2048, 1024, 256, 8, device=dev, bf16=True) == (16, 64, 512)
+    assert op.select_plan(512, 2048, 256, 8, device=dev, bf16=True) == (16, 64, 512)
+    assert op.select_plan(2048, 1024, 256, 1024, device=dev, bf16=True) == (16, 128, 512)
+    assert op.select_plan(512, 2048, 256, 1024, device=dev, bf16=True) == (16, 128, 512)
+    assert op.select_plan(2048, 1024, 256, 2048, device=dev, bf16=True) == (64, 128, 512)
+    assert op.select_plan(512, 2048, 256, 2048, device=dev, bf16=True) == (64, 128, 512)
+    assert op.select_plan(2048, 1024, 256, 65536, device=dev, bf16=True) == (128, 256, 256)
+    assert op.select_plan(512, 2048, 256, 65536, device=dev, bf16=True) == (128, 256, 256)
+    # TP=2 gmm1 (K=2048, N=512) & gmm2 (K=256, N=2048)
+    assert op.select_plan(2048, 512, 256, 8, device=dev, bf16=True) == (16, 64, 512)
+    assert op.select_plan(256, 2048, 256, 8, device=dev, bf16=True) == (16, 64, 256)
+    assert op.select_plan(2048, 512, 256, 1024, device=dev, bf16=True) == (16, 128, 512)
+    assert op.select_plan(256, 2048, 256, 1024, device=dev, bf16=True) == (16, 256, 256)
+    assert op.select_plan(256, 2048, 256, 2048, device=dev, bf16=True) == (64, 256, 256)
