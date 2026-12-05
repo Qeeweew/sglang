@@ -255,10 +255,13 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
 
-        # Qwen4VLProcessor expands the media placeholders of the ids it is given.
+        # Qwen4VLProcessor expands the media placeholders of the ids it is given
+        # directly in token space, so preserve its output without rebuilding.
         self._hf_processor_takes_input_ids = (
             type(_processor).__name__ == "Qwen4VLProcessor"
         )
+        if self._hf_processor_takes_input_ids:
+            self.preserve_processor_input_ids = True
         self.IM_START_TOKEN_ID = hf_config.vision_start_token_id
         self.IM_END_TOKEN_ID = hf_config.vision_end_token_id
         self.IM_TOKEN_ID = hf_config.image_token_id

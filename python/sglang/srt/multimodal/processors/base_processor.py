@@ -752,12 +752,14 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             return self._call_processor(processor, input_text, "cpu", kwargs)
 
     def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
+        call_kwargs = dict(kwargs)
+        if "input_ids" not in call_kwargs:
+            call_kwargs["text"] = [input_text]
         with self._temporary_fast_processor_cuda_pool(processor_device):
             result = processor.__call__(
-                text=[input_text],
                 padding=True,
                 return_tensors="pt",
-                **kwargs,
+                **call_kwargs,
             )
             self._move_processor_output_to_cpu(result)
 

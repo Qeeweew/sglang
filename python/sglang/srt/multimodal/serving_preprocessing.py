@@ -131,7 +131,29 @@ def resolve_hf_image_token_counts(processor, images: List) -> List[int]:
         )
         for image in images
     ]
-    num_image_tokens = processor._get_num_multimodal_tokens(
-        image_sizes=image_sizes
-    ).num_image_tokens
-    return [int(count) for count in num_image_tokens]
+    if hasattr(processor, "_get_num_multimodal_tokens"):
+        num_image_tokens = processor._get_num_multimodal_tokens(
+            image_sizes=image_sizes
+        ).num_image_tokens
+        return [int(count) for count in num_image_tokens]
+    image_processor = getattr(processor, "image_processor", None)
+    merge_size = getattr(image_processor, "merge_size", None)
+    if (
+        image_processor is not None
+        and merge_size is not None
+        and hasattr(image_processor, "get_number_of_image_patches")
+    ):
+        merge_length = int(merge_size) ** 2
+        counts: List[int] = []
+        for height, width in image_sizes:
+            num_patches = image_processor.get_number_of_image_patches(height, width, {})
+            if not isinstance(num_patches, int):
+                raise AttributeError(
+                    f"{type(processor).__name__!r} object has no attribute "
+                    "'_get_num_multimodal_tokens'"
+                )
+            counts.append(num_patches // merge_length)
+        return counts
+    raise AttributeError(
+        f"{type(processor).__name__!r} object has no attribute '_get_num_multimodal_tokens'"
+    )
