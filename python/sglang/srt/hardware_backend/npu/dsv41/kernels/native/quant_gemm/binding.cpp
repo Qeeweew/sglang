@@ -263,16 +263,23 @@ TilePlan select_plan(int64_t k, int64_t n, int64_t experts, int64_t rows, double
             if (w8a16_grouped::valid_tile(k, n, 128, bn, 256, bf16))
                 return {128, bn, 256};
     }
-    // Tier 2: Mid-batch / high-BS MTP verify (12 <= mean < 64 -> BM=64 avoids splitting
-    // 17..64-row hot experts; prefer BK=512 when K>=1024 and N<=1024 for 8 KiB HBM bursts).
-    if (eff_mean > 16.0 || (bound > 16 && eff_mean >= 12.0)) {
-        if (k >= 1024 && n <= 1024 && w8a16_grouped::valid_tile(k, n, 64, 128, 512, bf16))
+    // Tier 2: Mid-batch / high-BS MTP verify (6 <= mean < 64 -> BM=64 avoids splitting
+    // 17..64-row hot experts under skewed routing; prefer BK=512 whenever valid for 8 KiB bursts).
+    if (eff_mean > 16.0 || (bound > 16 && eff_mean >= 6.0)) {
+        if (w8a16_grouped::valid_tile(k, n, 64, 128, 512, bf16))
             return {64, 128, 512};
         for (int64_t bn : {256, 128, 64})
             if (w8a16_grouped::valid_tile(k, n, 64, bn, 256, bf16))
                 return {64, bn, 256};
     }
     // Tier 1: Decode (BM=16) - optimize HBM bandwidth utilization and worker wave balance.
+    // Very small decode batches (rows <= 16, e.g. BS=1..2) benefit strongly from BN=64 for
+    // finer 20-core wave balance and half the initial AIV->AIC panel fill latency.
+    if (rows <= 16) {
+        for (int64_t bk : {512, 256})
+            if (w8a16_grouped::valid_tile(k, n, 16, 64, bk, bf16))
+                return {16, 64, bk};
+    }
     // BK=512 doubles contiguous GM2UB burst length (8 KiB vs 4 KiB) and halves panel transitions.
     const int64_t est_active = std::clamp<int64_t>(
         eff_mean > 0.0 ? int64_t(std::ceil(double(rows) / eff_mean)) : std::min(rows, experts),

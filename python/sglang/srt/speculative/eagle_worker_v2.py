@@ -259,11 +259,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self._maybe_share_embed_before_pool_sizing()
 
     def _maybe_share_embed_before_pool_sizing(self):
-        """Under embedding replication the draft loads its own full embedding table on
-        every rank. Share the target's now, so that copy is freed before the scheduler
-        sizes the KV pool instead of after."""
-        if envs.SGLANG_ENABLE_EMBED_REPLICATION.get():
+        """Under embedding replication or NPU (where draft loads its own embed/lm_head
+        before sharing), bind the target's tensors now and release the duplicate copy
+        before the scheduler sizes the KV pool instead of after."""
+        if envs.SGLANG_ENABLE_EMBED_REPLICATION.get() or _is_npu:
             self._share_target_embed_and_head()
+            if _is_npu:
+                torch.npu.empty_cache()
 
     def _share_target_embed_and_head(self):
         self.init_token_map()
