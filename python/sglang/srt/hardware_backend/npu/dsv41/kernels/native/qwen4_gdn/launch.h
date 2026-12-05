@@ -40,6 +40,10 @@ void qwen4_gdn_move_inter_launch(void *stream, uint32_t blocks, uint8_t *ssm, ui
                                  int64_t num_layers, int64_t num_reqs, int64_t pool_size,
                                  int64_t inter_reqs, int64_t draft_steps, int64_t state_bytes);
 
+void qwen4_gdn_copy_slots_launch(void *stream, uint32_t blocks, uint8_t *state, uint8_t *dst_idx,
+                                 uint8_t *src_idx, uint8_t *step_idx, int64_t num_layers,
+                                 int64_t num_reqs, int64_t pool_size, int64_t state_bytes);
+
 void qwen4_gdn_conv_rollback_launch(void *stream, uint32_t blocks, uint8_t *conv_states,
                                     uint8_t *slots, uint8_t *last_steps, int64_t num_layers,
                                     int64_t num_reqs, int64_t pool_size, int64_t w_ext,

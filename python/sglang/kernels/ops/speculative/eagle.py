@@ -205,7 +205,9 @@ def prepare_verify_commit_outputs(
         last_steps = torch.empty((bs,), device=seq_lens.device, dtype=torch.int64)
         if mamba_track_interval:
             track_steps = torch.empty_like(last_steps)
-        correct = torch.empty_like(accept_lens, memory_format=torch.contiguous_format)
+        correct = torch.empty(
+            accept_lens.shape, dtype=accept_lens.dtype, device=accept_lens.device
+        )
         select = torch.empty_like(last_steps)
         ids = torch.empty((predict.numel(),), device=predict.device, dtype=torch.int64)
     if bs:

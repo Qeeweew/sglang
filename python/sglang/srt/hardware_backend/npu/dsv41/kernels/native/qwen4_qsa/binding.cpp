@@ -239,6 +239,87 @@ void qwen4_qsa_logical_to_physical(const at::Tensor &logical_indices,
                                          ptr(table), ptr(out), M, S, B, R, W);
 }
 
+void qwen4_qsa_graph_metadata(
+    const at::Tensor &seq_lens, const at::Tensor &req_pool_indices,
+    const std::optional<at::Tensor> &extend_lens, const at::Tensor &req_to_token,
+    const at::Tensor &row_seq_lens, const at::Tensor &row_req_pool,
+    const at::Tensor &row_prefix_lens, const at::Tensor &compressed_lens,
+    const at::Tensor &write_locs, const at::Tensor &page_table, const at::Tensor &logical_positions,
+    const at::Tensor &state_slots, const at::Tensor &ring_locs, int64_t bs, int64_t num_rows,
+    int64_t num_padding, int64_t extend_len, int64_t seq_offset, int64_t mode, int64_t ratio,
+    int64_t ring, int64_t full_page) {
+    const auto dev = seq_lens.device();
+    TORCH_CHECK_VALUE(seq_lens.device().is_privateuseone() && seq_lens.is_contiguous() &&
+                          seq_lens.dim() == 1 && seq_lens.size(0) >= bs &&
+                          (seq_lens.scalar_type() == at::kInt ||
+                           seq_lens.scalar_type() == at::kLong),
+                      "seq_lens must be contiguous 1D int32/int64 NPU tensor with size >= bs");
+    TORCH_CHECK_VALUE(req_pool_indices.device() == dev && req_pool_indices.is_contiguous() &&
+                          req_pool_indices.dim() == 1 && req_pool_indices.size(0) >= bs &&
+                          (req_pool_indices.scalar_type() == at::kInt ||
+                           req_pool_indices.scalar_type() == at::kLong),
+                      "req_pool_indices must be contiguous 1D int32/int64 NPU tensor with size >= bs");
+    uint32_t flags = 0u;
+    if (seq_lens.scalar_type() == at::kLong)
+        flags |= 1u;
+    if (req_pool_indices.scalar_type() == at::kLong)
+        flags |= 2u;
+    if (extend_lens.has_value()) {
+        TORCH_CHECK_VALUE(extend_lens->device() == dev && extend_lens->is_contiguous() &&
+                              extend_lens->dim() == 1 && extend_lens->size(0) >= bs &&
+                              (extend_lens->scalar_type() == at::kInt ||
+                               extend_lens->scalar_type() == at::kLong),
+                          "extend_lens must be contiguous 1D int32/int64 NPU tensor");
+        if (extend_lens->scalar_type() == at::kLong)
+            flags |= 4u;
+    }
+    check(req_to_token, at::kInt, dev);
+    TORCH_CHECK_VALUE(req_to_token.dim() == 2, "req_to_token must be 2D [num_slots, row_stride]");
+    const int64_t num_req_slots = req_to_token.size(0);
+    const int64_t row_stride = req_to_token.size(1);
+
+    check(row_seq_lens, at::kInt, dev, {num_rows});
+    check(row_req_pool, at::kInt, dev, {num_rows});
+    check(row_prefix_lens, at::kInt, dev, {num_rows});
+    check(compressed_lens, at::kInt, dev, {num_rows});
+    check(write_locs, at::kInt, dev, {num_rows});
+    check(page_table, at::kInt, dev);
+    TORCH_CHECK_VALUE(page_table.dim() == 2 && page_table.size(0) == num_rows,
+                      "page_table must be [num_rows, max_pages]");
+    const int64_t max_pages = page_table.size(1);
+    check(logical_positions, at::kInt, dev, {num_rows});
+    check(state_slots, at::kLong, dev, {num_rows});
+    check(ring_locs, at::kInt, dev, {num_rows, ratio});
+    TORCH_CHECK_VALUE(mode >= 0 && mode <= 2 && ratio >= 1 && ring >= 1 && full_page >= 1,
+                      "invalid QSA graph metadata parameters");
+    if (bs <= 0 || num_rows <= 0)
+        return;
+
+    const uint32_t vector_cores = u32(core_count(seq_lens.get_device(), false));
+    c10_npu::NPUGuard guard(dev);
+    auto stream = c10_npu::getCurrentNPUStream(seq_lens.get_device());
+    track(seq_lens, stream);
+    track(req_pool_indices, stream);
+    track(extend_lens, stream);
+    track(req_to_token, stream);
+    track(row_seq_lens, stream);
+    track(row_req_pool, stream);
+    track(row_prefix_lens, stream);
+    track(compressed_lens, stream);
+    track(write_locs, stream);
+    track(page_table, stream);
+    track(logical_positions, stream);
+    track(state_slots, stream);
+    track(ring_locs, stream);
+
+    qwen4_qsa_graph_metadata_launch(
+        stream.stream(), vector_cores, ptr(seq_lens), ptr(req_pool_indices), ptr(extend_lens),
+        ptr(req_to_token), ptr(row_seq_lens), ptr(row_req_pool), ptr(row_prefix_lens),
+        ptr(compressed_lens), ptr(write_locs), ptr(page_table), ptr(logical_positions),
+        ptr(state_slots), ptr(ring_locs), bs, num_rows, num_padding, extend_len, seq_offset, mode,
+        num_req_slots, row_stride, max_pages, ratio, ring, full_page, flags);
+}
+
 } // namespace
 
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
@@ -259,5 +340,13 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("qwen4_qsa_logical_to_physical(Tensor logical_indices, Tensor sequence_ids, Tensor "
           "sequence_lengths, Tensor? row_map, Tensor table, Tensor(a!) out) -> ()",
           &qwen4_qsa_logical_to_physical);
+    m.def("qwen4_qsa_graph_metadata(Tensor seq_lens, Tensor req_pool_indices, "
+          "Tensor? extend_lens, Tensor req_to_token, Tensor(a!) row_seq_lens, "
+          "Tensor(b!) row_req_pool, Tensor(c!) row_prefix_lens, Tensor(d!) compressed_lens, "
+          "Tensor(e!) write_locs, Tensor(f!) page_table, Tensor(g!) logical_positions, "
+          "Tensor(h!) state_slots, Tensor(i!) ring_locs, int bs, int num_rows, "
+          "int num_padding, int extend_len, int seq_offset, int mode, int ratio, "
+          "int ring, int full_page) -> ()",
+          &qwen4_qsa_graph_metadata);
 }
 } // namespace native_host

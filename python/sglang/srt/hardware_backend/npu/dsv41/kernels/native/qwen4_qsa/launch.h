@@ -31,4 +31,13 @@ void qwen4_qsa_logical_to_physical_launch(void *stream, uint32_t vector_cores,
                                           uint8_t *sequence_lengths, uint8_t *row_map,
                                           uint8_t *table, uint8_t *out, int64_t M, int64_t S,
                                           int64_t B, int64_t R, int64_t W);
+
+void qwen4_qsa_graph_metadata_launch(
+    void *stream, uint32_t vector_cores, uint8_t *seq_lens, uint8_t *req_pool,
+    uint8_t *extend_lens, uint8_t *req_to_token, uint8_t *row_seq_lens, uint8_t *row_req_pool,
+    uint8_t *row_prefix_lens, uint8_t *compressed_lens, uint8_t *write_locs, uint8_t *page_table,
+    uint8_t *logical_positions, uint8_t *state_slots, uint8_t *ring_locs, int64_t bs,
+    int64_t num_rows, int64_t num_padding, int64_t extend_len, int64_t seq_offset, int64_t mode,
+    int64_t num_req_slots, int64_t row_stride, int64_t max_pages, int64_t ratio, int64_t ring,
+    int64_t full_page, uint32_t flags);
 }

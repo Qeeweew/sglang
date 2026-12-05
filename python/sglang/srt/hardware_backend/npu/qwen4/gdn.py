@@ -416,6 +416,22 @@ def gdn_move_intermediate_cache(
     )
 
 
+def gdn_copy_slots(
+    state: torch.Tensor,
+    dst_indices: torch.Tensor,
+    src_indices: torch.Tensor,
+    step_indices: torch.Tensor,
+) -> None:
+    if dst_indices.numel() == 0:
+        return
+    _native_lib().qwen4_gdn_copy_slots(
+        state,
+        dst_indices.to(torch.int64).contiguous(),
+        src_indices.to(torch.int64).contiguous(),
+        step_indices.to(torch.int64).contiguous(),
+    )
+
+
 def gdn_conv_state_rollback(
     conv_states: torch.Tensor,
     slot_indices: torch.Tensor,

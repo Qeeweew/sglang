@@ -489,4 +489,38 @@ struct LogicalToPhysicalPlan {
     }
 };
 
+// ---------------------------------------------------------------------------
+// 8. Graph Replay Metadata Builder Plan (AIV-only, 3-Bank Aligned DMA)
+// ---------------------------------------------------------------------------
+struct GraphMetadataPlan {
+    static constexpr uint32_t kRowTile = 256u;
+    static constexpr uint32_t kPageTile = 256u;
+    static constexpr uint32_t kRingElems = 2048u; // >= 256 * 8 int32s
+    static constexpr uint32_t kRowI32Bytes = kRowTile * uint32_t(sizeof(int32_t));   // 1024 B
+    static constexpr uint32_t kRowI64Bytes = kRowTile * uint32_t(sizeof(int64_t));   // 2048 B
+    static constexpr uint32_t kRingBytes = kRingElems * uint32_t(sizeof(int32_t));   // 8192 B
+    static constexpr uint32_t kPageTileBytes = kPageTile * uint32_t(sizeof(int32_t)); // 1024 B
+
+    // Bank 0: core-0 per-row scalar metadata staging buffers
+    static constexpr uint32_t ub_row_seq = 0u;
+    static constexpr uint32_t ub_row_req = ub_row_seq + kRowI32Bytes;
+    static constexpr uint32_t ub_row_pre = ub_row_req + kRowI32Bytes;
+    static constexpr uint32_t ub_cmp_len = ub_row_pre + kRowI32Bytes;
+    static constexpr uint32_t ub_wloc = ub_cmp_len + kRowI32Bytes;
+    static constexpr uint32_t ub_lpos = ub_wloc + kRowI32Bytes;
+    static constexpr uint32_t ub_sslot = ub_lpos + kRowI32Bytes;
+    static constexpr uint32_t ub_rloc = ub_sslot + kRowI64Bytes;
+    static constexpr uint32_t bank0_end = ub_rloc + kRingBytes;
+
+    // Bank 1: double-buffered page-table output tiles across all AIV workers
+    static constexpr uint32_t ub_pt_0 = kUbBankBytes;
+    static constexpr uint32_t ub_pt_1 = ub_pt_0 + kPageTileBytes;
+    static constexpr uint32_t bank1_end = ub_pt_1 + kPageTileBytes;
+
+    static constexpr bool fits() {
+        return bank0_end <= kUbBankBytes && bank1_end <= 2u * kUbBankBytes &&
+               (kRowI32Bytes % kDmaBlockBytes) == 0u && (kPageTileBytes % kDmaBlockBytes) == 0u;
+    }
+};
+
 } // namespace qwen4_qsa

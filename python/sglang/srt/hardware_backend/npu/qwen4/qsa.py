@@ -186,3 +186,60 @@ def qsa_logical_to_physical(
         return out
     _native_lib().qwen4_qsa_logical_to_physical(li, sids, slens, rmap, tbl, out)
     return out
+
+
+def qsa_graph_metadata(
+    *,
+    mode: int,
+    bs: int,
+    num_rows: int,
+    seq_lens: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    extend_lens: Optional[torch.Tensor],
+    extend_len: int,
+    num_padding: int,
+    metadata,
+    req_to_token: torch.Tensor,
+    pool,
+    seq_offset: int = 0,
+) -> None:
+    """Bare Ascend C AIV sync-free QSA graph replay metadata builder (decode/verify/draft_extend)."""
+    if bs <= 0 or num_rows <= 0:
+        return
+    indexer = metadata.indexer_metadata
+    sl = seq_lens if seq_lens.is_contiguous() else seq_lens.contiguous()
+    rp = (
+        req_pool_indices
+        if req_pool_indices.is_contiguous()
+        else req_pool_indices.contiguous()
+    )
+    el = (
+        None
+        if extend_lens is None
+        else (extend_lens if extend_lens.is_contiguous() else extend_lens.contiguous())
+    )
+    rtt = req_to_token if req_to_token.is_contiguous() else req_to_token.contiguous()
+    _native_lib().qwen4_qsa_graph_metadata(
+        sl,
+        rp,
+        el,
+        rtt,
+        metadata.sequence_lengths,
+        metadata.row_req_pool_indices,
+        indexer.graph_prefix_lengths,
+        indexer.graph_compressed_lengths,
+        indexer.graph_write_locs,
+        indexer.graph_compressed_page_table,
+        indexer.decode_logical_positions,
+        indexer.pending_ring_slots,
+        indexer.graph_ring_group_locs,
+        int(bs),
+        int(num_rows),
+        int(num_padding),
+        int(extend_len),
+        int(seq_offset),
+        int(mode),
+        int(indexer.compress_ratio),
+        int(pool.qsa_ring_size),
+        int(pool.qsa_compressed_page_size * indexer.compress_ratio),
+    )

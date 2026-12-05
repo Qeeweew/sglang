@@ -363,19 +363,25 @@ void qwen4_gdn_move_intermediate_cache(const at::Tensor &ssm_states,
                                        const at::Tensor &dst_indices,
                                        const at::Tensor &src_indices,
                                        const at::Tensor &step_indices) {
-    TORCH_CHECK_VALUE(ssm_states.dim() == 5 && intermediate_state_cache.dim() == 6,
-                      "ssm_states [L,pool,H,V,K], intermediate [L,N_inter,W,H,V,K]");
+    TORCH_CHECK_VALUE(ssm_states.dim() >= 3 && intermediate_state_cache.dim() == ssm_states.dim() + 1,
+                      "ssm_states [L,pool,...], intermediate [L,N_inter,W,...]");
     TORCH_CHECK_VALUE(ssm_states.device().is_privateuseone() && ssm_states.is_contiguous() &&
                           intermediate_state_cache.device() == ssm_states.device() &&
                           intermediate_state_cache.is_contiguous() &&
-                          ssm_states.scalar_type() == intermediate_state_cache.scalar_type(),
+                          ssm_states.scalar_type() == intermediate_state_cache.scalar_type() &&
+                          ssm_states.size(0) == intermediate_state_cache.size(0),
                       "ssm_states and intermediate_state_cache must be contiguous NPU tensors");
+    int64_t elem_per_entry = 1;
+    for (int64_t d = 2; d < ssm_states.dim(); ++d) {
+        TORCH_CHECK_VALUE(ssm_states.size(d) == intermediate_state_cache.size(d + 1),
+                          "trailing state dimensions must match between dst and intermediate src");
+        elem_per_entry *= ssm_states.size(d);
+    }
     const int64_t num_layers = ssm_states.size(0);
     const int64_t pool_size = ssm_states.size(1);
     const int64_t inter_reqs = intermediate_state_cache.size(1);
     const int64_t draft_steps = intermediate_state_cache.size(2);
-    const int64_t state_bytes =
-        ssm_states.size(2) * ssm_states.size(3) * ssm_states.size(4) * ssm_states.element_size();
+    const int64_t state_bytes = elem_per_entry * ssm_states.element_size();
     check(dst_indices, at::kLong, ssm_states.device());
     const int64_t num_reqs = dst_indices.size(0);
     check(src_indices, at::kLong, ssm_states.device(), {num_reqs});
@@ -396,6 +402,38 @@ void qwen4_gdn_move_intermediate_cache(const at::Tensor &ssm_states,
                                 ptr(intermediate_state_cache), ptr(dst_indices), ptr(src_indices),
                                 ptr(step_indices), num_layers, num_reqs, pool_size, inter_reqs,
                                 draft_steps, state_bytes);
+}
+
+void qwen4_gdn_copy_slots(const at::Tensor &state, const at::Tensor &dst_indices,
+                          const at::Tensor &src_indices, const at::Tensor &step_indices) {
+    TORCH_CHECK_VALUE(state.dim() >= 3 && state.device().is_privateuseone() &&
+                          state.is_contiguous(),
+                      "state must be contiguous [L, pool, ...] on NPU");
+    const int64_t num_layers = state.size(0);
+    const int64_t pool_size = state.size(1);
+    int64_t elem_per_entry = 1;
+    for (int64_t d = 2; d < state.dim(); ++d) {
+        elem_per_entry *= state.size(d);
+    }
+    const int64_t state_bytes = elem_per_entry * state.element_size();
+    check(dst_indices, at::kLong, state.device());
+    const int64_t num_reqs = dst_indices.size(0);
+    check(src_indices, at::kLong, state.device(), {num_reqs});
+    check(step_indices, at::kLong, state.device(), {num_reqs});
+    if (num_layers == 0 || num_reqs == 0 || state_bytes == 0)
+        return;
+
+    const uint32_t blocks = u32(core_count(state.get_device()));
+    c10_npu::NPUGuard guard(state.device());
+    auto stream = c10_npu::getCurrentNPUStream(state.get_device());
+    track(state, stream);
+    track(dst_indices, stream);
+    track(src_indices, stream);
+    track(step_indices, stream);
+
+    qwen4_gdn_copy_slots_launch(stream.stream(), blocks, ptr(state), ptr(dst_indices),
+                                ptr(src_indices), ptr(step_indices), num_layers, num_reqs,
+                                pool_size, state_bytes);
 }
 
 void qwen4_gdn_conv_state_rollback(const at::Tensor &conv_states, const at::Tensor &slot_indices,
@@ -452,6 +490,9 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
           "Tensor intermediate_state_cache, Tensor dst_indices, Tensor src_indices, "
           "Tensor step_indices) -> ()",
           &qwen4_gdn_move_intermediate_cache);
+    m.def("qwen4_gdn_copy_slots(Tensor(a!) state, Tensor dst_indices, "
+          "Tensor src_indices, Tensor step_indices) -> ()",
+          &qwen4_gdn_copy_slots);
     m.def("qwen4_gdn_conv_state_rollback(Tensor(a!) conv_states, Tensor slot_indices, "
           "Tensor last_steps, int draft_token_num) -> ()",
           &qwen4_gdn_conv_state_rollback);
