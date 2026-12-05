@@ -943,3 +943,270 @@ def test_qsa_indexer_prep_bf16_cos_sin_cache(use_3d):
     assert torch.equal(comp_bf16.cpu(), comp_f32.cpu())
 
 
+@pytest.mark.parametrize(
+    "M,Hq,D,page_size,rpr,max_len,topk",
+    [
+        (1, 4, 128, 16, 1, 2048, 512),
+        (4, 4, 128, 16, 4, 4096, 512),
+        (8, 4, 128, 16, 4, 8192, 512),
+        (24, 4, 128, 16, 1, 2048, 512),
+        (96, 4, 128, 16, 4, 4096, 512),
+        (4, 4, 256, 16, 4, 2048, 512),
+        (4, 8, 128, 16, 4, 2048, 512),
+        (4, 4, 128, 1, 4, 1024, 512),
+    ],
+)
+def test_qsa_mqa_paged_topk_parity_and_graph(M, Hq, D, page_size, rpr, max_len, topk):
+    from sglang.srt.hardware_backend.npu.qwen4 import qsa_mqa_paged, qsa_mqa_paged_topk
+
+    torch.manual_seed(1234 + M + D + page_size)
+    max_pages = (max_len + page_size - 1) // page_size
+    num_pages = max_pages + 32
+    q = torch.randn((M, Hq, D), dtype=torch.bfloat16, device="npu") * 0.5
+    kc = torch.randn((num_pages, page_size, 1, D), dtype=torch.bfloat16, device="npu") * 0.5
+    num_reqs = M // rpr
+    req_pt = torch.randint(0, num_pages, (num_reqs, max_pages), dtype=torch.int32, device="npu")
+    pt = req_pt.repeat_interleave(rpr, dim=0).contiguous()
+
+    # Cover boundary lengths: 0, <topk, ==topk, ==topk+1, partial tile, full max_len.
+    base_lens = [0, 1, 63, 64, topk - 1, topk, topk + 1, topk + 88, max_len - 7, max_len]
+    ctx_list = [min(base_lens[i % len(base_lens)], max_len) for i in range(M)]
+    ctx = torch.tensor(ctx_list, dtype=torch.int32, device="npu")
+
+    idx = qsa_mqa_paged_topk(q, kc, pt, ctx, max_len, topk=topk, rows_per_request=rpr)
+    logits = qsa_mqa_paged(q, kc, pt, ctx, max_len, rows_per_request=rpr)
+    torch.npu.synchronize()
+
+    idx_cpu = idx.cpu()
+    logits_cpu = logits.cpu()
+    for r in range(M):
+        ec = ctx_list[r]
+        row_idx = idx_cpu[r]
+        if ec <= topk:
+            assert torch.equal(row_idx[:ec], torch.arange(ec, dtype=torch.int32))
+            assert (row_idx[ec:] == -1).all()
+        else:
+            assert (row_idx >= 0).all() and (row_idx < ec).all()
+            assert torch.unique(row_idx).numel() == topk
+            got_scores = logits_cpu[r, row_idx.long()]
+            ref_scores = torch.topk(logits_cpu[r, :ec], topk).values
+            torch.testing.assert_close(
+                torch.sort(got_scores, descending=True).values, ref_scores, atol=0.0, rtol=0.0
+            )
+
+    # Verify NPU Graph capture & replay with mutated lengths (covering trivial <-> scored flip).
+    if M == 4 and Hq == 4 and D == 128 and page_size == 16:
+        stream = torch.npu.Stream()
+        g = torch.npu.NPUGraph()
+        with torch.npu.graph(g, stream=stream, auto_dispatch_capture=True):
+            g_out = qsa_mqa_paged_topk(q, kc, pt, ctx, max_len, topk=topk, rows_per_request=rpr)
+        for new_lens in ([10, 11, 12, 13], [511, 512, 513, 514], [max_len - 3, max_len - 2, max_len - 1, max_len]):
+            ctx.copy_(torch.tensor(new_lens, dtype=torch.int32, device="npu"))
+            g.replay()
+            ref_logits = qsa_mqa_paged(q, kc, pt, ctx, max_len, rows_per_request=rpr)
+            torch.npu.synchronize()
+            out_cpu = g_out.cpu()
+            rl_cpu = ref_logits.cpu()
+            for r, ec in enumerate(new_lens):
+                if ec <= topk:
+                    assert torch.equal(out_cpu[r, :ec], torch.arange(ec, dtype=torch.int32))
+                    assert (out_cpu[r, ec:] == -1).all()
+                else:
+                    assert torch.unique(out_cpu[r]).numel() == topk
+                    got_s = torch.sort(rl_cpu[r, out_cpu[r].long()], descending=True).values
+                    ref_s = torch.topk(rl_cpu[r, :ec], topk).values
+                    torch.testing.assert_close(got_s, ref_s, atol=0.0, rtol=0.0)
+
+
+def test_qsa_mqa_paged_topk_1m_context():
+    """Verify fused MQA+TopK at full 1M context (262,144 compressed blocks, 16,384 pages)."""
+    from sglang.srt.hardware_backend.npu.qwen4 import qsa_mqa_paged_topk
+
+    torch.manual_seed(2026)
+    M, Hq, D, page_size, topk = 4, 4, 128, 16, 512
+    max_pages = 16384  # 16384 * 16 = 262,144 compressed blocks = 1,048,576 tokens
+    max_len = max_pages * page_size
+    num_phys_pages = 256  # Reuse 256 physical pages via page_table for fast memory footprint
+    q = torch.randn((M, Hq, D), dtype=torch.bfloat16, device="npu") * 0.5
+    kc = torch.randn((num_phys_pages, page_size, 1, D), dtype=torch.bfloat16, device="npu") * 0.5
+    # Inject a high-scoring physical page for row 3 at logical pages spanning [0..16383]
+    hot_phys = num_phys_pages - 1
+    kc[hot_phys].copy_(q[3, 0].view(1, 1, D).expand(page_size, 1, D) * 4.0)
+
+    pt_req = torch.randint(0, num_phys_pages - 1, (1, max_pages), dtype=torch.int32, device="npu")
+    hot_logical_pages = [0, 17, 8191, 8192, 16383]
+    for lp in hot_logical_pages:
+        pt_req[0, lp] = hot_phys
+    pt = pt_req.expand(M, max_pages).contiguous()
+    ctx = torch.tensor([0, 256, 512, max_len], dtype=torch.int32, device="npu")
+
+    out = qsa_mqa_paged_topk(q, kc, pt, ctx, max_len, topk=topk, rows_per_request=4)
+    torch.npu.synchronize()
+    out_cpu = out.cpu()
+    assert (out_cpu[0] == -1).all()
+    assert torch.equal(out_cpu[1, :256], torch.arange(256, dtype=torch.int32))
+    assert (out_cpu[1, 256:] == -1).all()
+    assert torch.equal(out_cpu[2], torch.arange(512, dtype=torch.int32))
+    row3 = out_cpu[3]
+    assert (row3 >= 0).all() and (row3 < max_len).all()
+    assert torch.unique(row3).numel() == topk
+    # All 5 * 16 = 80 blocks from the 5 hot logical pages (including page 16383 at 1M!) must win.
+    row3_set = set(row3.tolist())
+    for lp in hot_logical_pages:
+        for off in range(page_size):
+            assert (lp * page_size + off) in row3_set
+
+
+def test_qsa_1m_dual_bank_physical_lookup():
+    """Verify dual-bank UB-cached lookup at full 1M context (W=1,048,576, 16,384 pages)."""
+    from sglang.srt.hardware_backend.npu.qwen4 import (
+        qsa_expand_blocks_to_physical,
+        qsa_logical_to_physical,
+    )
+
+    torch.manual_seed(1048576)
+    page_size = 64
+    num_pages = 16384
+    W = num_pages * page_size  # exact 1,048,576
+    R = 2
+    # Page-aligned physical slot table: row 1 maps logical page p -> physical page ((p*7 + 3) % 16384)
+    p_ids = (torch.arange(num_pages, dtype=torch.int32) * 7 + 3) % num_pages
+    row1 = (p_ids.unsqueeze(1) * page_size + torch.arange(page_size, dtype=torch.int32)).reshape(-1)
+    table = torch.zeros((R, W), dtype=torch.int32, device="npu")
+    table[1].copy_(row1.to("npu"))
+
+    # Test logical_to_physical across low bank (<512K), exact split (512K-1, 512K), and 1M tail.
+    M, S = 4, 2051
+    li_cpu = torch.randint(0, W, (M, S), dtype=torch.int32)
+    boundary = [0, 63, 64, 8191 * 64 + 63, 8192 * 64, 8192 * 64 + 17, W - 2, W - 1, -1, W]
+    for i, v in enumerate(boundary):
+        li_cpu[:, i] = v
+    sids = torch.arange(M, dtype=torch.int32, device="npu")
+    slens = torch.tensor([512 * 1024, 512 * 1024 + 64, W - 1, W], dtype=torch.int32, device="npu")
+    rmap = torch.ones((M,), dtype=torch.int32, device="npu")
+    got = qsa_logical_to_physical(li_cpu.to("npu"), sids, slens, table, row_map=rmap, page_size=page_size)
+    torch.npu.synchronize()
+
+    got_cpu = got.cpu()
+    slens_cpu = slens.cpu()
+    for r in range(M):
+        lim = int(slens_cpu[r])
+        li_r = li_cpu[r]
+        valid = (li_r >= 0) & (li_r < lim)
+        ref = torch.where(valid, row1[li_r.clamp(0, W - 1).long()], torch.tensor(-1, dtype=torch.int32))
+        assert torch.equal(got_cpu[r], ref)
+
+    # Test expand_blocks_to_physical across low/high banks up to token 1,048,575.
+    blk_cpu = torch.randint(0, W // 4, (M, 512), dtype=torch.int32)
+    blk_cpu[:, 0] = 0
+    blk_cpu[:, 1] = 8191 * 16 + 15
+    blk_cpu[:, 2] = 8192 * 16
+    blk_cpu[:, 3] = (W // 4) - 1
+    blk_cpu[:, 511] = -1
+    qpos = (slens - 1).to(torch.int32)
+    got_exp = qsa_expand_blocks_to_physical(
+        blk_cpu.to("npu"), qpos, slens, table, compress_ratio=4, token_topk=2048,
+        sequence_ids=sids, row_map=rmap, page_size=page_size,
+    )
+    torch.npu.synchronize()
+    exp_cpu = got_exp.cpu()
+    for r in range(M):
+        lim = int(slens_cpu[r])
+        expected = []
+        for b in blk_cpu[r].tolist():
+            if b >= 0:
+                for o in range(4):
+                    t = b * 4 + o
+                    if 0 <= t < lim:
+                        expected.append(int(row1[t]))
+        vis = int(qpos[r].item()) + 1
+        tstart = (vis // 4) * 4
+        for t in range(tstart, vis):
+            if 0 <= t < lim:
+                expected.append(int(row1[t]))
+        expected = expected[:2051] + [-1] * max(0, 2051 - len(expected))
+        assert exp_cpu[r].tolist() == expected
+
+
+def test_qsa_graph_metadata_1m_active_and_skip():
+    """Verify active_pages_only and skip_page_table at 1M max_pages=16,384."""
+    from types import SimpleNamespace
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_graph_metadata
+
+    max_pages = 16384
+    full_page = 64
+    ratio, cpage, ring = 4, 16, 8
+    W = max_pages * full_page
+    bs, extend_len = 4, 4
+    num_rows = bs * extend_len
+    rtt = torch.zeros((4, W), dtype=torch.int32, device="npu")
+    p_ids = (torch.arange(max_pages, dtype=torch.int32) * 3 + 1) % max_pages
+    rtt[1].copy_((p_ids.unsqueeze(1) * full_page + torch.arange(full_page)).reshape(-1).to("npu"))
+    rtt[2].copy_(((p_ids + 5) % max_pages).unsqueeze(1).mul(full_page).add(torch.arange(full_page)).reshape(-1).to("npu"))
+
+    pt = torch.full((num_rows, max_pages), -99, dtype=torch.int32, device="npu")
+    indexer = SimpleNamespace(
+        compress_ratio=ratio,
+        graph_prefix_lengths=torch.zeros(num_rows, dtype=torch.int32, device="npu"),
+        graph_compressed_lengths=torch.zeros(num_rows, dtype=torch.int32, device="npu"),
+        graph_write_locs=torch.zeros(num_rows, dtype=torch.int32, device="npu"),
+        graph_compressed_page_table=pt,
+        decode_logical_positions=torch.zeros(num_rows, dtype=torch.int32, device="npu"),
+        pending_ring_slots=torch.zeros(num_rows, dtype=torch.int64, device="npu"),
+        graph_ring_group_locs=torch.zeros((num_rows, ratio), dtype=torch.int32, device="npu"),
+    )
+    meta = SimpleNamespace(
+        sequence_lengths=torch.zeros(num_rows, dtype=torch.int32, device="npu"),
+        row_req_pool_indices=torch.zeros(num_rows, dtype=torch.int32, device="npu"),
+        indexer_metadata=indexer,
+    )
+    pool = SimpleNamespace(qsa_ring_size=ring, qsa_compressed_page_size=cpage)
+    # Req 0: short (seq_len=256 -> 5 pages), Req 1: full 1M (1,048,572 + 4 -> 16384 pages), Reqs 2-3: padding
+    seq_lens = torch.tensor([256, W - 4, 1, 1], dtype=torch.int32, device="npu")
+    req_pool = torch.tensor([1, 2, 0, 0], dtype=torch.int32, device="npu")
+
+    qsa_graph_metadata(
+        mode=1, bs=bs, num_rows=num_rows, seq_lens=seq_lens, req_pool_indices=req_pool,
+        extend_lens=None, extend_len=extend_len, num_padding=2, metadata=meta,
+        req_to_token=rtt, pool=pool, active_pages_only=True, skip_page_table=False,
+    )
+    torch.npu.synchronize()
+    pt_cpu = pt.cpu()
+    # Req 0 rows 0..3: first 5 pages filled accurately, tail past page 8 untouched (-99)
+    assert torch.equal(pt_cpu[0, :5], p_ids[:5])
+    assert torch.equal(pt_cpu[3, :5], p_ids[:5])
+    assert (pt_cpu[0, 512:] == -99).all()
+    # Req 1 rows 4..7: all 16,384 pages filled accurately
+    expected_r2 = (p_ids + 5) % max_pages
+    assert torch.equal(pt_cpu[4], expected_r2)
+    assert torch.equal(pt_cpu[7], expected_r2)
+    # Padding rows 8..15: completely untouched (-99)
+    assert (pt_cpu[8:] == -99).all()
+
+    # Verify skip_page_table leaves page_table untouched while still updating row metadata
+    pt.fill_(-77)
+    qsa_graph_metadata(
+        mode=0, bs=bs, num_rows=bs, seq_lens=seq_lens, req_pool_indices=req_pool,
+        extend_lens=None, extend_len=0, num_padding=2,
+        metadata=SimpleNamespace(
+            sequence_lengths=meta.sequence_lengths[:bs],
+            row_req_pool_indices=meta.row_req_pool_indices[:bs],
+            indexer_metadata=SimpleNamespace(
+                compress_ratio=ratio,
+                graph_prefix_lengths=indexer.graph_prefix_lengths[:bs],
+                graph_compressed_lengths=indexer.graph_compressed_lengths[:bs],
+                graph_write_locs=indexer.graph_write_locs[:bs],
+                graph_compressed_page_table=pt[:bs],
+                decode_logical_positions=indexer.decode_logical_positions[:bs],
+                pending_ring_slots=indexer.pending_ring_slots[:bs],
+                graph_ring_group_locs=indexer.graph_ring_group_locs[:bs],
+            ),
+        ),
+        req_to_token=rtt, pool=pool, seq_offset=1, active_pages_only=True, skip_page_table=True,
+    )
+    torch.npu.synchronize()
+    assert (pt.cpu() == -77).all()
+    assert meta.sequence_lengths[:2].cpu().tolist() == [257, W - 3]
+
+
+

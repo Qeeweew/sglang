@@ -172,6 +172,51 @@ def qsa_mqa_paged(
     return logits
 
 
+def qsa_mqa_paged_topk(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    context_lens: torch.Tensor,
+    max_model_len: int,
+    topk: int = 512,
+    rows_per_request: int = 1,
+) -> torch.Tensor:
+    m, h_q, d = q.shape
+    topk_i = int(topk)
+    if (
+        q.device.type == "npu"
+        and q.dtype == torch.bfloat16
+        and k_cache.dtype == torch.bfloat16
+        and 1 <= h_q <= 16
+        and d >= 64
+        and d % 64 == 0
+        and 64 <= topk_i <= 2048
+        and topk_i % 64 == 0
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+            qsa_mqa_paged_topk as _native_qsa_mqa_paged_topk,
+        )
+
+        return _native_qsa_mqa_paged_topk(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            max_model_len,
+            topk=topk_i,
+            rows_per_request=rows_per_request,
+        )
+    logits = qsa_mqa_paged(
+        q,
+        k_cache,
+        page_table,
+        context_lens,
+        max_model_len,
+        rows_per_request=rows_per_request,
+    )
+    return qsa_topk(logits, context_lens, topk_i, starts=None, premasked=True)
+
+
 def qsa_topk(
     logits: torch.Tensor,
     lengths: torch.Tensor,
@@ -312,6 +357,7 @@ __all__ = [
     "grouped_gemma_rmsnorm",
     "qsa_mqa_packed",
     "qsa_mqa_paged",
+    "qsa_mqa_paged_topk",
     "qsa_topk",
     "qsa_expand_blocks",
     "qsa_expand_blocks_to_physical",

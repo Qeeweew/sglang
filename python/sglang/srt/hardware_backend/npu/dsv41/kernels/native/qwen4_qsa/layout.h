@@ -254,6 +254,142 @@ template <uint32_t Hq, uint32_t Dim, uint32_t PageSize> struct MqaPagedPlan {
 };
 
 // ---------------------------------------------------------------------------
+// 3b. Fused Weight-free MQA Paged + Online Top-K Plan (Decode/Verify, 1C2V Mixed)
+//     Streams K-tiles through AIC -> AIV hardware vbitsort/vmrgsort4 with zero-loss
+//     threshold filtering (asc_gt_scalar + vreducev2). Eliminates [M, max_model_len]
+//     FP32 logits allocation, -inf suffix blast, and aclnnTopk across up to 1M context.
+// ---------------------------------------------------------------------------
+QWEN4_QSA_API inline constexpr int64_t mqa_paged_topk_groups(int64_t M, int64_t rpr, uint32_t Hq) {
+    if (M <= 0)
+        return 0;
+    const int64_t eff_rpr = (rpr >= 1 && (M % rpr) == 0) ? rpr : 1;
+    const int64_t max_gq = int64_t(mqa_paged_max_group_q(Hq));
+    const int64_t gpr = (eff_rpr + max_gq - 1) / max_gq;
+    return (M / eff_rpr) * gpr;
+}
+
+QWEN4_QSA_API inline constexpr int64_t mqa_paged_topk_max_splits(int64_t M, int64_t rpr,
+                                                                 uint32_t Hq, uint32_t cube_cores) {
+    const int64_t ng = mqa_paged_topk_groups(M, rpr, Hq);
+    if (ng <= 0 || ng >= int64_t(cube_cores))
+        return 1;
+    return (int64_t(cube_cores) + ng - 1) / ng;
+}
+
+QWEN4_QSA_API inline constexpr uint64_t mqa_paged_topk_rank_offset(uint32_t cube_cores,
+                                                                   uint32_t Hq, uint32_t Dim,
+                                                                   uint32_t PageSize) {
+    return uint64_t(cube_cores) * uint64_t(mqa_paged_ws_core_bytes(Hq, Dim, PageSize));
+}
+
+QWEN4_QSA_API inline constexpr uint64_t mqa_paged_topk_ws_bytes(uint32_t cube_cores, int64_t M,
+                                                                int64_t rpr, uint32_t Hq,
+                                                                uint32_t Dim, uint32_t PageSize,
+                                                                uint32_t TopK) {
+    const uint64_t score_bytes = mqa_paged_topk_rank_offset(cube_cores, Hq, Dim, PageSize);
+    const int64_t max_splits = mqa_paged_topk_max_splits(M, rpr, Hq, cube_cores);
+    const uint64_t rank_bytes =
+        (max_splits > 1)
+            ? uint64_t(M) * uint64_t(max_splits) * uint64_t(TopK) * 2ull * sizeof(float)
+            : 0ull;
+    return score_bytes + rank_bytes;
+}
+
+template <uint32_t Hq, uint32_t Dim, uint32_t PageSize, uint32_t TopK> struct MqaPagedTopkPlan {
+    static constexpr uint32_t kHq = Hq;
+    static constexpr uint32_t kD = Dim;
+    static constexpr uint32_t kPageSize = PageSize;
+    static constexpr uint32_t kTopK = TopK;
+    static constexpr uint32_t kMaxGroupQ = mqa_paged_max_group_q(Hq);
+    static constexpr uint32_t kLocalQ = (kMaxGroupQ + 1u) / 2u;
+    static constexpr uint32_t kMRows = align_up(kMaxGroupQ * Hq, 16u);
+    static constexpr uint32_t kKTile = mqa_paged_k_tile(Dim, PageSize);
+    static constexpr uint32_t kDot = (kKTile >= 512u) ? 32u : 64u;
+    static constexpr uint32_t kKTileReps = kKTile / kFp32VecElems;
+    static constexpr uint32_t kSlots = 2u;
+    static constexpr uint32_t kPairFloats = 2u * TopK;
+
+    // L1 / L0A / L0B / L0C: identical to MqaPagedPlan
+    static constexpr uint32_t l1_q = 0u;
+    static constexpr uint32_t l1_k_0 = align_up(kMRows * kD * 2u, 512u);
+    static constexpr uint32_t l1_k_1 = align_up(l1_k_0 + kKTile * kD * 2u, 512u);
+    static constexpr uint32_t l1_end = l1_k_1 + kKTile * kD * 2u;
+
+    static constexpr bool kCacheQInL0A = (kMRows * kD * 2u) <= kL0ABytes;
+    static constexpr uint32_t l0a_bytes = kCacheQInL0A ? (kMRows * kD * 2u) : (kMRows * kDot * 2u);
+
+    static constexpr uint32_t l0b_stride = kKTile * kDot * 2u;
+    static constexpr uint32_t l0b_0 = 0u;
+    static constexpr uint32_t l0b_1 = l0b_stride;
+    static constexpr uint32_t l0b_end = 2u * l0b_stride;
+
+    static constexpr uint32_t l0c_stride = kMRows * kKTile * 4u;
+    static constexpr uint32_t l0c_0 = 0u;
+    static constexpr uint32_t l0c_1 = l0c_stride;
+    static constexpr uint32_t l0c_end = 2u * l0c_stride;
+
+    static constexpr uint32_t kSlotFloats = kMRows * kKTile;
+    static constexpr uint32_t kWsCoreBytes = odd_16k_stride(kSlots * kSlotFloats * 4u);
+    static constexpr uint32_t kWsCoreFloats = kWsCoreBytes / 4u;
+
+    // UB per AIV (3-Bank isolated; sub 0 owns rows [0, kLocalQ), sub 1 owns [kLocalQ, eff_q)):
+    // Bank 0: MTE2 scores, reduced row sums, tile IDs, threshold filter scratch, final IDs output
+    static constexpr uint32_t ub_scores = 0u;
+    static constexpr uint32_t ub_sum = align_up(ub_scores + kLocalQ * kHq * kKTile * 4u, 512u);
+    static constexpr uint32_t ub_ids = align_up(ub_sum + kLocalQ * kKTile * 4u, 256u);
+    static constexpr uint32_t ub_seq = align_up(ub_ids + kKTile * 4u, 256u);
+    static constexpr uint32_t ub_mask = align_up(ub_seq + kKTile * 4u, 256u);
+    static constexpr uint32_t ub_filt_scores = align_up(ub_mask + 256u, 256u);
+    static constexpr uint32_t ub_filt_ids = align_up(ub_filt_scores + kKTile * 4u, 256u);
+    static constexpr uint32_t ub_out_ids = align_up(ub_filt_ids + kKTile * 4u, 256u);
+    static constexpr uint32_t ub_bank0_end = ub_out_ids + TopK * 4u;
+
+    // Bank 1: vbitsort / vmrgsort4 scratch + 2-way merge staging
+    static constexpr uint32_t ub_sort0 = kUbBankBytes;
+    static constexpr uint32_t ub_sort1 = align_up(ub_sort0 + 2u * kKTile * 4u, 256u);
+    static constexpr uint32_t ub_merge = align_up(ub_sort1 + 2u * kKTile * 4u, 256u);
+    static constexpr uint32_t ub_bank1_end = ub_merge + 2u * (TopK + kKTile) * 4u;
+
+    // Bank 2: persistent per-local-row top-K sorted (score, id) accumulators
+    static constexpr uint32_t ub_acc = 2u * kUbBankBytes;
+    static constexpr uint32_t ub_bank2_end = ub_acc + kLocalQ * kPairFloats * 4u;
+
+    static constexpr bool fits() {
+        return l1_end <= kL1UsableBytes && l0a_bytes <= kL0ABytes && l0b_end <= kL0BBytes &&
+               l0c_end <= kL0CBytes && ub_bank0_end <= kUbBankBytes &&
+               ub_bank1_end <= 2u * kUbBankBytes && ub_bank2_end <= kUbBytes &&
+               (kD % kDot) == 0u && (TopK >= 32u) && ((TopK % 64u) == 0u) &&
+               kWsCoreBytes == mqa_paged_ws_core_bytes(Hq, Dim, PageSize);
+    }
+};
+
+template <uint32_t TopK> struct MqaPagedTopkMergePlan {
+    static constexpr uint32_t kTopK = TopK;
+    static constexpr uint32_t kPairFloats = 2u * TopK;
+    static constexpr uint32_t kPairBytes = kPairFloats * uint32_t(sizeof(float));
+
+    // Bank 0: double-buffered incoming split ranks + static 0..TopK-1 sequence
+    static constexpr uint32_t ub_in_0 = 0u;
+    static constexpr uint32_t ub_in_1 = align_up(ub_in_0 + kPairBytes, 256u);
+    static constexpr uint32_t ub_seq = align_up(ub_in_1 + kPairBytes, 256u);
+    static constexpr uint32_t ub_bank0_end = ub_seq + TopK * uint32_t(sizeof(int32_t));
+
+    // Bank 1: vmrgsort4 output buffer (2 * TopK pairs)
+    static constexpr uint32_t ub_merge = kUbBankBytes;
+    static constexpr uint32_t ub_bank1_end = ub_merge + 2u * kPairBytes;
+
+    // Bank 2: running top-K accumulator + extracted int32 IDs
+    static constexpr uint32_t ub_acc = 2u * kUbBankBytes;
+    static constexpr uint32_t ub_out_ids = align_up(ub_acc + kPairBytes, 256u);
+    static constexpr uint32_t ub_bank2_end = ub_out_ids + TopK * uint32_t(sizeof(int32_t));
+
+    static constexpr bool fits() {
+        return (TopK >= 64u) && ((TopK % 64u) == 0u) && ub_bank0_end <= kUbBankBytes &&
+               ub_bank1_end <= 2u * kUbBankBytes && ub_bank2_end <= kUbBytes;
+    }
+};
+
+// ---------------------------------------------------------------------------
 // 4. Flash-Sparse GQA Attention Plan (1C2V Mixed, AIV-Gathered L2-Hot KV + Split-S + Fused Gate)
 // ---------------------------------------------------------------------------
 QWEN4_QSA_API inline constexpr uint32_t sparse_tile_s(uint32_t Dim) {
@@ -513,8 +649,9 @@ struct LogicalToPhysicalPlan {
     static constexpr uint32_t kTileS = 1024u;
     static constexpr uint32_t kTileReps = kTileS / kFp32VecElems; // 16
     static constexpr uint32_t kTileBytes = kTileS * uint32_t(sizeof(int32_t)); // 4096 B
-    static constexpr uint32_t kMaxCachedPages = 8192u; // 32 KiB -> 512K ctx at page_size=64
-    static constexpr uint32_t kPageBaseBytes = kMaxCachedPages * uint32_t(sizeof(int32_t));
+    static constexpr uint32_t kHalfCachedPages = 8192u;  // 32 KiB per bank (< 32 KiB gather offset)
+    static constexpr uint32_t kMaxCachedPages = 16384u;  // 64 KiB across 2 banks -> 1M ctx @ ps=64
+    static constexpr uint32_t kHalfPageBytes = kHalfCachedPages * uint32_t(sizeof(int32_t));
     static constexpr uint32_t kPageLoadChunk = 512u; // 512 x 32B = 16 KiB staging
     static constexpr uint32_t kStageBytes = kPageLoadChunk * kDmaBlockBytes;
     static constexpr uint32_t kStride8OffBytes = kPageLoadChunk * uint32_t(sizeof(uint32_t));
@@ -536,14 +673,17 @@ struct LogicalToPhysicalPlan {
     static constexpr uint32_t ub_stage = mask_b + kMaskBytes;
     static constexpr uint32_t bank0_end = ub_stage + kStageBytes;
 
-    // Bank 1: double-buffered physical slot outputs (isolated from Bank 0 & Bank 2)
+    // Bank 1: double-buffered outputs + hi-half page cache [8192..16383] + hi-gather scratch
     static constexpr uint32_t ub_out_0 = kUbBankBytes;
     static constexpr uint32_t ub_out_1 = ub_out_0 + kTileBytes;
-    static constexpr uint32_t bank1_end = ub_out_1 + kTileBytes;
+    static constexpr uint32_t ub_hi_page = ub_out_1 + kTileBytes;
+    static constexpr uint32_t ub_hi_tmp = ub_hi_page + kTileBytes;
+    static constexpr uint32_t ub_page_base_hi = ub_hi_tmp + kTileBytes;
+    static constexpr uint32_t bank1_end = ub_page_base_hi + kHalfPageBytes;
 
-    // Bank 2: UB-cached page-base table (or full row for small non-paged tables)
-    static constexpr uint32_t ub_page_base = 2u * kUbBankBytes;
-    static constexpr uint32_t bank2_end = ub_page_base + kPageBaseBytes;
+    // Bank 2: lo-half UB-cached page-base table [0..8191]
+    static constexpr uint32_t ub_page_base_lo = 2u * kUbBankBytes;
+    static constexpr uint32_t bank2_end = ub_page_base_lo + kHalfPageBytes;
 
     static constexpr bool fits() {
         return bank0_end <= kUbBankBytes && bank1_end <= 2u * kUbBankBytes &&
@@ -552,7 +692,7 @@ struct LogicalToPhysicalPlan {
 };
 
 // ---------------------------------------------------------------------------
-// 7b. Fused Expand-Blocks + Logical-to-Physical Plan (AIV-only, 3-Bank UB-Cached)
+// 7b. Fused Expand-Blocks + Logical-to-Physical Plan (AIV-only, 3-Bank UB-Cached, 1M-ready)
 // ---------------------------------------------------------------------------
 template <uint32_t BlockTopK, uint32_t TokenTopK, uint32_t Ratio> struct ExpandToPhysicalPlan {
     static constexpr uint32_t kBlockTopK = BlockTopK;
@@ -573,8 +713,9 @@ template <uint32_t BlockTopK, uint32_t TokenTopK, uint32_t Ratio> struct ExpandT
     static constexpr uint32_t kOutBytes = align_up(kOutPad * uint32_t(sizeof(int32_t)), 256u);
     static constexpr uint32_t kMaskBytes = align_up(kNPad / 8u, 256u);
 
-    static constexpr uint32_t kMaxCachedPages = 8192u; // 32 KiB -> 512K ctx at page_size=64
-    static constexpr uint32_t kPageBaseBytes = kMaxCachedPages * uint32_t(sizeof(int32_t));
+    static constexpr uint32_t kHalfCachedPages = 8192u;  // 32 KiB per bank (< 32 KiB gather offset)
+    static constexpr uint32_t kMaxCachedPages = 16384u;  // 64 KiB across 2 banks -> 1M ctx @ ps=64
+    static constexpr uint32_t kHalfPageBytes = kHalfCachedPages * uint32_t(sizeof(int32_t));
     static constexpr uint32_t kPageLoadChunk = 512u; // 512 x 32B = 16 KiB
     static constexpr uint32_t kStageBytes = kPageLoadChunk * kDmaBlockBytes;
     static constexpr uint32_t kStride8OffBytes = kPageLoadChunk * uint32_t(sizeof(uint32_t));
@@ -585,7 +726,9 @@ template <uint32_t BlockTopK, uint32_t TokenTopK, uint32_t Ratio> struct ExpandT
     static constexpr uint32_t blk_tmp = blk_ub_1 + kBlkBytes;
     static constexpr uint32_t blk_phys = blk_tmp + kBlkBytes;
     static constexpr uint32_t blk_tmp2 = blk_phys + kBlkBytes;
-    static constexpr uint32_t gather_off = blk_tmp2 + kBlkBytes;
+    static constexpr uint32_t blk_hi_idx = blk_tmp2 + kBlkBytes;
+    static constexpr uint32_t blk_hi_val = blk_hi_idx + kBlkBytes;
+    static constexpr uint32_t gather_off = blk_hi_val + kBlkBytes;
     static constexpr uint32_t lane_off = gather_off + kNBytes;
     static constexpr uint32_t stride8_off = lane_off + kNBytes;
     static constexpr uint32_t mask_a = stride8_off + kStride8OffBytes;
@@ -595,17 +738,18 @@ template <uint32_t BlockTopK, uint32_t TokenTopK, uint32_t Ratio> struct ExpandT
     static constexpr uint32_t ub_stage = zero_blk + kBlkBytes;
     static constexpr uint32_t bank0_end = ub_stage + kStageBytes;
 
-    // Bank 1: expanded logical/physical tokens, float compare scratch, double-buffered outputs
+    // Bank 1: expanded logical/physical tokens, float compare scratch, hi-half page cache [8192..16383]
     static constexpr uint32_t expanded_log = kUbBankBytes;
     static constexpr uint32_t expanded_phys = expanded_log + kNBytes;
     static constexpr uint32_t exp_f = expanded_phys + kNBytes;
-    static constexpr uint32_t out_ub_0 = exp_f + kNBytes;
-    static constexpr uint32_t out_ub_1 = out_ub_0 + kOutBytes;
-    static constexpr uint32_t bank1_end = out_ub_1 + kOutBytes;
+    static constexpr uint32_t ub_page_base_hi = exp_f + kNBytes;
+    static constexpr uint32_t bank1_end = ub_page_base_hi + kHalfPageBytes;
 
-    // Bank 2: UB-cached page-base table
-    static constexpr uint32_t ub_page_base = 2u * kUbBankBytes;
-    static constexpr uint32_t bank2_end = ub_page_base + kPageBaseBytes;
+    // Bank 2: lo-half UB-cached page-base table [0..8191] + double-buffered outputs
+    static constexpr uint32_t ub_page_base_lo = 2u * kUbBankBytes;
+    static constexpr uint32_t out_ub_0 = ub_page_base_lo + kHalfPageBytes;
+    static constexpr uint32_t out_ub_1 = out_ub_0 + kOutBytes;
+    static constexpr uint32_t bank2_end = out_ub_1 + kOutBytes;
 
     static constexpr bool fits() {
         return (kNPad / kFp32VecElems) <= 255u && bank0_end <= kUbBankBytes &&

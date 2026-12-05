@@ -129,6 +129,59 @@ void qwen4_qsa_mqa_paged(const at::Tensor &q, const at::Tensor &k_cache,
                                u32(page_size), inv_sqrt_d);
 }
 
+void qwen4_qsa_mqa_paged_topk(const at::Tensor &q, const at::Tensor &k_cache,
+                              const at::Tensor &page_table, const at::Tensor &context_lens,
+                              const at::Tensor &out, const at::Tensor &workspace,
+                              int64_t max_model_len, int64_t page_size, int64_t rows_per_request) {
+    check(q, at::kBFloat16, q.device());
+    TORCH_CHECK_VALUE(q.dim() == 3, "q must be [M, Hq, D]");
+    const int64_t M = q.size(0);
+    const int64_t Hq = q.size(1);
+    const int64_t D = q.size(2);
+    TORCH_CHECK_VALUE(Hq >= 1 && Hq <= 16 && D >= 64 && (D % 64) == 0 && page_size >= 1 &&
+                          rows_per_request >= 1 && max_model_len >= 0,
+                      "invalid qsa_mqa_paged_topk geometry");
+    at::Tensor k_flat = k_cache.reshape({-1, D});
+    check(k_flat, at::kBFloat16, q.device());
+    const int64_t total_slots = k_flat.size(0);
+    check(page_table, at::kInt, q.device());
+    TORCH_CHECK_VALUE(page_table.dim() == 2 && page_table.size(0) == M,
+                      "page_table must be [M, max_pages]");
+    const int64_t max_pages = page_table.size(1);
+    check(context_lens, at::kInt, q.device(), {M});
+    check(out, at::kInt, q.device());
+    TORCH_CHECK_VALUE(out.dim() == 2 && out.size(0) == M, "out must be [M, topk]");
+    const int64_t topk = out.size(1);
+    TORCH_CHECK_VALUE(topk >= 64 && topk <= 2048 && (topk % 64) == 0,
+                      "qsa_mqa_paged_topk requires topk in [64, 2048] multiple of 64");
+    check(workspace, at::kByte, q.device());
+
+    const uint32_t cube_cores = u32(core_count(q.get_device(), true));
+    const uint32_t vector_cores = u32(core_count(q.get_device(), false));
+    const uint64_t needed_ws = qwen4_qsa::mqa_paged_topk_ws_bytes(
+        cube_cores, M, rows_per_request, u32(Hq), u32(D), u32(page_size), u32(topk));
+    TORCH_CHECK_VALUE(uint64_t(workspace.numel()) >= needed_ws,
+                      "qsa_mqa_paged_topk workspace too small: need ", needed_ws, " bytes");
+    disjoint({out, workspace}, {q, k_flat, page_table, context_lens});
+    if (M == 0)
+        return;
+
+    c10_npu::NPUGuard guard(q.device());
+    auto stream = c10_npu::getCurrentNPUStream(q.get_device());
+    track(q, stream);
+    track(k_flat, stream);
+    track(page_table, stream);
+    track(context_lens, stream);
+    track(out, stream);
+    track(workspace, stream);
+
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
+    qwen4_qsa_mqa_paged_topk_launch(stream.stream(), cube_cores, vector_cores, ptr(q), ptr(k_flat),
+                                    ptr(page_table), ptr(context_lens), ptr(out), ptr(workspace), M,
+                                    max_pages, max_model_len, total_slots, rows_per_request,
+                                    u32(Hq), u32(D), u32(page_size), u32(topk), inv_sqrt_d);
+}
+
 void qwen4_qsa_sparse_attn(const at::Tensor &q, const at::Tensor &k_cache,
                            const at::Tensor &v_cache, const at::Tensor &token_slots,
                            const at::Tensor &out, const at::Tensor &workspace,
@@ -331,7 +384,7 @@ void qwen4_qsa_graph_metadata(
     const at::Tensor &write_locs, const at::Tensor &page_table, const at::Tensor &logical_positions,
     const at::Tensor &state_slots, const at::Tensor &ring_locs, int64_t bs, int64_t num_rows,
     int64_t num_padding, int64_t extend_len, int64_t seq_offset, int64_t mode, int64_t ratio,
-    int64_t ring, int64_t full_page) {
+    int64_t ring, int64_t full_page, bool active_pages_only, bool skip_page_table) {
     const auto dev = seq_lens.device();
     TORCH_CHECK_VALUE(seq_lens.device().is_privateuseone() && seq_lens.is_contiguous() &&
                           seq_lens.dim() == 1 && seq_lens.size(0) >= bs &&
@@ -357,6 +410,10 @@ void qwen4_qsa_graph_metadata(
         if (extend_lens->scalar_type() == at::kLong)
             flags |= 4u;
     }
+    if (active_pages_only)
+        flags |= 8u;
+    if (skip_page_table)
+        flags |= 16u;
     check(req_to_token, at::kInt, dev);
     TORCH_CHECK_VALUE(req_to_token.dim() == 2, "req_to_token must be 2D [num_slots, row_stride]");
     const int64_t num_req_slots = req_to_token.size(0);
@@ -593,6 +650,10 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("qwen4_qsa_mqa_paged(Tensor q, Tensor k_cache, Tensor page_table, Tensor context_lens, "
           "Tensor(a!) out, Tensor(b!) workspace, int page_size, int rows_per_request=1) -> ()",
           &qwen4_qsa_mqa_paged);
+    m.def("qwen4_qsa_mqa_paged_topk(Tensor q, Tensor k_cache, Tensor page_table, "
+          "Tensor context_lens, Tensor(a!) out, Tensor(b!) workspace, int max_model_len, "
+          "int page_size, int rows_per_request=1) -> ()",
+          &qwen4_qsa_mqa_paged_topk);
     m.def("qwen4_qsa_sparse_attn(Tensor q, Tensor k_cache, Tensor v_cache, Tensor token_slots, "
           "Tensor(a!) out, Tensor(b!) workspace, float softmax_scale, Tensor? gate=None) -> ()",
           &qwen4_qsa_sparse_attn);
@@ -611,7 +672,8 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
           "Tensor(e!) write_locs, Tensor(f!) page_table, Tensor(g!) logical_positions, "
           "Tensor(h!) state_slots, Tensor(i!) ring_locs, int bs, int num_rows, "
           "int num_padding, int extend_len, int seq_offset, int mode, int ratio, "
-          "int ring, int full_page) -> ()",
+          "int ring, int full_page, bool active_pages_only=False, "
+          "bool skip_page_table=False) -> ()",
           &qwen4_qsa_graph_metadata);
     m.def("qwen4_qsa_gather_compressed_keys(Tensor compressed, Tensor token_slot_table, "
           "Tensor cu_blocks, Tensor(a!) out, int compress_ratio) -> ()",
