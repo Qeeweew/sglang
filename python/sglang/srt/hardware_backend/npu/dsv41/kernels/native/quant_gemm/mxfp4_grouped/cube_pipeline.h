@@ -4,8 +4,8 @@
 #include <cstdint>
 #include <kernel_operator.h>
 #include <c_api/asc_simd.h>
-#include <grouped_gemm/mxfp4/layout.h>
-#include <grouped_gemm/schedule.h>
+#include <quant_gemm/mxfp4_grouped/layout.h>
+#include <quant_gemm/common/schedule.h>
 
 namespace quant_gmm {
 using grouped_gemm::Tile;

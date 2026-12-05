@@ -1,7 +1,7 @@
 #pragma once
 #include <common/cube.h>
 #include <common/device.h>
-#include <grouped_gemm/int4_g32/layout.h>
+#include <quant_gemm/int4_g32_grouped/layout.h>
 
 namespace int4_g32_a8 {
 __aicore__ inline void cube(const Inputs &args, const Tile &tile, int part, int generation, int job,

@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <common/arch2201.h>
-#include <grouped_gemm/bridge.h>
+#include <quant_gemm/common/bridge.h>
 
 namespace int4_g32_a8 {
 inline constexpr int fractal_rows = 16, group = 32, slots = grouped_gemm::kBridgeSlots;

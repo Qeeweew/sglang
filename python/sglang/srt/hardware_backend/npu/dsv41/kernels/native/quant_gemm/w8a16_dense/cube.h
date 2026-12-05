@@ -1,7 +1,7 @@
 #pragma once
 #include <common/cube.h>
 #include <common/device.h>
-#include <w8a16/layout.h>
+#include <quant_gemm/w8a16_dense/layout.h>
 
 namespace w8a16 {
 class CubePipeline {

@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <common/arch2201.h>
-#include <grouped_gemm/bridge.h>
+#include <quant_gemm/common/bridge.h>
 
 namespace quant_gmm {
 inline constexpr int kVectorLanesPerCube = 2;

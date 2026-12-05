@@ -1,7 +1,7 @@
 #pragma once
 #include <c_api/asc_simd.h>
-#include <grouped_gemm/schedule.h>
-#include <grouped_gemm/int4_g32/plan.h>
+#include <quant_gemm/common/schedule.h>
+#include <quant_gemm/int4_g32_grouped/plan.h>
 
 namespace int4_g32_a8 {
 using namespace AscendC;

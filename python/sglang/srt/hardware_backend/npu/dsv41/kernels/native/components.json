@@ -54,7 +54,7 @@
       "backend": "jit"
     },
     {
-      "name": "grouped_gemm",
+      "name": "quant_gemm",
       "backend": "jit"
     },
     {
@@ -71,10 +71,6 @@
     },
     {
       "name": "mhc",
-      "backend": "jit"
-    },
-    {
-      "name": "w8a16",
       "backend": "jit"
     },
     {
