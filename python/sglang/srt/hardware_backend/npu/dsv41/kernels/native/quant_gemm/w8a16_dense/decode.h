@@ -1,10 +1,10 @@
 #pragma once
 #include <common/device.h>
-#include <w8a16/layout.h>
+#include <quant_gemm/common/w8a16_decode_core.h>
+#include <quant_gemm/w8a16_dense/layout.h>
 
 namespace w8a16 {
 using native_device::ub_ptr;
-// Complete AIV stage ownership is documented in README's event/memory tables.
 class DecodePipeline {
     __gm__ int8_t *weight_;
     __gm__ half *scales_;
@@ -30,53 +30,9 @@ class DecodePipeline {
     __aicore__ inline void decode_chunk(int block, int count) {
         const int generation = block / kSlots, inner = block % kSlots;
         const int slot = generation % kSlots, output_slot = block % kSlots;
-        const int first = inner * kMemory.chunk_elements;
-        if (block >= kSlots) wait_flag(PIPE_MTE3, PIPE_V, ::event_t(output_slot));
-        if (!inner) {
-            wait_flag(PIPE_MTE2, PIPE_V, ::event_t(slot));
-            wait_flag(PIPE_MTE2, PIPE_V, ::event_t(slot + kSlots));
-        }
-        constexpr bool kBarrierFree = kMemory.chunk_elements >= kCastChunkElements;
-        constexpr int kHalfCast = kCastChunkElements / 2;
-        static_assert(!kBarrierFree || kMemory.chunk_elements % kCastChunkElements == 0);
-        auto decoded = ub_ptr<half>(kMemory.decoded_offset + output_slot * kMemory.chunk_elements * 2);
-        asc_int82half(decoded, ub_ptr<int8_t>(slot * kMemory.local_elements + first),
-                      uint8_t(kMemory.chunk_elements / kVectorHalfElements), 1, 1, 8, 4);
-        if (inner + 1 == kSlots && generation + kSlots < count)
-            set_flag(PIPE_V, PIPE_MTE2, ::event_t(slot));
-        if constexpr (!kBarrierFree) pipe_barrier(PIPE_V);
-        auto scale = ub_ptr<half>(kMemory.scale_offset + slot * kMemory.scale_stride) +
-                     first / (kScaleDepth * kC0) * kC0;
-#pragma unroll
-        for (int group = 0; group < kMemory.chunk_elements / (kScaleDepth * kC0); ++group)
-            asc_mul(decoded + group * kScaleDepth * kC0, decoded + group * kScaleDepth * kC0,
-                    scale + group * kC0, uint8_t(kScaleDepth * kC0 / kVectorHalfElements),
-                    1, 1, 0, 8, 8, 0);
-        if (inner + 1 == kSlots && generation + kSlots < count)
-            set_flag(PIPE_V, PIPE_MTE2, ::event_t(slot + kSlots));
-        if constexpr (kBf16) {
-            auto fp32 = ub_ptr<float>(kMemory.cast_offset);
-            if constexpr (kBarrierFree) {
-                // Ping-pong two 4096-elem (64-cycle) FP32 halves to space producer/consumer without barriers.
-#pragma unroll
-                for (int offset = 0; offset < kMemory.chunk_elements; offset += kCastChunkElements) {
-                    asc_half2float(fp32, decoded + offset, uint8_t(kHalfCast / kVectorFloatElements), 1, 1, 8, 4);
-                    asc_half2float(fp32 + kHalfCast, decoded + offset + kHalfCast,
-                                   uint8_t(kHalfCast / kVectorFloatElements), 1, 1, 8, 4);
-                    asc_float2bfloat16_rn(reinterpret_cast<__ubuf__ bfloat16_t *>(decoded + offset),
-                                          fp32, uint8_t(kHalfCast / kVectorFloatElements), 1, 1, 4, 8);
-                    asc_float2bfloat16_rn(reinterpret_cast<__ubuf__ bfloat16_t *>(decoded + offset + kHalfCast),
-                                          fp32 + kHalfCast, uint8_t(kHalfCast / kVectorFloatElements), 1, 1, 4, 8);
-                }
-            } else {
-                pipe_barrier(PIPE_V);
-                asc_half2float(fp32, decoded, uint8_t(kMemory.chunk_elements / kVectorFloatElements), 1, 1, 8, 4);
-                pipe_barrier(PIPE_V);
-                asc_float2bfloat16_rn(reinterpret_cast<__ubuf__ bfloat16_t *>(decoded), fp32,
-                                      uint8_t(kMemory.chunk_elements / kVectorFloatElements), 1, 1, 4, 8);
-            }
-        }
-        set_flag(PIPE_V, PIPE_MTE3, ::event_t(output_slot));
+        const bool release = inner + 1 == kSlots && generation + kSlots < count;
+        decode_w8a16_chunk<kBf16, kPanelK, kRows, kColumns>(
+            slot, inner, output_slot, block >= kSlots, release);
     }
     __aicore__ inline void store_chunk(int block, int count, int core, int lane) {
         const int generation = block / kSlots, inner = block % kSlots;
@@ -111,9 +67,6 @@ class DecodePipeline {
             const int generation = step / kSlots;
             if (step % kSlots == 0 && generation < count)
                 load_panel(coordinates(core + int64_t(generation / kPanels) * kWorkers, rows), generation, lane);
-            // Publish a completed chunk promptly. Only reuse of a GM panel
-            // can block Scalar: queue the other output slot's V work first
-            // in that case, matching the grouped GEMM handoff schedule.
             const bool gm_reuse_wait = step >= (kSlots + 1) * kSlots &&
                                        (step - kSlots) % kSlots == 0;
             if (step >= kSlots && !gm_reuse_wait) store_chunk(step - kSlots, count, core, lane);

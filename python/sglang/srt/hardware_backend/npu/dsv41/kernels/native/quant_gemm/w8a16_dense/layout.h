@@ -1,7 +1,7 @@
 #pragma once
 #include <kernel_operator.h>
 #include <c_api/asc_simd.h>
-#include <w8a16/launch.h>
+#include <quant_gemm/common/w8a16_storage.h>
 
 namespace w8a16 {
 using namespace AscendC;
@@ -23,7 +23,6 @@ static_assert((kMemory.decoded_offset & (2 * kUbBgStride - 1)) == 0 &&
 constexpr int kLocalBlocks = kColumns / (kVectorActors * kC0);
 constexpr int kPanelGroups = (kPanelK + kGroup - 1) / kGroup;
 constexpr int kScaleDepth = kPanelK < kGroup ? kPanelK : kGroup;
-constexpr int kVectorHalfElements = 128, kVectorFloatElements = 64;
 constexpr int kOperandReuseEventBase = 3, kStateEvent = 6, kDrainEvent = 7;
 constexpr int kWeightPanelEventBase = kSlots;
 constexpr int kAccumulatorEvent = 0, kFootprintRetiredEvent = 5, kGroupFlagMode = 2;

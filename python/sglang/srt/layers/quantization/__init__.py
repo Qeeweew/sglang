@@ -40,6 +40,7 @@ from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.quantization.npu_mxfp4 import Mxfp4W4A8Config
 from sglang.srt.layers.quantization.npu_mxfp4_w4a4 import Mxfp4W4A4Config
+from sglang.srt.layers.quantization.npu_w8a16_g256 import NpuW8A16G256Config
 from sglang.srt.layers.quantization.nvfp4_online import NvFp4OnlineConfig
 from sglang.srt.layers.quantization.petit import PetitNvFp4Config
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
@@ -117,6 +118,7 @@ if is_npu():
             # upstream `Mxfp4Config` OCP-MoE path is only registered on
             # cpu/cuda/hip above, so there is no collision here).
             "mxfp4": Mxfp4W4A4Config,
+            "w8a16_g256": NpuW8A16G256Config,
         }
     )
 

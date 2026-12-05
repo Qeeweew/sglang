@@ -1,6 +1,6 @@
 #pragma once
 #include <kernel_operator.h>
-#include <grouped_gemm/mxfp4/tiling.h>
+#include <quant_gemm/mxfp4_grouped/tiling.h>
 
 namespace quant_gmm {
 inline constexpr int kHalfBytes = sizeof(half), kSlots = grouped_gemm::kBridgeSlots, kPackedPerByte = 2;

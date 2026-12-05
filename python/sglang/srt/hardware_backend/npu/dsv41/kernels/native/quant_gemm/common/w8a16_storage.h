@@ -1,24 +1,27 @@
 #pragma once
 #include <cstdint>
 #include <common/arch2201.h>
-#include <w8a16/quantize_params.h>
 
 namespace w8a16 {
 inline constexpr int kGroup = 256, kC0 = 16, kSlots = 2, kVectorActors = 2;
 // 8192 FP32 values fit beside the two input panels and output chunks, including
 // BN256/BK256. 16384 would exceed the arch2201 UB budget by the scale spans.
 inline constexpr int kCastChunkElements = 8192, kMaxDotK = 128;
-inline constexpr int kUbBankBytes = arch2201::kUbBankBytes, kUbBgStride = arch2201::kUbBankGroupBytes;
+inline constexpr int kUbBankBytes = arch2201::kUbBankBytes;
+inline constexpr int kUbBgStride = arch2201::kUbBankGroupBytes;
+
 struct Arguments {
     uintptr_t input, weight, scales, output, workspace;
     int64_t rows;
     int k, n, batches, bm, bn, bk, workers;
     bool bf16, output_bf16;
 };
+
 inline int64_t jobs(int64_t rows, int64_t n, int64_t batches, int64_t bm, int64_t bn) {
     return ((rows + bm - 1) / bm) * (n / bn) * batches;
 }
-// Host and device share byte formulas. No allocator or synchronization here.
+
+// Host and device share byte formulas across dense and grouped W8A16 GEMMs.
 struct Storage {
     int local_elements, chunk_elements, scale_elements, scale_stride;
     int decoded_offset, cast_offset, scale_offset, ub_bytes;
@@ -55,6 +58,3 @@ struct Storage {
     }
 };
 } // namespace w8a16
-void w8a16_launch(void *stream, const w8a16::Arguments &args);
-void w8a16_quantize_launch(void *stream, const w8a16::QuantizeSources &sources,
-                          int k, int workers);

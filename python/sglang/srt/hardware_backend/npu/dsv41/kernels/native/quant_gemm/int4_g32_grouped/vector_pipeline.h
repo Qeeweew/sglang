@@ -1,6 +1,6 @@
 #pragma once
 #include <common/device.h>
-#include <grouped_gemm/int4_g32/layout.h>
+#include <quant_gemm/int4_g32_grouped/layout.h>
 
 namespace int4_g32_a8 {
 using native_device::ub_ptr;

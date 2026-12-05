@@ -2378,6 +2378,7 @@ class ModelConfig:
             "quark_mxfp4",
             "auto-round",
             "minimax_m3_nvfp4",
+            "w8a16_g256",
         ]
         compatible_quantization_methods = {
             "modelopt_fp8": ["modelopt"],
