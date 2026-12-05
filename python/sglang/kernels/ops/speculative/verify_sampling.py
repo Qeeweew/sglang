@@ -39,6 +39,79 @@ def _torch_tree_speculative_sampling(
     del deterministic, block_verification
     bs, num_draft = candidates.shape
     max_accept = accept_index.shape[1]
+    if bs == 0:
+        return
+
+    # Chain fast-path (topk == 1, num_draft == max_accept): 100% device-only, zero D2H sync.
+    if num_draft == max_accept:
+        device = candidates.device
+        if num_draft > 1:
+            draft_tok = candidates[:, 1:].to(torch.int64).clamp(min=0).unsqueeze(-1)
+            p_t = target_probs[:, :-1, :].gather(-1, draft_tok).squeeze(-1).float()
+            u_step = uniform_samples[:, 1:].float()
+            if use_draft_probs:
+                p_d = draft_probs[:, :-1, :].gather(-1, draft_tok).squeeze(-1).float()
+                ratio = torch.where(
+                    p_d > 0.0,
+                    (p_t / p_d.clamp_min(1e-12)).clamp_max(1.0),
+                    (p_t > 0.0).to(torch.float32),
+                )
+                ok = u_step <= ratio
+            else:
+                prob_acc = torch.cumprod(p_t, dim=1)
+                ok = (
+                    (p_t >= threshold_single)
+                    | (u_step <= p_t)
+                    | (prob_acc >= threshold_acc)
+                )
+            alive = ok.to(torch.int32).cumprod(dim=1)
+            acc_count = alive.sum(dim=1).to(torch.int64)
+        else:
+            acc_count = torch.zeros((bs,), dtype=torch.int64, device=device)
+
+        cols = torch.arange(num_draft, device=device, dtype=torch.int64).unsqueeze(0)
+        acc_mask = cols <= acc_count.unsqueeze(1)
+        accept_index.copy_(
+            torch.where(
+                acc_mask,
+                retrive_index.to(accept_index.dtype),
+                torch.full_like(accept_index, -1),
+            )
+        )
+        accept_token_num.copy_(acc_count.to(accept_token_num.dtype))
+
+        batch_idx = torch.arange(bs, device=device, dtype=torch.int64)
+        p_final = target_probs[batch_idx, acc_count].float()
+        if use_draft_probs:
+            has_child = (acc_count < (num_draft - 1)).unsqueeze(1)
+            p_final = torch.where(
+                has_child,
+                (p_final - draft_probs[batch_idx, acc_count].float()).clamp_min(0.0),
+                p_final,
+            )
+        cdf = torch.cumsum(p_final, dim=-1)
+        total = cdf[:, -1:]
+        thresh = uniform_samples_for_final_sampling.float().unsqueeze(1) * total
+        sampled = (cdf >= thresh).to(torch.int32).argmax(dim=-1)
+        fallback = p_final.argmax(dim=-1)
+        bonus_tok = torch.where(total.squeeze(-1) > 0.0, sampled, fallback)
+
+        next_cand = (
+            torch.cat(
+                [candidates[:, 1:].to(torch.int64), bonus_tok.unsqueeze(1)], dim=1
+            )
+            if num_draft > 1
+            else bonus_tok.unsqueeze(1)
+        )
+        vals = torch.where(
+            cols == acc_count.unsqueeze(1), bonus_tok.unsqueeze(1), next_cand
+        ).to(predicts.dtype)
+        flat_ridx = retrive_index.reshape(-1).to(torch.int64)
+        prev_pred = predicts.index_select(0, flat_ridx)
+        new_pred = torch.where(acc_mask.reshape(-1), vals.reshape(-1), prev_pred)
+        predicts.scatter_(0, flat_ridx, new_pred)
+        return
+
     cand_cpu = candidates.to("cpu", dtype=torch.int64)
     ridx_cpu = retrive_index.to("cpu", dtype=torch.int64)
     next_tok_cpu = retrive_next_token.to("cpu", dtype=torch.int64)

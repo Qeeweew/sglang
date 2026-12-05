@@ -5,6 +5,7 @@ import torch
 import triton
 from sglang.srt.hardware_backend.npu.qwen4 import (
     gdn_conv_state_rollback as conv_state_rollback,
+    gdn_copy_slots as copy_state_slots,
     gdn_move_intermediate_cache as move_intermediate_cache,
 )
 
@@ -182,13 +183,15 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
                 )
         # Do NOT mutate req_pool_indices in place (shared with full/QSA attention!).
         # Mask padded rows to -1 (pad slot) so live request 0's state is never overwritten.
-        safe_req_indices = req_pool_indices.clone()
         if num_padding > 0:
+            safe_req_indices = req_pool_indices.clone()
             safe_req_indices[bs - num_padding :] = 0
-        mamba_indices = self.req_to_token_pool.get_mamba_indices(safe_req_indices)
-        if num_padding > 0:
-            mamba_indices = mamba_indices.clone()
+            mamba_indices = self.req_to_token_pool.get_mamba_indices(
+                safe_req_indices
+            ).clone()
             mamba_indices[bs - num_padding :] = -1
+        else:
+            mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
         self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
         track_buf = None
         if mamba_track_indices is not None:
@@ -206,12 +209,6 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
                     bs - num_padding
                 )
         elif forward_mode.is_target_verify():
-            ssm_state_indices = torch.arange(
-                bs * spec_info.draft_token_num,
-                dtype=torch.int32,
-                device=mamba_indices.device,
-            )
-            self.state_indices_list_gdn[bs - 1].copy_(ssm_state_indices)
             if num_padding == 0:
                 self.query_start_loc_list[bs - 1].copy_(
                     self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
@@ -336,11 +333,14 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 h_block_size=h_block_size,
             )
 
-            track_mask = mamba_steps_to_track >= 0
             # Track conv state from the verify-time window before rolling back
-            # the working slot; NPU does not keep per-step conv intermediates.
-            src_slots = torch.where(track_mask, dst_indices_tensor, mamba_track_indices)
-            conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
+            # the working slot; masked AIV DMA skips zero-crossing steps with zero traffic.
+            copy_state_slots(
+                conv_states,
+                mamba_track_indices,
+                dst_indices_tensor,
+                mamba_steps_to_track,
+            )
 
         if dst_indices_tensor.numel() > 0:
             conv_state_rollback(

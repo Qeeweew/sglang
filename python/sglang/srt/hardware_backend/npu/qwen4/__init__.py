@@ -18,6 +18,7 @@ from sglang.srt.hardware_backend.npu.qwen4.gdn import (
     gdn_chunk_gated_delta_rule,
     gdn_chunk_prefill,
     gdn_conv_state_rollback,
+    gdn_copy_slots,
     gdn_fused_decode,
     gdn_fused_gating,
     gdn_gated_rmsnorm,
@@ -32,6 +33,7 @@ from sglang.srt.hardware_backend.npu.qwen4.hc import (
 )
 from sglang.srt.hardware_backend.npu.qwen4.qsa import (
     qsa_fp4_fake_quant_kv,
+    qsa_graph_metadata,
     qsa_logical_to_physical,
 )
 
@@ -268,6 +270,7 @@ __all__ = [
     "qsa_expand_blocks",
     "qsa_sparse_attention",
     "qsa_fp4_fake_quant_kv",
+    "qsa_graph_metadata",
     "qsa_logical_to_physical",
     "hc_combine",
     "hc_combine_and_norm",
@@ -282,5 +285,6 @@ __all__ = [
     "gdn_chunk_prefill",
     "gdn_chunk_gated_delta_rule",
     "gdn_move_intermediate_cache",
+    "gdn_copy_slots",
     "gdn_conv_state_rollback",
 ]

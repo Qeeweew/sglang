@@ -1671,18 +1671,27 @@ class EAGLEWorkerV2(BaseSpecWorker):
             self.target_worker, supports_sharded_verify=self.topk == 1
         )
         # not in __init__, which the standalone and frozen-KV workers do not run
-        if (
-            self._draft_worker is not None
-            and envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get()
-        ):
+        enable_post_verify_graphs = (
+            envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get()
+            if envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.is_set()
+            else (
+                _is_npu
+                and not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+            )
+        )
+        if self._draft_worker is not None and enable_post_verify_graphs:
             self._init_post_verify_graphs()
 
     def _init_post_verify_graphs(self) -> None:
         # A key is captured at its first rounds, which attention-DP ranks do not reach
         # together, and a capture may end in a collective over the TP group.
-        if not _is_cuda or self.topk != 1 or get_parallel().attn_dp_enabled:
+        if (
+            not (_is_cuda or _is_npu)
+            or self.topk != 1
+            or get_parallel().attn_dp_enabled
+        ):
             logger.warning(
-                "The EAGLE post-verify graphs are disabled: they need CUDA, a chain "
+                "The EAGLE post-verify graphs are disabled: they need CUDA/NPU, a chain "
                 "draft (topk 1) and no DP attention"
             )
             return

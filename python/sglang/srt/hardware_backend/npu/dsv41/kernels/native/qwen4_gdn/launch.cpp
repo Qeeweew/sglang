@@ -147,6 +147,17 @@ native_jit::Kernel &move_inter_entry(uint32_t workers) {
     });
 }
 
+native_jit::Kernel &copy_slots_entry(uint32_t workers) {
+    static thread_local native_jit::ActualEntries<1> entries;
+    return entries.get({workers}, [&] {
+        std::string tag = "qwen4_gdn_copy_slots_" + std::to_string(workers);
+        std::vector<std::string> flags{"--cce-auto-sync=off", "-DQWEN4_GDN_COPY_SLOTS=1",
+                                       "-DQWEN4_GDN_WORKERS=" + std::to_string(workers)};
+        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_gdn/state_commit.asc",
+                                                    std::move(flags), workers);
+    });
+}
+
 native_jit::Kernel &conv_rollback_entry(uint32_t workers) {
     static thread_local native_jit::ActualEntries<1> entries;
     return entries.get({workers}, [&] {
@@ -239,10 +250,24 @@ extern "C" void qwen4_gdn_move_inter_launch(void *stream, uint32_t blocks, uint8
                                             int64_t pool_size, int64_t inter_reqs,
                                             int64_t draft_steps, int64_t state_bytes) {
     const uint64_t chunks_per_state = (uint64_t(state_bytes) + 65535u) / 65536u;
-    const uint64_t jobs = uint64_t(num_layers) * uint64_t(num_reqs) * chunks_per_state;
+    const uint64_t jobs = (state_bytes < 32)
+                              ? 1u
+                              : (uint64_t(num_layers) * uint64_t(num_reqs) * chunks_per_state);
     move_inter_entry(blocks).launch_persistent(stream, jobs, ssm, inter, dst_idx, src_idx, step_idx,
                                                num_layers, num_reqs, pool_size, inter_reqs,
                                                draft_steps, state_bytes);
+}
+
+extern "C" void qwen4_gdn_copy_slots_launch(void *stream, uint32_t blocks, uint8_t *state,
+                                            uint8_t *dst_idx, uint8_t *src_idx, uint8_t *step_idx,
+                                            int64_t num_layers, int64_t num_reqs, int64_t pool_size,
+                                            int64_t state_bytes) {
+    const uint64_t chunks_per_state = (uint64_t(state_bytes) + 65535u) / 65536u;
+    const uint64_t jobs = (state_bytes < 32)
+                              ? 1u
+                              : (uint64_t(num_layers) * uint64_t(num_reqs) * chunks_per_state);
+    copy_slots_entry(blocks).launch_persistent(stream, jobs, state, dst_idx, src_idx, step_idx,
+                                               num_layers, num_reqs, pool_size, state_bytes);
 }
 
 extern "C" void qwen4_gdn_conv_rollback_launch(void *stream, uint32_t blocks, uint8_t *conv_states,

@@ -45,6 +45,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_npu,
     is_xpu,
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
@@ -1249,7 +1251,7 @@ def _chain_accept_applies(
     This requires CUDA, a chain draft whose tree width is the accept width, an
     injected length (if any) already on the device, and no watermark.
     """
-    if not _fused_accept_enabled() or not logits.is_cuda or _is_hip or watermark:
+    if not (_fused_accept_enabled() or _is_npu) or not logits.is_cuda or _is_hip or watermark:
         return False
     if verify_input.tree_topk != 1:
         return False
@@ -1320,6 +1322,54 @@ def _verify_outputs(
     return predict, accept_index, out[rows + bs * depth :], out
 
 
+_EAGLE_ALLOC_PIN_RING_SIZE = 8
+_EAGLE_ALLOC_PIN_RING: list[tuple[torch.Tensor, torch.Tensor]] = []
+_EAGLE_ALLOC_PIN_IDX: int = 0
+
+
+def _stage_spec_kv_lens_h2d(
+    allocated_lens: list[int],
+    target_lens: list[int],
+    device: torch.device | str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build CPU and stream-ordered async H2D kv-length pairs using a pinned ring.
+
+    A pageable ``cpu_tensor.to(device, non_blocking=True)`` synchronizes the
+    schedule stream on CUDA/AscendCL; reusing an 8-slot pinned ring keeps H2D
+    truly asynchronous without per-step pinned-host allocation overhead.
+    """
+    global _EAGLE_ALLOC_PIN_RING, _EAGLE_ALLOC_PIN_IDX
+    cur_cpu = torch.tensor(allocated_lens, dtype=torch.int32, device="cpu")
+    nxt_cpu = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
+    bs = len(allocated_lens)
+    if bs == 0 or not is_pin_memory_available(device):
+        return (
+            cur_cpu,
+            nxt_cpu,
+            cur_cpu.to(device=device, non_blocking=True),
+            nxt_cpu.to(device=device, non_blocking=True),
+        )
+    if not _EAGLE_ALLOC_PIN_RING or _EAGLE_ALLOC_PIN_RING[0][0].numel() < bs:
+        cap = max(bs, 64)
+        _EAGLE_ALLOC_PIN_RING = [
+            (
+                torch.empty((cap,), dtype=torch.int32, pin_memory=True),
+                torch.empty((cap,), dtype=torch.int32, pin_memory=True),
+            )
+            for _ in range(_EAGLE_ALLOC_PIN_RING_SIZE)
+        ]
+        _EAGLE_ALLOC_PIN_IDX = 0
+    cur_pin, nxt_pin = _EAGLE_ALLOC_PIN_RING[_EAGLE_ALLOC_PIN_IDX]
+    _EAGLE_ALLOC_PIN_IDX = (_EAGLE_ALLOC_PIN_IDX + 1) % _EAGLE_ALLOC_PIN_RING_SIZE
+    cur_pin[:bs].copy_(cur_cpu)
+    nxt_pin[:bs].copy_(nxt_cpu)
+    cur_dev = torch.empty((bs,), dtype=torch.int32, device=device)
+    nxt_dev = torch.empty((bs,), dtype=torch.int32, device=device)
+    cur_dev.copy_(cur_pin[:bs], non_blocking=True)
+    nxt_dev.copy_(nxt_pin[:bs], non_blocking=True)
+    return cur_cpu, nxt_cpu, cur_dev, nxt_dev
+
+
 def eagle_prepare_for_decode(batch: ScheduleBatch):
     batch.maybe_evict_swa()
 
@@ -1329,8 +1379,11 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     for r in batch.reqs:
         r.decode_batch_idx += 1
 
-    cur_kv_lens_cpu = torch.tensor(allocated_lens, dtype=torch.int32, device="cpu")
-    nxt_kv_lens_cpu = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
+    # Stage through pinned memory so H2D is genuinely non-blocking and never
+    # stalls the schedule stream waiting on the previous forward pass.
+    cur_kv_lens_cpu, nxt_kv_lens_cpu, cur_kv_lens_device, nxt_kv_lens_device = (
+        _stage_spec_kv_lens_h2d(allocated_lens, target_lens, batch.device)
+    )
 
     # Mirrorless opt-out: publish the host-side max of the page-aligned
     # kv_allocated_len (>= committed + decode-ahead, so it upper-bounds
@@ -1339,10 +1392,6 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     if batch.seq_lens_cpu is None:
         batch.max_seq_len_host = int(cur_kv_lens_cpu.max())
 
-    # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
-    # barrier has chained to the prev forward -> host stalls a full forward.
-    cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
-    nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
     tree_cache = batch.tree_cache
     req_to_token_pool = batch.req_to_token_pool
     req_pool_indices = batch.req_pool_indices

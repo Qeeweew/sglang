@@ -35,6 +35,9 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.eagle_utils import eagle_sample
+from sglang.srt.utils.device import is_npu
+
+_is_npu = is_npu()
 
 if TYPE_CHECKING:
     from sglang.kernels.plugin_kernels.nvidia.spec import LocalKeysFn
@@ -144,6 +147,7 @@ class EaglePostVerifyGraphs:
             not can_run_cuda_graph
             or batch.forward_mode.is_idle()
             or verify_input.topk != 1
+            or (_is_npu and not info.facts.all_greedy)
             or batch.hisparse_coordinator is not None
             or verify_input.draft_probs is not None
             or info.facts.edits_logits
@@ -337,6 +341,7 @@ class _PostVerifyGraphs:
         self._sim_rng = sim_rng
         self._states: dict[tuple, SimpleNamespace] = {}
         self._pool = None
+        self._capture_stream = None
         self._side_stream = self._main_done = self._commit_done = None
         self._commit_pending = False
         # The host runs up to ~2 rounds ahead; a pinned slot is rewritten only after
@@ -368,7 +373,9 @@ class _PostVerifyGraphs:
             slot.staged, slot.graph, slot.commit_graph = staged, None, None
             slot.outputs = None
             slot.load_plan = (
-                SmallFieldCopyPlan(allow_pinned_src=True) if _ONE_LAUNCH_LOAD else None
+                SmallFieldCopyPlan(allow_pinned_src=True)
+                if (_ONE_LAUNCH_LOAD and not _is_npu)
+                else None
             )
         self._load(slot, inputs, sim_len)
         if sim_len is not None:
@@ -382,8 +389,8 @@ class _PostVerifyGraphs:
                     # the slot's static outputs, outside the graph pool
                     slot.outputs = tree_map_only(
                         torch.Tensor,
-                        lambda t: torch.empty_like(
-                            t, memory_format=torch.contiguous_format
+                        lambda t: torch.empty(
+                            t.shape, dtype=t.dtype, device=t.device
                         ),
                         outputs,
                     )
@@ -392,12 +399,13 @@ class _PostVerifyGraphs:
                 return outputs[:6]
             self._capture(slot)
         slot.graph.replay()
-        self._main_done.record()
-        self._side_stream.wait_event(self._main_done)
-        with torch.cuda.stream(self._side_stream):
-            slot.commit_graph.replay()
-        self._commit_done.record(self._side_stream)
-        self._commit_pending = True
+        if slot.commit_graph is not None:
+            self._main_done.record()
+            self._side_stream.wait_event(self._main_done)
+            with torch.cuda.stream(self._side_stream):
+                slot.commit_graph.replay()
+            self._commit_done.record(self._side_stream)
+            self._commit_pending = True
         return slot.outputs[:6]
 
     def join(self) -> None:
@@ -466,11 +474,39 @@ class _PostVerifyGraphs:
 
     def _record_sim_done(self, turn: int) -> None:
         if self._sim_done[turn] is None:
-            self._sim_done[turn] = torch.cuda.Event()
+            self._sim_done[turn] = (
+                torch.npu.Event() if _is_npu else torch.cuda.Event()
+            )
         self._sim_done[turn].record()
 
     def _capture(self, slot: SimpleNamespace) -> None:
         from sglang.srt.distributed.parallel_state import graph_capture
+
+        if _is_npu:
+            if self._pool is None:
+                self._pool = torch.npu.graph_pool_handle()
+                self._capture_stream = torch.npu.Stream()
+            # the eager warm-ups allocated the slot's static outputs
+            assert slot.outputs is not None, "post-verify capture before a warm-up"
+            graph = torch.npu.NPUGraph()
+            curr_stream = torch.npu.current_stream()
+            self._capture_stream.wait_stream(curr_stream)
+            with graph_capture(stream=self._capture_stream) as ctx:
+                with torch.npu.graph(
+                    graph,
+                    pool=self._pool,
+                    stream=ctx.stream,
+                    auto_dispatch_capture=True,
+                ):
+                    _copy_outputs(slot.outputs, self._body(slot))
+                    self._commit(slot, slot.outputs)
+            curr_stream.wait_stream(self._capture_stream)
+            slot.graph, slot.commit_graph = graph, None
+            logger.info(
+                "Captured the EAGLE post-verify NPU graph for batch size %d",
+                slot.num_requests,
+            )
+            return
 
         if self._pool is None:
             self._pool = torch.cuda.graph_pool_handle()

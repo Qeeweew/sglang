@@ -841,7 +841,7 @@ def run_eagle_verify(
         accept.accept_index,
     )
     fused_commit_outputs = (
-        predict.is_cuda and not _is_npu and not batch.forward_mode.is_idle()
+        predict.is_cuda and not batch.forward_mode.is_idle()
     )
     prepared_commit_steps = prepared_draft_inputs = None
     if fused_commit_outputs and topk == 1:

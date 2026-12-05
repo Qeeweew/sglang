@@ -1269,11 +1269,16 @@ class QwenSparseAttnBackend(AttentionBackend):
         self.forward_metadata = metadata
 
     def _can_replay_with_gpu_kernels(self, metadata, seq_lens) -> bool:
-        # Guard NPU before the import, which precedes the is_cuda check below.
-        if _is_npu:
-            return False
         if self.req_to_token is None:
             return False
+        if _is_npu:
+            return (
+                seq_lens.device.type == "npu"
+                and isinstance(
+                    metadata.indexer_metadata.token_to_kv_pool, QSATokenToKVPool
+                )
+                and self.req_to_token.dtype == torch.int32
+            )
         from sglang.srt.layers.attention.qsa.graph_metadata import (
             supports_graph_metadata_kernels,
         )
@@ -1318,8 +1323,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         """Sync-free replay refresh: nothing here may read back to the host,
         since launch_graph_metadata rebuilds every per-row graph buffer on device."""
 
-        from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
-
         indexer = metadata.indexer_metadata
         pool = indexer.token_to_kv_pool
         speculative = self._is_speculative_paged_mode(forward_mode)
@@ -1341,6 +1344,27 @@ class QwenSparseAttnBackend(AttentionBackend):
             mode = 0
             extend_lens = None
             extend_len = 0
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_graph_metadata
+
+            qsa_graph_metadata(
+                mode=mode,
+                bs=bs,
+                num_rows=num_rows,
+                seq_lens=seq_lens,
+                req_pool_indices=req_pool_indices,
+                extend_lens=extend_lens,
+                extend_len=extend_len,
+                num_padding=num_padding,
+                metadata=metadata,
+                req_to_token=self.req_to_token,
+                pool=pool,
+                seq_offset=seq_offset,
+            )
+            return
+
+        from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
+
         launch_graph_metadata(
             mode=mode,
             bs=bs,
@@ -2735,7 +2759,7 @@ class QwenSparseMultiStepDraftBackend:
 
         num_padding = getattr(forward_batch, "num_padding", None)
         num_padding = num_padding if num_padding is not None else 0
-        if forward_batch.seq_lens.is_cuda and self.attn_backends:
+        if not _is_npu and forward_batch.seq_lens.is_cuda and self.attn_backends:
             from sglang.srt.layers.attention.qsa.graph_metadata import (
                 launch_draft_graph_metadata,
                 prepare_draft_graph_metadata,
@@ -2783,7 +2807,7 @@ class QwenSparseMultiStepDraftBackend:
                 backend._cuda_graph_metadata[
                     (ForwardMode.DECODE, forward_batch.batch_size)
                 ]
-                if forward_batch.seq_lens.is_cuda
+                if (forward_batch.seq_lens.is_cuda or _is_npu)
                 else None
             )
             if metadata is not None and backend._can_replay_with_gpu_kernels(

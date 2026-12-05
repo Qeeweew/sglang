@@ -105,6 +105,17 @@ native_jit::Kernel &logical_to_physical_entry(uint32_t vector_cores) {
             tag.c_str(), "qwen4_qsa/logical_to_physical.asc", std::move(flags), vector_cores);
     });
 }
+
+native_jit::Kernel &graph_metadata_entry(uint32_t vector_cores) {
+    static thread_local native_jit::ActualEntries<1> entries;
+    const native_jit::ActualEntries<1>::Key key{vector_cores};
+    return entries.get(key, [&] {
+        std::string tag = "qwen4_qsa_graph_metadata_" + std::to_string(vector_cores);
+        std::vector<std::string> flags{"--cce-auto-sync=off"};
+        return std::make_unique<native_jit::Kernel>(
+            tag.c_str(), "qwen4_qsa/graph_metadata.asc", std::move(flags), vector_cores);
+    });
+}
 } // namespace
 
 extern "C" void qwen4_qsa_expand_blocks_launch(void *stream, uint32_t blocks, uint8_t *blk,
@@ -179,4 +190,25 @@ extern "C" void qwen4_qsa_logical_to_physical_launch(void *stream, uint32_t vect
     logical_to_physical_entry(vector_cores)
         .launch_persistent(stream, total_tiles, logical_indices, sequence_ids, sequence_lengths,
                            row_map, table, out, M, S, B, R, W);
+}
+
+extern "C" void qwen4_qsa_graph_metadata_launch(
+    void *stream, uint32_t vector_cores, uint8_t *seq_lens, uint8_t *req_pool,
+    uint8_t *extend_lens, uint8_t *req_to_token, uint8_t *row_seq_lens, uint8_t *row_req_pool,
+    uint8_t *row_prefix_lens, uint8_t *compressed_lens, uint8_t *write_locs, uint8_t *page_table,
+    uint8_t *logical_positions, uint8_t *state_slots, uint8_t *ring_locs, int64_t bs,
+    int64_t num_rows, int64_t num_padding, int64_t extend_len, int64_t seq_offset, int64_t mode,
+    int64_t num_req_slots, int64_t row_stride, int64_t max_pages, int64_t ratio, int64_t ring,
+    int64_t full_page, uint32_t flags) {
+    const uint64_t total_elems = uint64_t(num_rows) * uint64_t(max_pages > 0 ? max_pages : 1);
+    const uint64_t page_tiles =
+        (total_elems + uint64_t(qwen4_qsa::GraphMetadataPlan::kPageTile) - 1u) /
+        uint64_t(qwen4_qsa::GraphMetadataPlan::kPageTile);
+    const uint64_t tasks = page_tiles > 0u ? page_tiles : 1u;
+    graph_metadata_entry(vector_cores)
+        .launch_persistent(stream, tasks, seq_lens, req_pool, extend_lens, req_to_token,
+                           row_seq_lens, row_req_pool, row_prefix_lens, compressed_lens, write_locs,
+                           page_table, logical_positions, state_slots, ring_locs, bs, num_rows,
+                           num_padding, extend_len, seq_offset, mode, num_req_slots, row_stride,
+                           max_pages, ratio, ring, full_page, flags);
 }

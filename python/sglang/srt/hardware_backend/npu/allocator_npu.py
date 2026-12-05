@@ -2,6 +2,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.ops.memory.allocator import alloc_extend_kernel
 from sglang.srt.mem_cache.allocator import (
     PagedTokenToKVPoolAllocator,
     alloc_extend_naive,
@@ -42,11 +43,18 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             )
 
         if num_new_pages is None:
-            num_new_pages_tensor = (
-                (seq_lens + self.roundup) // self.page_size
-                - (prefix_lens + self.roundup) // self.page_size
-            ).sum()
-            num_new_pages_item = num_new_pages_tensor.item()
+            if prefix_lens_cpu is not None and seq_lens_cpu is not None:
+                num_new_pages_item = get_num_new_pages(
+                    seq_lens=seq_lens_cpu,
+                    page_size=self.page_size,
+                    prefix_lens=prefix_lens_cpu,
+                )
+            else:
+                num_new_pages_tensor = (
+                    (seq_lens + self.roundup) // self.page_size
+                    - (prefix_lens + self.roundup) // self.page_size
+                ).sum()
+                num_new_pages_item = num_new_pages_tensor.item()
         else:
             num_new_pages_item = num_new_pages
         if num_new_pages_item > len(self.free_pages):
@@ -60,15 +68,28 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             dtype=torch.int32,
             device=self.device,
         )
-        alloc_extend_naive(
-            prefix_lens,
-            seq_lens,
-            last_loc,
-            self.free_pages,
-            out_indices,
-            self.page_size,
-            self.device,
-        )
+        bs = len(prefix_lens)
+        if extend_num_tokens > 0 and bs > 0:
+            if self.use_triton_kernels and (self.page_size & (self.page_size - 1)) == 0:
+                alloc_extend_kernel[(bs,)](
+                    prefix_lens,
+                    seq_lens,
+                    last_loc,
+                    self.free_pages,
+                    out_indices,
+                    self.page_size,
+                    BLOCK_EXTEND=1024,
+                )
+            else:
+                alloc_extend_naive(
+                    prefix_lens,
+                    seq_lens,
+                    last_loc,
+                    self.free_pages,
+                    out_indices,
+                    self.page_size,
+                    self.device,
+                )
 
         if self.debug_mode:
             assert len(torch.unique(out_indices)) == len(out_indices)

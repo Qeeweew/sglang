@@ -2049,6 +2049,37 @@ class HybridLinearAttnBackend(AttentionBackend):
                 src_indices_raw,
             )
             return
+        if (
+            dst.device.type == "npu"
+            and src.device.type == "npu"
+            and dst.is_contiguous()
+            and src.is_contiguous()
+            and dst.ndim >= 3
+            and src.ndim == dst.ndim + 1
+        ):
+            # Fast bare Ascend C AIV masked DMA commit (zero IndexPutV2, zero sync,
+            # skips negative step_indices with zero DMA traffic).
+            from sglang.srt.hardware_backend.npu.qwen4 import (
+                gdn_move_intermediate_cache,
+            )
+
+            src_idx = (
+                torch.arange(
+                    step_indices_raw.shape[0],
+                    device=dst.device,
+                    dtype=torch.int64,
+                )
+                if src_indices_raw is None
+                else src_indices_raw.to(device=dst.device, dtype=torch.int64)
+            )
+            gdn_move_intermediate_cache(
+                dst,
+                src,
+                dst_indices_raw.to(device=dst.device, dtype=torch.int64),
+                src_idx,
+                step_indices_raw.to(device=dst.device, dtype=torch.int64),
+            )
+            return
 
         device = dst.device
         dst_indices = dst_indices_raw.to(device=device, dtype=torch.long)
@@ -2066,8 +2097,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             & (src_indices < src.shape[1])
         )
         if dst.device.type == "npu":
-            # Avoid valid.nonzero() which forces an aclrtSynchronizeStream mid-MTP step.
-            # Slot 0 is the reserved pad slot in SGLang's Mamba/PLE state pools.
+            # Fallback for non-contiguous views (zero-sync masked write).
             safe_dst = torch.where(valid, dst_indices.clamp(0, dst.shape[1] - 1), 0)
             safe_src = src_indices.clamp(0, src.shape[1] - 1)
             safe_step = steps.clamp(0, src.shape[2] - 1)
