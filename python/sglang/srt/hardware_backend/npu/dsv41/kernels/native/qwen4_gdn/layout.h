@@ -99,55 +99,70 @@ template <uint32_t kK> struct CausalConv1dPlan {
 
 // ---------------------------------------------------------------------------
 // 3. Unified Recurrent Decode + MTP Verify (always fused gating + L2Norm)
-//    Bank 0: prologue A_log/dt_bias + step IO + tmp_f
-//    Bank 1: s_f[0] (slot 0 state) + s_bf[0]
-//    Bank 2: s_f[1] (decode ping-pong) OR s_stage_f[0..1] (verify async inter write)
+//    Supports VBlock=64 (primary, 16 KiB BF16 / 32 KiB FP32 state tiles) and VBlock=32.
+//    Strict 3-bank 0%-BG-conflict UB layout (kStepBatch=4, zero aliasing):
+//      Bank 0: prologue + batched step IO (q/k at BG1) + tmp_sum + s_bf_in + s_bf_0 (61.5 KiB)
+//      Bank 1: s_f_0 (32 KiB, BG0) + s_f_1 (32 KiB, BG0, FP32 mode only)
+//      Bank 2: tmp_lo (BG0) + tmp_hi (BG1) + s_bf_1 (16 KiB) + red8_f (2 KiB) (50.5 KiB)
 // ---------------------------------------------------------------------------
 template <uint32_t kDk, uint32_t kVBlock> struct RecurrentPlan {
+    static constexpr uint32_t kStepBatch = 4u;
     static constexpr uint32_t kStateElems = kVBlock * kDk;
     static constexpr uint32_t kStateF32Bytes = align_up(kStateElems * 4u, kVecBlockBytes);
     static constexpr uint32_t kStateBfBytes = align_up(kStateElems * 2u, kVecBlockBytes);
+    static constexpr uint32_t kHalfBytes = align_up(kVBlock * kFp32VecElems * 4u, kVecBlockBytes);
     static constexpr uint32_t kDkF32Bytes = align_up(kDk * 4u, kVecBlockBytes);
     static constexpr uint32_t kDkBfBytes = align_up(kDk * 2u, kVecBlockBytes);
-    static constexpr uint32_t kVbF32Bytes = align_up(kVBlock * 4u, kVecBlockBytes);
-    static constexpr uint32_t kVbBfBytes = align_up(kVBlock * 2u, kVecBlockBytes);
+    static constexpr uint32_t kRed8Bytes = align_up(kVBlock * 8u * 4u, kVecBlockBytes);
 
-    // Bank 0: prologue params + dedicated IO + tmp_f
+    // Bank 0: prologue params + batched step IO + tmp_sum + s_bf_in + s_bf_0
     static constexpr uint32_t neg_exp_a_f = 0u;
     static constexpr uint32_t dt_bias_f = neg_exp_a_f + kVecBlockBytes;
     static constexpr uint32_t ones_f = dt_bias_f + kVecBlockBytes;
     static constexpr uint32_t q_bf = ones_f + kVecBlockBytes;
-    static constexpr uint32_t k_bf = q_bf + kDkBfBytes;
-    static constexpr uint32_t v_bf = k_bf + kDkBfBytes;
-    static constexpr uint32_t ab_bf = v_bf + kVecBlockBytes; // dedicated a/b slot (no MTE3 clash!)
-    static constexpr uint32_t o_bf_0 = ab_bf + kVecBlockBytes;
+    static constexpr uint32_t k_bf = q_bf + kStepBatch * kDkBfBytes;
+    static constexpr uint32_t v_bf = k_bf + kStepBatch * kDkBfBytes;
+    static constexpr uint32_t ab_bf = v_bf + kStepBatch * kDkBfBytes; // 512 B (256 B a + 256 B b)
+    static constexpr uint32_t o_bf_0 = ab_bf + 2u * kVecBlockBytes;
     static constexpr uint32_t o_bf_1 = o_bf_0 + kVecBlockBytes;
-    static constexpr uint32_t q_f = o_bf_1 + kVecBlockBytes;
-    static constexpr uint32_t k_f = q_f + kDkF32Bytes;
-    static constexpr uint32_t v_f = k_f + kDkF32Bytes;
-    static constexpr uint32_t o_f = v_f + kVbF32Bytes;
-    static constexpr uint32_t kv_f = o_f + kVbF32Bytes;
-    static constexpr uint32_t delta_f = kv_f + kVbF32Bytes;
-    static constexpr uint32_t gate_vec = delta_f + kVbF32Bytes;
-    static constexpr uint32_t norm_stat = gate_vec + kVecBlockBytes;
-    static constexpr uint32_t tmp_f = align_up(norm_stat + 2u * kVecBlockBytes, kVecBlockBytes);
-    static constexpr uint32_t bank0_end = tmp_f + kStateF32Bytes;
+    static constexpr uint32_t o_f = o_bf_1 + kVecBlockBytes;
+    static constexpr uint32_t kv_f = o_f + kVecBlockBytes;
+    static constexpr uint32_t delta_f = kv_f + kVecBlockBytes;
+    static constexpr uint32_t exp_g_f = delta_f + kVecBlockBytes;
+    static constexpr uint32_t beta_f = exp_g_f + kVecBlockBytes;
+    static constexpr uint32_t gate_u_f = beta_f + kVecBlockBytes;
+    static constexpr uint32_t gate_sp_f = gate_u_f + kVecBlockBytes;
+    static constexpr uint32_t norm_stat = gate_sp_f + kVecBlockBytes; // 3 x 256 B = 768 B
+    static constexpr uint32_t q_f_raw = align_up(norm_stat + 3u * kVecBlockBytes, kVecBlockBytes);
+    // Lock q_f and k_f to BG1 ((off & 511) == 256) so s_f (BG0) * q_f/k_f (BG1) has 0% BG conflict!
+    static constexpr uint32_t q_f = is_bg(q_f_raw, 1u) ? q_f_raw : (q_f_raw + kVecBlockBytes);
+    static constexpr uint32_t k_f = q_f + kStepBatch * kDkF32Bytes;
+    static constexpr uint32_t v_f = k_f + kStepBatch * kDkF32Bytes;
+    static constexpr uint32_t tmp_sum_raw = align_up(v_f + kStepBatch * kDkF32Bytes, kVecBlockBytes);
+    static constexpr uint32_t tmp_sum =
+        is_bg(tmp_sum_raw, 0u) ? tmp_sum_raw : (tmp_sum_raw + kVecBlockBytes);
+    static constexpr uint32_t s_bf_in = align_up(tmp_sum + kHalfBytes, 512u);
+    static constexpr uint32_t s_bf_0 = align_up(s_bf_in + kStateBfBytes, 512u);
+    static constexpr uint32_t bank0_end = s_bf_0 + kStateBfBytes;
 
-    // Bank 1: primary state slot 0
+    // Bank 1: primary FP32 state s_f_0 (BG0) + s_f_1 (BG0, FP32 mode only)
     static constexpr uint32_t s_f_0 = kUbBankBytes;
-    static constexpr uint32_t s_bf_0 = align_up(s_f_0 + kStateF32Bytes, kVecBlockBytes);
-    static constexpr uint32_t bank1_end = s_bf_0 + kStateBfBytes;
+    static constexpr uint32_t s_f_1 = s_f_0 + kStateF32Bytes;
+    static constexpr uint32_t bank1_end = s_f_1 + kStateF32Bytes;
 
-    // Bank 2: decode ping-pong slot 1 OR verify double-buffered async inter_state staging
-    static constexpr uint32_t s_f_1 = 2u * kUbBankBytes;
-    static constexpr uint32_t s_bf_1 = align_up(s_f_1 + kStateF32Bytes, kVecBlockBytes);
-    static constexpr uint32_t s_stage_f_0 = 2u * kUbBankBytes;
-    static constexpr uint32_t s_stage_f_1 =
-        align_up(s_stage_f_0 + kStateF32Bytes, kVecBlockBytes);
-    static constexpr uint32_t bank2_end = s_stage_f_1 + kStateF32Bytes;
+    // Bank 2: tmp_lo (BG0) + tmp_hi (BG1) + s_bf_1 (BG0) + red8_f (BG0)
+    static constexpr uint32_t tmp_lo = 2u * kUbBankBytes;
+    static constexpr uint32_t tmp_hi_raw = align_up(tmp_lo + kHalfBytes, kVecBlockBytes);
+    static constexpr uint32_t tmp_hi =
+        is_bg(tmp_hi_raw, 1u) ? tmp_hi_raw : (tmp_hi_raw + kVecBlockBytes);
+    static constexpr uint32_t s_bf_1 = align_up(tmp_hi + kHalfBytes, 512u);
+    static constexpr uint32_t red8_f = align_up(s_bf_1 + kStateBfBytes, 512u);
+    static constexpr uint32_t bank2_end = red8_f + kRed8Bytes;
 
     static constexpr bool fits() {
-        return bank0_end <= kUbBankBytes && bank1_end <= 2u * kUbBankBytes && bank2_end <= kUbBytes;
+        return bank0_end <= kUbBankBytes && bank1_end <= 2u * kUbBankBytes &&
+               bank2_end <= kUbBytes && is_bg(q_f, 1u) && is_bg(k_f, 1u) && is_bg(s_f_0, 0u) &&
+               is_bg(s_f_1, 0u) && is_bg(tmp_lo, 0u) && is_bg(tmp_hi, 1u) && is_bg(tmp_sum, 0u);
     }
 };
 

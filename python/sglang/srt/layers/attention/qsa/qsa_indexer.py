@@ -137,6 +137,20 @@ class QSAIndexer(MultiPlatformOp):
 
     def _use_fused_prep(self, tensor: torch.Tensor) -> bool:
         """Whether the fused indexer-prep kernels support this configuration."""
+        if _is_npu and tensor.device.type == "npu":
+            return (
+                tensor.dtype == torch.bfloat16
+                and self.index_head_dim in (64, 128, 256)
+                and self.index_n_heads <= 16
+                and self.compress_ratio <= 16
+                and self.rotary_emb.rotary_dim % 2 == 0
+                and self.rotary_emb.rotary_dim <= self.index_head_dim
+                and not getattr(self.rotary_emb, "mrope_interleaved_glm", False)
+                and len(getattr(self.rotary_emb, "mrope_section", None) or ()) in (0, 3)
+                and getattr(self.rotary_emb, "cos_sin_cache", None) is not None
+                and self.rotary_emb.cos_sin_cache.device.type == "npu"
+                and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, torch.bfloat16)
+            )
         return (
             not _is_npu
             and tensor.is_cuda
@@ -203,10 +217,16 @@ class QSAIndexer(MultiPlatformOp):
                 and cache_loc is not None
                 and qk.shape[0] > 0
                 and self._use_fused_prep(qk)
+                and (not _is_npu or pool.qsa_compressed_dtype == torch.bfloat16)
             ):
-                from sglang.kernels.ops.attention.qsa_indexer import (
-                    qsa_index_q_norm_rope_store,
-                )
+                if _is_npu and qk.device.type == "npu":
+                    from sglang.srt.hardware_backend.npu.qwen4 import (
+                        qsa_index_q_norm_rope_store,
+                    )
+                else:
+                    from sglang.kernels.ops.attention.qsa_indexer import (
+                        qsa_index_q_norm_rope_store,
+                    )
 
                 key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
                 q = qsa_index_q_norm_rope_store(
@@ -245,10 +265,10 @@ class QSAIndexer(MultiPlatformOp):
         return self.apply_rope(block_positions, normalized)
 
     def _use_fused_compress(self, pool) -> bool:
-        return getattr(
-            pool, "qsa_rope_position_buffer", None
-        ) is not None and self._use_fused_prep(
-            pool.get_qsa_key_state_buffer(self.layer_id)
+        return (
+            getattr(pool, "qsa_rope_position_buffer", None) is not None
+            and (not _is_npu or pool.qsa_compressed_dtype == torch.bfloat16)
+            and self._use_fused_prep(pool.get_qsa_key_state_buffer(self.layer_id))
         )
 
     def _fused_compress_store(
@@ -261,13 +281,19 @@ class QSAIndexer(MultiPlatformOp):
     ) -> None:
         """Fused mean -> gemma norm -> MRoPE -> compressed-cache store;
         a None source_keys/source_rope reads the members from the pending ring."""
-        from sglang.kernels.ops.attention.qsa_indexer import qsa_index_k_compress_store
-
         if source_keys is None:
             source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
         if source_rope is None:
             source_rope = pool.qsa_rope_position_buffer
         compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
+        if _is_npu and source_keys.device.type == "npu":
+            from sglang.srt.hardware_backend.npu.qwen4 import (
+                qsa_index_k_compress_store,
+            )
+        else:
+            from sglang.kernels.ops.attention.qsa_indexer import (
+                qsa_index_k_compress_store,
+            )
         qsa_index_k_compress_store(
             source_keys.reshape(source_keys.shape[0], -1)
             .contiguous()
@@ -541,6 +567,7 @@ class QSAIndexer(MultiPlatformOp):
                     row_starts[chunk_slice],
                     row_ends[chunk_slice],
                     topk=self.block_topk,
+                    premasked=_is_npu and logits.device.type == "npu",
                 )
             selected = block_indices
             if not defer_expansion:
@@ -612,16 +639,35 @@ class QSAIndexer(MultiPlatformOp):
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
         )
-        logits = qsa_mqa_decode(
-            q,
-            compressed_cache,
-            compressed_page_table,
-            compressed_lengths,
-            max_model_len,
-            min_scored_len=self.block_topk if use_fast_topk else 0,
-            rows_per_request=rows_per_request,
-            num_query_heads=self.index_n_heads,
-        )
+        if _is_npu and q.device.type == "npu":
+            from sglang.srt.hardware_backend.npu.qwen4 import (
+                qsa_mqa_paged as _npu_qsa_mqa_paged,
+            )
+
+            q_eff = (
+                q[:, : self.index_n_heads, :]
+                if q.shape[1] > self.index_n_heads
+                else q
+            )
+            logits = _npu_qsa_mqa_paged(
+                q_eff,
+                compressed_cache,
+                compressed_page_table,
+                compressed_lengths,
+                max_model_len,
+                rows_per_request=rows_per_request,
+            )
+        else:
+            logits = qsa_mqa_decode(
+                q,
+                compressed_cache,
+                compressed_page_table,
+                compressed_lengths,
+                max_model_len,
+                min_scored_len=self.block_topk if use_fast_topk else 0,
+                rows_per_request=rows_per_request,
+                num_query_heads=self.index_n_heads,
+            )
         if use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
             # skip the generic zero-fill + subtract.
@@ -632,6 +678,14 @@ class QSAIndexer(MultiPlatformOp):
                 compressed_lengths.to(torch.int32),
                 topk=self.block_topk,
                 row_starts=None,
+            )
+        elif _is_npu and logits.device.type == "npu":
+            block_indices = qsa_fast_topk(
+                logits,
+                None,
+                compressed_lengths,
+                topk=self.block_topk,
+                premasked=True,
             )
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
@@ -810,11 +864,15 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 indexer_metadata.compress_member_rows is not None,
             )
-        # The tilelang decode MQA kernel needs query heads in multiples of 8.
-        q_heads_padded = ((self.index_n_heads + 7) // 8) * 8
-        if is_gfx95_supported():
-            # Pad to the kernel's 16-wide MFMA here so the decode wrapper need not copy Q.
-            q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
+        # The tilelang decode MQA kernel needs query heads in multiples of 8;
+        # native NPU MQA consumes index_n_heads directly with zero padding.
+        if _is_npu:
+            q_heads_padded = None
+        else:
+            q_heads_padded = ((self.index_n_heads + 7) // 8) * 8
+            if is_gfx95_supported():
+                # Pad to the kernel's 16-wide MFMA here so the decode wrapper need not copy Q.
+                q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
         layout = indexer_metadata.prefill_tp_layout
         q, token_k, state_stored = self.project_qk(
             hidden_states,
@@ -848,10 +906,33 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len,
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
-                defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
+                defer_expansion=(q.is_cuda or _is_npu)
+                and indexer_metadata.defer_block_expansion,
                 rows_per_request=(
                     int(forward_batch.spec_info.draft_token_num)
-                    if is_target_verify and indexer_metadata.is_cuda_graph
+                    if is_target_verify
+                    and (
+                        indexer_metadata.is_cuda_graph
+                        or (
+                            _is_npu
+                            and getattr(forward_batch, "extend_seq_lens", None) is None
+                            and int(
+                                getattr(
+                                    forward_batch.spec_info, "draft_token_num", 1
+                                )
+                                or 1
+                            )
+                            > 1
+                            and q.shape[0]
+                            % int(
+                                getattr(
+                                    forward_batch.spec_info, "draft_token_num", 1
+                                )
+                                or 1
+                            )
+                            == 0
+                        )
+                    )
                     else 1
                 ),
             )
@@ -884,7 +965,8 @@ class QSAIndexer(MultiPlatformOp):
                 if layout is None
                 else None
             ),
-            defer_expansion=layout is not None,
+            defer_expansion=(layout is not None)
+            or (_is_npu and indexer_metadata.defer_block_expansion),
         )
         if layout is not None:
             selected = self._exchange_prefill_blocks(

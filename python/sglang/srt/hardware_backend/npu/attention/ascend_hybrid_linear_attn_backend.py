@@ -2,11 +2,11 @@ import logging
 from typing import Optional, Union
 
 import torch
-import triton
-from sglang.srt.hardware_backend.npu.qwen4 import (
+from sglang.srt.hardware_backend.npu.qwen4.gdn import (
     gdn_conv_state_rollback as conv_state_rollback,
     gdn_copy_slots as copy_state_slots,
     gdn_move_intermediate_cache as move_intermediate_cache,
+    gdn_track_mamba_state as track_mamba_state_npu,
 )
 
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -23,34 +23,6 @@ from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
 
 logger = logging.getLogger(__name__)
-
-# Ascend Unified Buffer budget for the mamba gather-scatter kernel. The kernel
-# tile is H_BLOCK_SIZE * next_pow2(V) * next_pow2(K) elements, and the Bisheng
-# multi-buffer pass doubles that allocation, so a tile larger than half the UB
-# fails to compile ("ub overflow"). 192KB UB is the smallest across supported
-# SoCs; keep the tile under half of it and let H_BLOCK_SIZE absorb the rest.
-_ASCEND_UB_BYTES = 192 * 1024
-
-
-def _mamba_scatter_h_block_size(intermediate_state_cache: torch.Tensor) -> int:
-    """Largest H_BLOCK_SIZE whose (double-buffered) kernel tile fits in UB."""
-    _, _, _, _, dim_v, dim_k = intermediate_state_cache.shape
-    tile_elems = triton.next_power_of_2(dim_v) * triton.next_power_of_2(dim_k)
-    tile_bytes = tile_elems * intermediate_state_cache.element_size()
-    # Halve the budget to leave room for the multi-buffer duplicate.
-    h_block_size = (_ASCEND_UB_BYTES // 2) // max(tile_bytes, 1)
-    if h_block_size < 1:
-        # A single (V, K) plane already overflows UB; the kernel would need to
-        # tile V/K too. Warn instead of letting Bisheng fail with a raw
-        # "ub overflow" during the first verify step.
-        logger.warning_once(
-            f"Mamba state shape (V={dim_v}, K={dim_k}, "
-            f"dtype={intermediate_state_cache.dtype}) needs {tile_bytes} bytes per "
-            f"plane, which exceeds the {_ASCEND_UB_BYTES // 2} byte Ascend UB tile "
-            "budget; the gather-scatter kernel may fail to compile. Consider "
-            "--mamba-ssm-dtype bfloat16."
-        )
-    return max(h_block_size, 1)
 
 
 class AscendMambaAttnBackendBase(MambaAttnBackendBase):
@@ -251,6 +223,83 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
     def get_cuda_graph_seq_len_fill_value(self):
         return 1  # Match MambaAttnBackendBase / QwenSparseAttnBackend fill value
 
+    def _track_mamba_state_decode(
+        self,
+        forward_batch,
+        conv_states: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        layer_id: Optional[int] = None,
+    ):
+        """Collapse per-layer decode tracking into one bare Ascend C all-layers launch.
+
+        AscendGDNAttnBackend.forward_decode omits ``layer_id``; match the layer slice
+        pointer against cached ``_track_pools()`` so layers 0..L-2 are zero-launch
+        no-ops and the last layer issues one NPU-Graph-safe all-layers DMA kernel.
+        """
+        if forward_batch.mamba_track_mask is None:
+            return
+        track_indices = self.forward_metadata.mamba_track_indices
+        pools = self._track_pools()
+        if pools is not None:
+            conv_pool, ssm_pool, last_pool_idx = pools
+            if layer_id is not None:
+                if self.state_layer_indices.get(layer_id) != last_pool_idx:
+                    return
+                track_mamba_state_npu(
+                    conv_pool,
+                    ssm_pool,
+                    cache_indices,
+                    forward_batch.mamba_track_mask,
+                    track_indices,
+                    forward_batch.batch_size,
+                    all_layers=True,
+                    check_freed_slots=self.enable_unified_memory,
+                )
+                return
+            if ssm_pool.numel() > 0 and conv_pool.numel() > 0 and ssm_pool.stride(0) > 0:
+                ptr_info = getattr(self, "_track_pool_ptrs", None)
+                if ptr_info is None or ptr_info[0] != ssm_pool.data_ptr():
+                    ssm_ptrs = frozenset(
+                        ssm_pool[i].data_ptr() for i in range(ssm_pool.shape[0])
+                    )
+                    ptr_info = (
+                        ssm_pool.data_ptr(),
+                        ssm_ptrs,
+                        ssm_pool[last_pool_idx].data_ptr(),
+                        conv_pool[last_pool_idx].data_ptr(),
+                    )
+                    self._track_pool_ptrs = ptr_info
+                _, ssm_ptrs, last_ssm_ptr, last_conv_ptr = ptr_info
+                cur_ssm_ptr = ssm_states.data_ptr()
+                if cur_ssm_ptr in ssm_ptrs:
+                    if (
+                        cur_ssm_ptr != last_ssm_ptr
+                        or conv_states.data_ptr() != last_conv_ptr
+                    ):
+                        return
+                    track_mamba_state_npu(
+                        conv_pool,
+                        ssm_pool,
+                        cache_indices,
+                        forward_batch.mamba_track_mask,
+                        track_indices,
+                        forward_batch.batch_size,
+                        all_layers=True,
+                        check_freed_slots=self.enable_unified_memory,
+                    )
+                    return
+        track_mamba_state_npu(
+            conv_states,
+            ssm_states,
+            cache_indices,
+            forward_batch.mamba_track_mask,
+            track_indices,
+            forward_batch.batch_size,
+            all_layers=False,
+            check_freed_slots=self.enable_unified_memory,
+        )
+
 
 class AscendMamba2AttnBackend(AscendMambaAttnBackendBase):
     pass
@@ -299,38 +348,26 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
         conv_states = mamba_caches.conv[0]
         ssm_states = mamba_caches.temporal
         intermediate_state_cache = mamba_caches.intermediate_ssm
-        dst_indices_tensor = state_indices_tensor.to(torch.int64)  # [N]
-        src_indices_tensor = torch.arange(
-            dst_indices_tensor.shape[0],
-            device=dst_indices_tensor.device,
-            dtype=torch.int64,
-        )
-        last_steps = last_correct_step_indices.to(torch.int64)  # [N]
-
-        h_block_size = _mamba_scatter_h_block_size(intermediate_state_cache)
-
+        # Bare Ascend C state_commit kernels natively accept int32/int64 indices and
+        # src_indices=None (identity 0..N-1), avoiding redundant Cast and Arange launches.
         move_intermediate_cache(
             ssm_states,
             intermediate_state_cache,
-            dst_indices_tensor,
-            src_indices_tensor,
-            last_steps,
-            h_block_size=h_block_size,
+            state_indices_tensor,
+            None,
+            last_correct_step_indices,
         )
 
         draft_token_num = intermediate_state_cache.shape[2]
         if mamba_track_indices is not None:
             assert mamba_steps_to_track is not None
-            mamba_track_indices = mamba_track_indices.to(torch.int64)
-            mamba_steps_to_track = mamba_steps_to_track.to(torch.int64)
 
             move_intermediate_cache(
                 ssm_states,
                 intermediate_state_cache,
                 mamba_track_indices,
-                src_indices_tensor,
+                None,
                 mamba_steps_to_track,
-                h_block_size=h_block_size,
             )
 
             # Track conv state from the verify-time window before rolling back
@@ -338,15 +375,15 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
             copy_state_slots(
                 conv_states,
                 mamba_track_indices,
-                dst_indices_tensor,
+                state_indices_tensor,
                 mamba_steps_to_track,
             )
 
-        if dst_indices_tensor.numel() > 0:
+        if state_indices_tensor.numel() > 0:
             conv_state_rollback(
                 conv_states,
-                dst_indices_tensor,
-                last_steps,
+                state_indices_tensor,
+                last_correct_step_indices,
                 draft_token_num,
             )
 
@@ -364,7 +401,7 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
             last_correct_step_indices,
             mamba_track_indices,
             mamba_steps_to_track,
-            src_indices_tensor,
+            None,
         )
 
         return

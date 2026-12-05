@@ -5,8 +5,18 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import round_bf16_to_fp32
+from sglang.srt.utils import is_npu
 
+_is_npu = is_npu()
 _QWEN4_MAX_SHORT_CONV_STATE_LEN = 16
+
+
+def _is_npu_tensor(tensor: torch.Tensor) -> bool:
+    return _is_npu or tensor.device.type == "npu"
+
+
+def _is_accel_tensor(tensor: torch.Tensor) -> bool:
+    return tensor.is_cuda or _is_npu_tensor(tensor)
 
 
 @triton.jit
@@ -66,16 +76,16 @@ def can_fuse_qwen4_short_conv_state(
     """Return whether decode state movement can use the exact fused kernel."""
 
     return (
-        state.is_cuda
+        _is_accel_tensor(state)
         and state.dtype in (torch.bfloat16, torch.float16)
         and state.dim() == 3
         and state.is_contiguous()
         and 0 < state.shape[2] <= _QWEN4_MAX_SHORT_CONV_STATE_LEN
-        and state_indices.is_cuda
+        and state_indices.device == state.device
         and state_indices.dtype == torch.long
         and state_indices.dim() == 1
         and state_indices.is_contiguous()
-        and x.is_cuda
+        and x.device == state.device
         and x.dtype == state.dtype
         and x.dim() == 2
         and x.is_contiguous()
@@ -92,6 +102,10 @@ def fused_qwen4_short_conv_state(
 
     if not can_fuse_qwen4_short_conv_state(state, state_indices, x):
         raise ValueError("unsupported input for fused Qwen4 short-conv state")
+    if _is_npu_tensor(state):
+        from sglang.srt.hardware_backend.npu.qwen4.ple import ple_short_conv_state
+
+        return ple_short_conv_state(state, state_indices, x)
     state_len = state.shape[2]
     conv_input = torch.empty(
         (x.shape[0], x.shape[1], state_len + 1),
@@ -256,7 +270,7 @@ def can_fuse_qwen4_varlen_conv(
 
     requests = state_indices.shape[0] if state_indices.ndim == 1 else -1
     return (
-        x.is_cuda
+        _is_accel_tensor(x)
         and x.dtype == torch.bfloat16
         and x.ndim == 2
         and x.is_contiguous()
@@ -349,6 +363,23 @@ def fused_qwen4_varlen_conv(
         or not track_offsets.is_contiguous()
     ):
         raise ValueError("invalid Qwen4 packed-varlen track metadata")
+
+    if _is_npu_tensor(x):
+        from sglang.srt.hardware_backend.npu.qwen4.ple import (
+            ple_short_conv_varlen_fused,
+        )
+
+        return ple_short_conv_varlen_fused(
+            x,
+            weight,
+            state,
+            state_indices,
+            query_start_loc,
+            dilation,
+            track_indices=track_indices,
+            track_offsets=track_offsets,
+            apply_silu=False,
+        )
 
     output = torch.empty_like(x)
     block_channels = 128
@@ -508,8 +539,18 @@ def _qwen4_verify_conv_finish_kernel(
 def can_fuse_qwen4_verify_conv(
     x, residual, weight, state, state_indices, valid, width, dilation, intermediate
 ):
+    npu_inner_ok = True
+    if _is_npu_tensor(x):
+        if state.ndim == 3 and state.shape[2] > 0:
+            npu_inner_ok = state.stride(2) == 1 and state.stride(1) == state.shape[2]
+        if npu_inner_ok and intermediate is not None and intermediate.ndim == 4 and state.shape[2] > 0:
+            npu_inner_ok = (
+                intermediate.stride(3) == 1
+                and intermediate.stride(2) == state.shape[2]
+            )
     return (
-        x.is_cuda
+        _is_accel_tensor(x)
+        and npu_inner_ok
         and x.dtype == torch.bfloat16
         and x.ndim == 2
         and x.is_contiguous()
@@ -575,6 +616,23 @@ def fused_qwen4_verify_conv(
         or intermediate_state_indices.device != x.device
     ):
         raise ValueError("invalid intermediate state indices for Qwen4 PLE verify")
+    if _is_npu_tensor(x):
+        from sglang.srt.hardware_backend.npu.qwen4.ple import (
+            ple_short_conv_verify_fused,
+        )
+
+        return ple_short_conv_verify_fused(
+            x,
+            residual,
+            weight,
+            state,
+            state_indices,
+            valid,
+            width,
+            dilation,
+            intermediate_cache=intermediate,
+            intermediate_state_indices=intermediate_state_indices,
+        )
     output = torch.empty_like(x)
     if x.shape[0] == 0:
         return output

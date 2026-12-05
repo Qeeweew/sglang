@@ -580,7 +580,7 @@ def _use_qwen4_varlen_prefill(
 ) -> bool:
     if (
         not envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
-        or not is_cuda()
+        or not (is_cuda() or _is_npu)
         or mode
         not in (
             ForwardMode.EXTEND,
@@ -1423,12 +1423,28 @@ class Qwen4ExpPLELayer(nn.Module):
             batch.token_offsets,
             self.short_conv_dilation,
         ):
+            track = _ple_track_targets(forward_batch, batch)
+            track_indices, track_offsets = track if track is not None else (None, None)
+            if _is_npu:
+                from sglang.srt.hardware_backend.npu.qwen4.ple import (
+                    ple_short_conv_varlen_fused,
+                )
+
+                return ple_short_conv_varlen_fused(
+                    x,
+                    self.conv1d.weight,
+                    conv_state,
+                    batch.state_indices,
+                    batch.query_start_loc,
+                    self.short_conv_dilation,
+                    track_indices=track_indices,
+                    track_offsets=track_offsets,
+                    apply_silu=True,
+                )
             from sglang.kernels.ops.mamba.qwen4_short_conv import (
                 fused_qwen4_varlen_conv,
             )
 
-            track = _ple_track_targets(forward_batch, batch)
-            track_indices, track_offsets = track if track is not None else (None, None)
             conv_output = fused_qwen4_varlen_conv(
                 x,
                 self.conv1d.weight,
@@ -1444,6 +1460,30 @@ class Qwen4ExpPLELayer(nn.Module):
             return F.silu(conv_output)
 
         if batch.use_decode_fast_path:
+            if (
+                _is_npu
+                and x.dtype == torch.bfloat16
+                and x.is_contiguous()
+                and conv_state.is_contiguous()
+                and conv_state.dtype in (torch.bfloat16, torch.float32)
+                and self.short_conv_state_len <= 16
+            ):
+                from sglang.srt.hardware_backend.npu.qwen4.ple import (
+                    ple_short_conv_decode_fused,
+                )
+
+                track = _ple_track_targets(forward_batch, batch)
+                track_indices = track[0] if track is not None else None
+                return ple_short_conv_decode_fused(
+                    x,
+                    self.conv1d.weight,
+                    conv_state,
+                    batch.state_indices,
+                    self.short_conv_dilation,
+                    residual=None,
+                    track_indices=track_indices,
+                    apply_silu=True,
+                )
             # With tokens_per_seq=1 the padded/transpose path is x.unsqueeze(-1),
             # and each state boundary is a one-column shift; conv and SiLU stay native.
             from sglang.kernels.ops.mamba.qwen4_short_conv import (
@@ -1707,7 +1747,7 @@ class Qwen4ExpPLELayer(nn.Module):
 
         fused_gate_reduce = (
             self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
+            and (_is_npu or batch.mode.is_target_verify())
             and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
         )
         if fused_gate_reduce:
@@ -1733,7 +1773,7 @@ class Qwen4ExpPLELayer(nn.Module):
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
         if (
-            not _is_npu
+            not sp_active
             and self.ple_embedding.enable_ple_fusion
             and batch.mode.is_target_verify()
         ):
@@ -1763,6 +1803,70 @@ class Qwen4ExpPLELayer(nn.Module):
                 output = fused_qwen4_verify_conv(
                     *conv_args,
                     intermediate_state_indices=batch.intermediate_state_indices,
+                )
+                return _pad_token_rows(output, batch.physical_tokens)
+        if _is_npu and not sp_active and gated_value_normed.shape[0] > 0:
+            short_conv = get_token_to_kv_pool().layer_router.read(
+                self.layer_id, SHORT_CONV_PART
+            )
+            conv_state = short_conv.view.layer_cache(short_conv.view_layer_id)
+            if (
+                batch.use_decode_fast_path
+                and gated_value_normed.dtype == torch.bfloat16
+                and gated_value_normed.is_contiguous()
+                and gated_value.is_contiguous()
+                and conv_state.is_contiguous()
+                and conv_state.dtype in (torch.bfloat16, torch.float32)
+                and self.short_conv_state_len <= 16
+            ):
+                from sglang.srt.hardware_backend.npu.qwen4.ple import (
+                    ple_short_conv_decode_fused,
+                )
+
+                track = _ple_track_targets(forward_batch, batch)
+                track_indices = track[0] if track is not None else None
+                output = ple_short_conv_decode_fused(
+                    gated_value_normed,
+                    self.conv1d.weight,
+                    conv_state,
+                    batch.state_indices,
+                    self.short_conv_dilation,
+                    residual=gated_value,
+                    track_indices=track_indices,
+                    apply_silu=True,
+                )
+                return _pad_token_rows(output, batch.physical_tokens)
+            if _use_qwen4_varlen_prefill(
+                batch.mode,
+                batch.query_start_loc,
+                gated_value_normed,
+                self.conv1d.weight,
+                conv_state,
+                batch.state_indices,
+                batch.req_indices,
+                batch.token_offsets,
+                self.short_conv_dilation,
+            ):
+                from sglang.srt.hardware_backend.npu.qwen4.ple import (
+                    ple_short_conv_varlen_fused,
+                )
+
+                track = _ple_track_targets(forward_batch, batch)
+                track_indices, track_offsets = (
+                    track if track is not None else (None, None)
+                )
+                output = ple_short_conv_varlen_fused(
+                    gated_value_normed,
+                    self.conv1d.weight,
+                    conv_state,
+                    batch.state_indices,
+                    batch.query_start_loc,
+                    self.short_conv_dilation,
+                    residual=gated_value,
+                    valid_tokens=batch.valid_tokens,
+                    track_indices=track_indices,
+                    track_offsets=track_offsets,
+                    apply_silu=True,
                 )
                 return _pad_token_rows(output, batch.physical_tokens)
         if sp_active:

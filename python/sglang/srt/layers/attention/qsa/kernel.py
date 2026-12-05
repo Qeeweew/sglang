@@ -27,9 +27,10 @@ def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
 
 def qsa_fast_topk(
     logits: torch.Tensor,
-    row_starts: torch.Tensor,
+    row_starts: Optional[torch.Tensor],
     row_ends: torch.Tensor,
     topk: int,
+    premasked: bool = False,
 ) -> torch.Tensor:
     """Select compressed blocks with platform kernels or a Torch reference.
 
@@ -37,12 +38,18 @@ def qsa_fast_topk(
     Valid indices precede any -1 padding.
     """
 
-    lengths = (row_ends - row_starts).to(device=logits.device, dtype=torch.int32)
-    starts = row_starts.to(device=logits.device, dtype=torch.int32)
+    if row_starts is None:
+        lengths = row_ends.to(device=logits.device, dtype=torch.int32)
+        starts = None
+    else:
+        lengths = (row_ends - row_starts).to(device=logits.device, dtype=torch.int32)
+        starts = row_starts.to(device=logits.device, dtype=torch.int32)
     if _is_npu:
         from sglang.srt.hardware_backend.npu.qwen4 import qsa_topk as fast_topk
 
-        return fast_topk(logits, lengths, topk, starts)
+        return fast_topk(logits, lengths, topk, starts, premasked=premasked)
+    if starts is None:
+        starts = torch.zeros_like(lengths)
 
     if logits.is_cuda:
         if is_batch_invariant_mode_enabled() and not is_hip():
@@ -308,6 +315,19 @@ def gather_qsa_compressed_keys(
     if total_blocks == 0:
         return output
     if compressed.device.type == "npu":
+        row_bytes = heads * dim * compressed.element_size()
+        if row_bytes <= 32768 and token_slot_table.shape[0] > 0:
+            from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+                qsa_gather_compressed_keys as _native_gather_compressed_keys,
+            )
+
+            return _native_gather_compressed_keys(
+                compressed,
+                token_slot_table,
+                cu_blocks,
+                total_blocks,
+                compress_ratio,
+            )
         device = compressed.device
         counts = (cu_blocks[1:] - cu_blocks[:-1]).to(torch.int64)
         bs = counts.shape[0]

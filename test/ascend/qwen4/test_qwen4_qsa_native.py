@@ -425,3 +425,521 @@ def test_qsa_capture_last_row_npu_matches_scatter_reduce():
         act = torch.where(counts > 0, ends, last_row)
         torch.npu.synchronize()
         assert torch.equal(act.cpu(), ref)
+
+
+def _ref_sparse_attn_gated(q, kc, vc, slots, scale, gate):
+    out = _ref_sparse_attn(q, kc, vc, slots, scale).float()
+    g = gate.cpu().float().reshape(out.shape)
+    return (out * torch.sigmoid(g)).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize(
+    "M,S,strided_3d",
+    [
+        (1, 2051, True),   # Split-S path + strided 3D gate
+        (1, 2051, False),  # Split-S path + 2D contiguous gate
+        (17, 515, True),   # Multi-tile partial + empty row
+        (128, 2051, True), # Non-Split-S production decode B=128 geometry
+    ],
+)
+def test_qsa_sparse_attention_fused_gate_and_graph(M, S, strided_3d):
+    from sglang.srt.hardware_backend.npu.qwen4 import qsa_sparse_attention
+
+    torch.manual_seed(141 + M + S + int(strided_3d))
+    Hq, Hkv, D = 8, 1, 256
+    num_slots = 4096
+    q = torch.randn((M, Hq, D), dtype=torch.bfloat16, device="npu") * 0.4
+    kc = torch.randn((num_slots, Hkv, D), dtype=torch.bfloat16, device="npu") * 0.4
+    vc = torch.randn((num_slots, Hkv, D), dtype=torch.bfloat16, device="npu") * 0.4
+
+    blks = torch.randint(0, (num_slots - 4) // 4, (M, (S + 3) // 4), dtype=torch.int32, device="npu")
+    slots = (blks.unsqueeze(-1) * 4 + torch.arange(4, dtype=torch.int32, device="npu")).reshape(M, -1)[:, :S].contiguous()
+    if M > 1:
+        slots[-1, :] = -1
+    slots[:, -1] = -1
+
+    if strided_3d:
+        # Mirror qwen3_5 qkv_proj view stride: stride_row = 2*Hq*D + 2*Hkv*D, stride_head = 2*D.
+        qkv = torch.randn((M, 2 * Hq * D + 2 * Hkv * D), dtype=torch.bfloat16, device="npu")
+        gate = qkv[:, : 2 * Hq * D].view(M, Hq, 2, D)[:, :, 1, :]
+    else:
+        gate = torch.randn((M, Hq * D), dtype=torch.bfloat16, device="npu")
+
+    scale = 1.0 / math.sqrt(D)
+    act = qsa_sparse_attention(q, kc, vc, slots, softmax_scale=scale, output_gate=gate)
+    torch.npu.synchronize()
+    ref = _ref_sparse_attn_gated(q, kc, vc, slots, scale, gate)
+    torch.testing.assert_close(act.cpu(), ref, atol=2.5e-2, rtol=2.5e-2)
+
+    if M in (1, 17) and strided_3d:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            g_out = qsa_sparse_attention(q, kc, vc, slots, softmax_scale=scale, output_gate=gate)
+        for seed in (501, 502):
+            torch.manual_seed(seed)
+            q.normal_(std=0.4)
+            qkv.normal_(std=0.8)
+            graph.replay()
+            torch.npu.synchronize()
+            ref2 = _ref_sparse_attn_gated(q, kc, vc, slots, scale, gate)
+            torch.testing.assert_close(g_out.cpu(), ref2, atol=2.5e-2, rtol=2.5e-2)
+
+
+@pytest.mark.parametrize(
+    "M,page_size,use_sids,use_row_map",
+    [
+        (0, 64, False, True),
+        (1, 64, False, True),
+        (17, 64, True, False),
+        (128, 64, False, True),
+        (512, 64, True, True),
+        (17, 1, True, False),
+    ],
+)
+def test_qsa_expand_blocks_to_physical_and_paged_l2p(M, page_size, use_sids, use_row_map):
+    from sglang.srt.hardware_backend.npu.qwen4 import (
+        qsa_expand_blocks_to_physical,
+        qsa_logical_to_physical,
+    )
+    from sglang.srt.layers.attention.qsa.kernel import torch_expand_qsa_block_indices
+
+    torch.manual_seed(211 + M + page_size + int(use_sids) * 7 + int(use_row_map) * 13)
+    ratio, token_topk, block_topk = 4, 2048, 512
+    B = max(M, 8)
+    R = 32
+    W = 4096
+    if page_size > 1:
+        num_p = W // page_size
+        pbase = torch.randint(1, 5000, (R, num_p), dtype=torch.int32, device="npu") * page_size
+        table = (pbase.unsqueeze(-1) + torch.arange(page_size, dtype=torch.int32, device="npu")).reshape(R, W).contiguous()
+    else:
+        table = torch.randint(0, 100000, (R, W), dtype=torch.int32, device="npu")
+
+    slens = torch.randint(0, W + 100, (B,), dtype=torch.int32, device="npu")
+    slens[0] = 0
+    slens[1] = 17
+    slens[2] = W + 32
+
+    sids = (torch.arange(M, dtype=torch.int32, device="npu") % B) if use_sids else None
+    row_map = None
+    if use_row_map:
+        row_map = torch.randint(0, R, (B,), dtype=torch.int32, device="npu")
+        row_map[min(3, B - 1)] = -1
+        row_map[min(4, B - 1)] = R + 2
+
+    eff_sids = sids if sids is not None else torch.arange(M, dtype=torch.int32, device="npu")
+    row_slens = slens.index_select(0, eff_sids.long()) if M > 0 else torch.empty(0, dtype=torch.int32, device="npu")
+    qpos = (row_slens - 1).clamp(min=0)
+    blk = torch.randint(-2, W // ratio + 5, (M, block_topk), dtype=torch.int32, device="npu")
+    if M >= 2:
+        blk[0, 12:] = -1
+
+    act = qsa_expand_blocks_to_physical(
+        blk, qpos, slens, table, ratio, token_topk,
+        sequence_ids=sids, row_map=row_map, page_size=page_size,
+    )
+    torch.npu.synchronize()
+
+    exp_log = torch_expand_qsa_block_indices(blk, qpos, row_slens, ratio, token_topk)
+    ref = _ref_logical_to_physical(exp_log, eff_sids, slens, table, row_map=row_map)
+    assert torch.equal(act.cpu(), ref)
+
+    if M > 0 and page_size == 64:
+        act_l2p = qsa_logical_to_physical(
+            exp_log, eff_sids, slens, table, row_map=row_map, page_size=page_size
+        )
+        torch.npu.synchronize()
+        assert torch.equal(act_l2p.cpu(), ref)
+
+    if M == 128 and page_size == 64:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            g_out = qsa_expand_blocks_to_physical(
+                blk, qpos, slens, table, ratio, token_topk,
+                sequence_ids=sids, row_map=row_map, page_size=page_size,
+            )
+        blk.copy_(torch.randint(-1, W // ratio, (M, block_topk), dtype=torch.int32, device="npu"))
+        graph.replay()
+        torch.npu.synchronize()
+        exp2 = torch_expand_qsa_block_indices(blk, qpos, row_slens, ratio, token_topk)
+        ref2 = _ref_logical_to_physical(exp2, eff_sids, slens, table, row_map=row_map)
+        assert torch.equal(g_out.cpu(), ref2)
+
+
+def test_qsa_topk_premasked_packed_and_paged():
+    from sglang.srt.hardware_backend.npu.qwen4 import qsa_mqa_packed, qsa_mqa_paged, qsa_topk
+    from sglang.srt.layers.attention.qsa.kernel import qsa_fast_topk
+
+    torch.manual_seed(311)
+    # Packed prefill premasked topk (incl. len=0, len<topk, starts>0)
+    q = torch.randn((32, 4, 128), dtype=torch.bfloat16, device="npu") * 0.3
+    k = torch.randn((1024, 1, 128), dtype=torch.bfloat16, device="npu") * 0.3
+    rs = torch.tensor([0, 0, 100, 100, 500, 900, 1000] + [0] * 25, dtype=torch.int32, device="npu")
+    re = torch.tensor([0, 17, 100, 115, 1024, 1024, 1024] + [700] * 25, dtype=torch.int32, device="npu")
+    logits = qsa_mqa_packed(q, k, rs, re)
+    ref = qsa_fast_topk(logits, rs, re, topk=512, premasked=False)
+    act = qsa_fast_topk(logits, rs, re, topk=512, premasked=True)
+    torch.npu.synchronize()
+    for r in range(32):
+        rv = ref[r][ref[r] >= 0].tolist()
+        av = act[r][act[r] >= 0].tolist()
+        assert len(rv) == len(av) and set(rv) == set(av)
+        assert (act[r, : len(av)] >= 0).all() and (act[r, len(av) :] == -1).all()
+
+    # Paged decode premasked topk (starts=None + ctx > max_pages*page_size)
+    kc = torch.randn((64, 16, 1, 128), dtype=torch.bfloat16, device="npu") * 0.3
+    pt = torch.randint(0, 64, (16, 32), dtype=torch.int32, device="npu")
+    ctx = torch.tensor([0, 1, 17, 511, 512, 600, 1000] + [300] * 9, dtype=torch.int32, device="npu")
+    logits_p = qsa_mqa_paged(q[:16], kc, pt, ctx, max_model_len=1024)
+    eff_ctx = ctx.clamp(max=32 * 16)
+    ref_p = qsa_topk(logits_p, eff_ctx, 512, torch.zeros_like(eff_ctx), premasked=False)
+    act_p = qsa_fast_topk(logits_p, None, ctx, topk=512, premasked=True)
+    torch.npu.synchronize()
+    for r in range(16):
+        rv = ref_p[r][ref_p[r] >= 0].tolist()
+        av = act_p[r][act_p[r] >= 0].tolist()
+        assert len(rv) == len(av) and set(rv) == set(av)
+        assert (act_p[r, : len(av)] >= 0).all() and (act_p[r, len(av) :] == -1).all()
+
+    # Empty M=0 / cols=0 guards
+    empty_l = torch.empty((0, 128), dtype=torch.float32, device="npu")
+    assert qsa_topk(empty_l, torch.empty((0,), dtype=torch.int32, device="npu"), 512, None, premasked=True).shape == (0, 512)
+
+
+@pytest.mark.parametrize(
+    "blks_per_seq,ratio,stride",
+    [
+        ([0], 4, 64),
+        ([1024], 4, 4096),
+        ([0, 17, 513, 1, 0, 256, 63], 4, 2112),
+        ([13, 129, 7], 2, 301),
+    ],
+)
+def test_qsa_gather_compressed_keys_native(blks_per_seq, ratio, stride):
+    from sglang.srt.layers.attention.qsa.kernel import gather_qsa_compressed_keys
+
+    torch.manual_seed(401 + sum(blks_per_seq) + ratio)
+    cap = 4096
+    bs = len(blks_per_seq)
+    total_b = sum(blks_per_seq)
+    comp = torch.randn((cap, 1, 128), dtype=torch.bfloat16, device="npu")
+    cu = torch.tensor([0] + list(torch.tensor(blks_per_seq).cumsum(0).tolist()), dtype=torch.int32, device="npu")
+    num_p = (stride + 63) // 64
+    pbase = torch.randint(0, (cap * ratio - 64) // 64, (bs, num_p), dtype=torch.int32, device="npu") * 64
+    tbl = (pbase.unsqueeze(-1) + torch.arange(64, dtype=torch.int32, device="npu")).reshape(bs, -1)[:, :stride].contiguous()
+
+    got = gather_qsa_compressed_keys(comp, tbl, cu, total_b, max(blks_per_seq, default=0), ratio)
+    torch.npu.synchronize()
+    if total_b == 0:
+        assert got.shape == (0, 1, 128)
+        return
+    counts = (cu[1:] - cu[:-1]).long()
+    seq_ids = torch.repeat_interleave(torch.arange(bs, device="npu", dtype=torch.long), counts)
+    local_blk = torch.arange(total_b, device="npu", dtype=torch.long) - cu[seq_ids].long()
+    cols = (local_blk * ratio).clamp(0, stride - 1)
+    first_slots = tbl.reshape(-1).index_select(0, seq_ids * stride + cols).long()
+    comp_slots = (first_slots // ratio).clamp(0, cap - 1)
+    ref = comp.index_select(0, comp_slots)
+    assert torch.equal(got.cpu(), ref.cpu())
+
+
+@pytest.mark.parametrize(
+    "M,Hq,D,page_size,rpr,max_len",
+    [
+        (16, 4, 128, 16, 4, 1024),
+        (15, 4, 128, 16, 3, 613),
+        (16, 8, 256, 16, 4, 512),
+        (128, 4, 128, 16, 4, 1024),
+    ],
+)
+def test_qsa_mqa_paged_grouped_and_graph(M, Hq, D, page_size, rpr, max_len):
+    from sglang.srt.hardware_backend.npu.qwen4 import qsa_mqa_paged
+
+    torch.manual_seed(511 + M + rpr + max_len)
+    num_pages = 128
+    max_pages = (max_len + page_size - 1) // page_size
+    kc = torch.randn((num_pages, page_size, 1, D), dtype=torch.bfloat16, device="npu") * 0.3
+    q = torch.randn((M, Hq, D), dtype=torch.bfloat16, device="npu") * 0.3
+    reqs = M // rpr
+    pt = torch.randint(0, num_pages, (reqs, max_pages), dtype=torch.int32, device="npu").repeat_interleave(rpr, dim=0).contiguous()
+    ctx = torch.randint(0, max_len + 1, (M,), dtype=torch.int32, device="npu")
+    ctx[:rpr] = 0  # completely empty verify group
+
+    act = qsa_mqa_paged(q, kc, pt, ctx, max_len, rows_per_request=rpr)
+    torch.npu.synchronize()
+    ref = _ref_mqa_paged(q, kc, pt, ctx, max_len)
+    act_c = act.cpu()
+    assert torch.equal(torch.isneginf(act_c), torch.isneginf(ref))
+    fin = torch.isfinite(ref)
+    if fin.any():
+        torch.testing.assert_close(act_c[fin], ref[fin], atol=2.5e-2, rtol=2.5e-2)
+
+    if M == 16 and Hq == 4 and rpr == 4:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            g_out = qsa_mqa_paged(q, kc, pt, ctx, max_len, rows_per_request=rpr)
+        q.normal_(std=0.3)
+        ctx.copy_(torch.randint(1, max_len + 1, (M,), dtype=torch.int32, device="npu"))
+        graph.replay()
+        torch.npu.synchronize()
+        ref2 = _ref_mqa_paged(q, kc, pt, ctx, max_len)
+        gc = g_out.cpu()
+        assert torch.equal(torch.isneginf(gc), torch.isneginf(ref2))
+        fin2 = torch.isfinite(ref2)
+        torch.testing.assert_close(gc[fin2], ref2[fin2], atol=2.5e-2, rtol=2.5e-2)
+
+
+@pytest.mark.parametrize(
+    "mode,bs,num_rows,ext_len,max_pages,num_pad",
+    [
+        (0, 16, 16, 1, 1024, 3),
+        (1, 16, 64, 4, 1024, 2),
+        (2, 16, 64, 4, 1024, 3),
+        (1, 8, 32, 4, 513, 1),
+    ],
+)
+def test_qsa_graph_metadata_modes(mode, bs, num_rows, ext_len, max_pages, num_pad):
+    from types import SimpleNamespace
+    from sglang.srt.hardware_backend.npu.qwen4 import qsa_graph_metadata
+
+    torch.manual_seed(611 + mode * 17 + max_pages)
+    R, W, full_page, ratio, ring = 64, 65536, 64, 4, 16
+    pbase = torch.randint(1, 4000, (R, W // full_page), dtype=torch.int32, device="npu") * full_page
+    rtt = (pbase.unsqueeze(-1) + torch.arange(full_page, dtype=torch.int32, device="npu")).reshape(R, W).contiguous()
+    rtt[0, :full_page] = -1
+    sl = torch.randint(8, 4000, (bs,), dtype=torch.int32, device="npu")
+    rp = torch.randint(0, R, (bs,), dtype=torch.int32, device="npu")
+    el = torch.randint(0, 5, (bs,), dtype=torch.int32, device="npu") if mode == 2 else None
+
+    idx_meta = SimpleNamespace(
+        compress_ratio=ratio,
+        graph_prefix_lengths=torch.empty(num_rows, dtype=torch.int32, device="npu"),
+        graph_compressed_lengths=torch.empty(num_rows, dtype=torch.int32, device="npu"),
+        graph_write_locs=torch.empty(num_rows, dtype=torch.int32, device="npu"),
+        graph_compressed_page_table=torch.full((num_rows, max_pages), -99, dtype=torch.int32, device="npu"),
+        decode_logical_positions=torch.empty(num_rows, dtype=torch.int32, device="npu"),
+        pending_ring_slots=torch.empty(num_rows, dtype=torch.int64, device="npu"),
+        graph_ring_group_locs=torch.empty((num_rows, ratio), dtype=torch.int32, device="npu"),
+    )
+    meta = SimpleNamespace(
+        sequence_lengths=torch.empty(num_rows, dtype=torch.int32, device="npu"),
+        row_req_pool_indices=torch.empty(num_rows, dtype=torch.int32, device="npu"),
+        indexer_metadata=idx_meta,
+    )
+    pool = SimpleNamespace(qsa_ring_size=ring, qsa_compressed_page_size=full_page // ratio)
+    qsa_graph_metadata(
+        mode=mode, bs=bs, num_rows=num_rows, seq_lens=sl, req_pool_indices=rp,
+        extend_lens=el, extend_len=ext_len, num_padding=num_pad, metadata=meta,
+        req_to_token=rtt, pool=pool, seq_offset=0,
+    )
+    torch.npu.synchronize()
+
+    real_reqs = max(0, min(bs, bs - num_pad))
+    sl_c, rp_c = sl.cpu().tolist(), rp.cpu().tolist()
+    el_c = el.cpu().tolist() if el is not None else None
+    rtt_c = rtt.cpu()
+    valid_p = min(max_pages, W // full_page)
+    ref_pt = torch.zeros((num_rows, max_pages), dtype=torch.int32)
+    ref_seq = torch.zeros(num_rows, dtype=torch.int32)
+    ref_req = torch.zeros(num_rows, dtype=torch.int32)
+    for row in range(num_rows):
+        if mode == 0:
+            s_v, r_v = (sl_c[row], rp_c[row]) if row < real_reqs else (1, 0)
+        elif mode == 1:
+            rr, loc = row // ext_len, row % ext_len
+            s_v, r_v = (sl_c[rr] + loc + 1, rp_c[rr]) if rr < real_reqs else (1, 0)
+        else:
+            off, s_v, r_v = 0, 1, 0
+            for j in range(real_reqs):
+                eff = max(0, el_c[j])
+                if row < off + eff:
+                    pre = max(0, sl_c[j] - eff)
+                    s_v, r_v = min(sl_c[j], pre + 1 + (row - off)), rp_c[j]
+                    break
+                off += eff
+        ref_seq[row] = s_v
+        ref_req[row] = r_v
+        if 0 <= r_v < R:
+            vals = rtt_c[r_v, : valid_p * full_page : full_page]
+            ref_pt[row, :valid_p] = torch.where(vals > 0, vals // full_page, torch.zeros_like(vals))
+    assert torch.equal(meta.sequence_lengths.cpu(), ref_seq)
+    assert torch.equal(meta.row_req_pool_indices.cpu(), ref_req)
+    assert torch.equal(idx_meta.graph_compressed_page_table.cpu(), ref_pt)
+
+
+def _ref_indexer_gemma_norm(x, w, eps):
+    xf = x.float()
+    rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return (xf * rms * (1.0 + w.float())).to(torch.bfloat16)
+
+
+def _ref_indexer_mrope(x, pos, cs_cache, axis_map, rotary_dim, is_neox):
+    if rotary_dim == 0:
+        return x
+    half = rotary_dim // 2
+    pos2 = pos.unsqueeze(0) if pos.ndim == 1 else pos
+    pos3 = torch.stack([pos2[a if a < pos2.shape[0] else 0] for a in range(3)], dim=0)
+    ax_pos = pos3[axis_map.long()].t()
+    pair_idx = torch.arange(half, device=x.device).unsqueeze(0).expand(pos3.shape[1], half)
+    cos = cs_cache[ax_pos, pair_idx].to(torch.bfloat16).float()
+    sin = cs_cache[ax_pos, half + pair_idx].to(torch.bfloat16).float()
+    if x.ndim == 3:
+        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+    xr = x[..., :rotary_dim].float()
+    xt = x[..., rotary_dim:]
+    if is_neox:
+        x1, x2 = xr[..., :half], xr[..., half:]
+        t1 = (x1 * cos).to(torch.bfloat16).float()
+        t2 = (x2 * sin).to(torch.bfloat16).float()
+        t3 = (x2 * cos).to(torch.bfloat16).float()
+        t4 = (x1 * sin).to(torch.bfloat16).float()
+        rot = torch.cat([(t1 - t2).to(torch.bfloat16), (t3 + t4).to(torch.bfloat16)], dim=-1)
+    else:
+        x1, x2 = xr[..., 0::2], xr[..., 1::2]
+        t1 = (x1 * cos).to(torch.bfloat16).float()
+        t2 = (x2 * sin).to(torch.bfloat16).float()
+        t3 = (x2 * cos).to(torch.bfloat16).float()
+        t4 = (x1 * sin).to(torch.bfloat16).float()
+        rot = torch.stack([(t1 - t2).to(torch.bfloat16), (t3 + t4).to(torch.bfloat16)], dim=-1).flatten(-2)
+    return torch.cat([rot, xt], dim=-1)
+
+
+@pytest.mark.parametrize(
+    "M,Hq,Hq_pad,D,rdim,is_neox,use_3d",
+    [
+        (0, 4, None, 128, 64, True, False),
+        (1, 4, None, 128, 64, True, False),
+        (128, 4, None, 128, 64, True, False),
+        (512, 4, 8, 128, 64, True, True),
+        (33, 4, None, 128, 64, False, True),
+        (17, 4, None, 256, 128, True, False),
+        (17, 4, 8, 64, 64, True, True),
+    ],
+)
+def test_qsa_indexer_prep_fused_and_graph(M, Hq, Hq_pad, D, rdim, is_neox, use_3d):
+    from sglang.srt.hardware_backend.npu.qwen4 import (
+        qsa_index_k_compress_store,
+        qsa_index_q_norm_rope_store,
+    )
+
+    torch.manual_seed(711 + M + D + int(is_neox) * 3 + int(use_3d) * 5)
+    cap_pos, eps, ratio = 4096, 1e-6, 4
+    qk = torch.randn((M, (Hq + 1) * D), dtype=torch.bfloat16, device="npu") * 0.5
+    w_q = torch.randn((D,), dtype=torch.bfloat16, device="npu") * 0.2
+    w_k = torch.randn((D,), dtype=torch.bfloat16, device="npu") * 0.2
+    cs = torch.randn((cap_pos, rdim), dtype=torch.float32, device="npu") * 0.5
+    half = rdim // 2
+    am = (torch.arange(half, dtype=torch.int32, device="npu") % 3) if use_3d else torch.zeros(half, dtype=torch.int32, device="npu")
+    pos = torch.randint(0, cap_pos, (3, M + 5), dtype=torch.int64, device="npu")[:, :M] if use_3d else torch.randint(0, cap_pos, (M,), dtype=torch.int64, device="npu")
+    num_slots = max(M + 32, 32)
+    cache_loc = torch.arange(M, dtype=torch.int64, device="npu")
+    ks_buf = torch.zeros((num_slots, D), dtype=torch.bfloat16, device="npu")
+    rp_buf = torch.full((num_slots, 3), -555, dtype=torch.int64, device="npu")
+
+    q_act = qsa_index_q_norm_rope_store(
+        qk, pos, cs, am, w_q, cache_loc, ks_buf, rp_buf,
+        Hq, rdim, eps, is_neox, q_heads_padded=Hq_pad, out_dtype=torch.bfloat16,
+    )
+    torch.npu.synchronize()
+    eff_pad = Hq if Hq_pad is None else Hq_pad
+    assert q_act.shape == (M, eff_pad, D)
+    if M == 0:
+        return
+
+    q_ref = _ref_indexer_mrope(_ref_indexer_gemma_norm(qk[:, : Hq * D].view(M, Hq, D), w_q, eps), pos, cs, am, rdim, is_neox)
+    if eff_pad > Hq:
+        q_ref = torch.cat([q_ref, torch.zeros((M, eff_pad - Hq, D), dtype=torch.bfloat16, device="npu")], dim=1)
+    torch.testing.assert_close(q_act.cpu(), q_ref.cpu(), atol=2e-2, rtol=2e-2)
+    assert torch.equal(ks_buf[:M].cpu(), qk[:, Hq * D :].cpu())
+    pos_exp = pos.t() if use_3d else pos.unsqueeze(1).expand(M, 3)
+    assert torch.equal(rp_buf[:M].cpu(), pos_exp.cpu())
+    assert (rp_buf[M:].cpu() == -555).all()
+
+    G = max(1, M // ratio)
+    glocs = (torch.arange(G * ratio, dtype=torch.int32, device="npu") % M).view(G, ratio)
+    wlocs = torch.arange(1, G + 1, dtype=torch.int32, device="npu")
+    if G >= 4:
+        wlocs[1] = 0  # dummy slot-0 write
+    comp_buf = torch.zeros((G + 8, D), dtype=torch.bfloat16, device="npu")
+    qsa_index_k_compress_store(ks_buf, glocs, rp_buf, cs, am, w_k, wlocs, comp_buf, ratio, rdim, eps, is_neox)
+    torch.npu.synchronize()
+
+    pooled = ks_buf[glocs.long()].float().mean(dim=1).to(torch.bfloat16)
+    k_ref = _ref_indexer_mrope(_ref_indexer_gemma_norm(pooled, w_k, eps), rp_buf[glocs[:, 0].long()].t(), cs, am, rdim, is_neox)
+    for g in range(G):
+        wl = int(wlocs[g])
+        if wl > 0:
+            torch.testing.assert_close(comp_buf[wl].cpu(), k_ref[g].cpu(), atol=2e-2, rtol=2e-2)
+
+    if M == 128 and D == 128 and is_neox and not use_3d:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            gq = qsa_index_q_norm_rope_store(qk, pos, cs, am, w_q, cache_loc, ks_buf, rp_buf, Hq, rdim, eps, is_neox)
+            qsa_index_k_compress_store(ks_buf, glocs, rp_buf, cs, am, w_k, wlocs, comp_buf, ratio, rdim, eps, is_neox)
+        qk.normal_(std=0.5)
+        pos.copy_(torch.randint(0, cap_pos, (M,), dtype=torch.int64, device="npu"))
+        graph.replay()
+        torch.npu.synchronize()
+        q_ref2 = _ref_indexer_mrope(_ref_indexer_gemma_norm(qk[:, : Hq * D].view(M, Hq, D), w_q, eps), pos, cs, am, rdim, is_neox)
+        torch.testing.assert_close(gq.cpu(), q_ref2.cpu(), atol=2e-2, rtol=2e-2)
+        pooled2 = ks_buf[glocs.long()].float().mean(dim=1).to(torch.bfloat16)
+        k_ref2 = _ref_indexer_mrope(_ref_indexer_gemma_norm(pooled2, w_k, eps), rp_buf[glocs[:, 0].long()].t(), cs, am, rdim, is_neox)
+        for g in range(G):
+            wl = int(wlocs[g])
+            if wl > 0:
+                torch.testing.assert_close(comp_buf[wl].cpu(), k_ref2[g].cpu(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("use_3d", [False, True])
+def test_qsa_indexer_prep_bf16_cos_sin_cache(use_3d):
+    from sglang.srt.hardware_backend.npu.qwen4 import (
+        qsa_index_k_compress_store,
+        qsa_index_q_norm_rope_store,
+    )
+
+    torch.manual_seed(909 + int(use_3d))
+    M, Hq, D, rdim, cap_pos, eps, ratio = 64, 4, 128, 64, 4096, 1e-6, 4
+    qk = torch.randn((M, (Hq + 1) * D), dtype=torch.bfloat16, device="npu") * 0.5
+    w_q = torch.randn((D,), dtype=torch.bfloat16, device="npu") * 0.2
+    w_k = torch.randn((D,), dtype=torch.bfloat16, device="npu") * 0.2
+    cs_f32 = torch.randn((cap_pos, rdim), dtype=torch.float32, device="npu") * 0.5
+    cs_bf16 = cs_f32.to(torch.bfloat16).contiguous()
+    half = rdim // 2
+    am = (
+        (torch.arange(half, dtype=torch.int32, device="npu") % 3)
+        if use_3d
+        else torch.zeros(half, dtype=torch.int32, device="npu")
+    )
+    pos = (
+        torch.randint(0, cap_pos, (3, M), dtype=torch.int64, device="npu")
+        if use_3d
+        else torch.randint(0, cap_pos, (M,), dtype=torch.int64, device="npu")
+    )
+    cache_loc = torch.arange(M, dtype=torch.int64, device="npu")
+    ks_f32 = torch.zeros((M + 8, D), dtype=torch.bfloat16, device="npu")
+    ks_bf16 = torch.zeros_like(ks_f32)
+    rp_f32 = torch.zeros((M + 8, 3), dtype=torch.int64, device="npu")
+    rp_bf16 = torch.zeros_like(rp_f32)
+
+    q_f32 = qsa_index_q_norm_rope_store(
+        qk, pos, cs_f32, am, w_q, cache_loc, ks_f32, rp_f32, Hq, rdim, eps, True
+    )
+    q_bf16 = qsa_index_q_norm_rope_store(
+        qk, pos, cs_bf16, am, w_q, cache_loc, ks_bf16, rp_bf16, Hq, rdim, eps, True
+    )
+    G = M // ratio
+    glocs = torch.arange(M, dtype=torch.int32, device="npu").view(G, ratio)
+    wlocs = torch.arange(1, G + 1, dtype=torch.int32, device="npu")
+    comp_f32 = torch.zeros((G + 4, D), dtype=torch.bfloat16, device="npu")
+    comp_bf16 = torch.zeros_like(comp_f32)
+    qsa_index_k_compress_store(
+        ks_f32, glocs, rp_f32, cs_f32, am, w_k, wlocs, comp_f32, ratio, rdim, eps, True
+    )
+    qsa_index_k_compress_store(
+        ks_bf16, glocs, rp_bf16, cs_bf16, am, w_k, wlocs, comp_bf16, ratio, rdim, eps, True
+    )
+    torch.npu.synchronize()
+    assert torch.equal(q_bf16.cpu(), q_f32.cpu())
+    assert torch.equal(comp_bf16.cpu(), comp_f32.cpu())
+
+

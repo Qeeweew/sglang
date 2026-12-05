@@ -5,9 +5,10 @@ from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hip, is_npu
 
 _is_hip = is_hip()
+_is_npu = is_npu()
 
 
 @triton.jit
@@ -80,6 +81,20 @@ def fused_sigmoid_mul(
     ``round_sigmoid`` rounds the sigmoid to the gate dtype before the multiply,
     matching the two-op torch spelling bit for bit.
     """
+    if (
+        (_is_npu or attn_output.device.type == "npu")
+        and not quant
+        and attn_output.dtype in (torch.bfloat16, torch.float16)
+        and gate.dtype == attn_output.dtype
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.ple import (
+            sigmoid_mul as _npu_sigmoid_mul,
+        )
+
+        return _npu_sigmoid_mul(
+            attn_output, gate, inplace=inplace, round_sigmoid=round_sigmoid
+        )
+
     if gate.ndim == 3 and attn_output.ndim == 2:
         # Strided gate path: gate is 3D (num_tokens, num_heads, head_dim)
         num_tokens, num_heads, head_dim = gate.shape
@@ -161,6 +176,17 @@ def _sigmoid_gate_mul_broadcast_kernel(
 
 def sigmoid_gate_mul_broadcast(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     """Compute ``x * sigmoid(gate)`` where gate is (N, 1) and x is (N, D)."""
+    if (
+        (_is_npu or x.device.type == "npu")
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and gate.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.ple import (
+            sigmoid_gate_mul_broadcast as _npu_sigmoid_gate_mul_broadcast,
+        )
+
+        return _npu_sigmoid_gate_mul_broadcast(x, gate)
+
     bs, hidden_dim = x.shape
     out = torch.empty_like(x)
     BLOCK_SIZE = triton.next_power_of_2(hidden_dim)

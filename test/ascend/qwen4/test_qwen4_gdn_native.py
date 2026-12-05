@@ -372,6 +372,7 @@ def test_gdn_chunk_prefill_option2(seq_lens, fused_gate, inplace_pool, track_h):
 def test_gdn_move_inter_and_conv_rollback():
     from sglang.srt.hardware_backend.npu.qwen4 import (
         gdn_conv_state_rollback,
+        gdn_copy_slots,
         gdn_move_intermediate_cache,
     )
 
@@ -390,10 +391,32 @@ def test_gdn_move_inter_and_conv_rollback():
     _sync()
     assert torch.equal(ssm, ssm_ref)
 
+    # Also test int32 indices + src_indices=None (identity 0..N-1) + negative step skip
+    dst32 = torch.tensor([0, 4, 6], dtype=torch.int32, device="npu")
+    steps32 = torch.tensor([1, -1, 2], dtype=torch.int32, device="npu")
+    ssm_ref2 = ssm.clone()
+    ssm_ref2[:, 0] = inter[:, 0, 1]
+    ssm_ref2[:, 6] = inter[:, 2, 2]
+    gdn_move_intermediate_cache(ssm, inter, dst32, None, steps32)
+    _sync()
+    assert torch.equal(ssm, ssm_ref2)
+
+    # Also test gdn_copy_slots (int32 indices + masked skip + self-copy skip)
     C = 4096
     w_ext = 6
     w_state = w_ext - (W - 1)
     conv = torch.randn((L, pool, w_ext, C), dtype=torch.bfloat16, device="npu")
+    conv_copy_ref = conv.clone()
+    conv_copy_ref[:, 7] = conv_copy_ref[:, 1]
+    gdn_copy_slots(
+        conv,
+        torch.tensor([7, 3, 2], dtype=torch.int32, device="npu"),
+        torch.tensor([1, 4, 2], dtype=torch.int32, device="npu"),
+        torch.tensor([0, -1, 1], dtype=torch.int32, device="npu"),
+    )
+    _sync()
+    assert torch.equal(conv, conv_copy_ref)
+
     conv_ref = conv.clone()
     for i in range(N):
         st = int(steps[i].item())
@@ -404,70 +427,479 @@ def test_gdn_move_inter_and_conv_rollback():
 
 
 def test_gdn_npu_graph_replay_changed_inputs():
-    from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
-        fused_qkvzba_split_reshape_cat_contiguous,
+    from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+        track_mamba_states_all_layers,
     )
     from sglang.srt.hardware_backend.npu.qwen4 import (
         gdn_causal_conv1d,
         gdn_gated_rmsnorm,
         gdn_recurrent,
     )
+    from sglang.srt.models.qwen3_5 import (
+        fused_qkvzba_split_reshape_cat_contiguous,
+    )
 
     bs, nk, nv, dk, dv = 4, 8, 16, 128, 128
     qkv_dim, z_dim = nk * dk * 2 + nv * dv, nv * dv
-    qkvz = torch.randn((bs, qkv_dim + z_dim), dtype=torch.bfloat16, device="npu")
-    ba = torch.randn((bs, 2 * nv), dtype=torch.bfloat16, device="npu")
+    fused_proj = torch.randn((bs, qkv_dim + z_dim + 2 * nv), dtype=torch.bfloat16, device="npu")
+    qkvz = fused_proj[:, : qkv_dim + z_dim]
+    ba = fused_proj[:, qkv_dim + z_dim :]
     w_conv = torch.randn((4, qkv_dim), dtype=torch.bfloat16, device="npu") * 0.2
-    conv_st = torch.randn((8, 6, qkv_dim), dtype=torch.bfloat16, device="npu")
-    ssm_st = torch.randn((8, nv, dv, dk), dtype=torch.float32, device="npu") * 0.2
+    conv_pool = torch.randn((2, 12, 6, qkv_dim), dtype=torch.bfloat16, device="npu")
+    ssm_pool = torch.randn((2, 12, nv, dv, dk), dtype=torch.float32, device="npu") * 0.2
     A_log = torch.randn((nv,), dtype=torch.float32, device="npu") * 0.5
     dt_bias = torch.randn((nv,), dtype=torch.bfloat16, device="npu")
     norm_w = torch.randn((dv,), dtype=torch.bfloat16, device="npu")
-    idx = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device="npu")
+    idx = torch.tensor([1, 2, 3, -1], dtype=torch.int32, device="npu")
+    track_mask = torch.tensor([True, False, True, True], dtype=torch.bool, device="npu")
+    track_idx = torch.tensor([6, 7, 8, 9], dtype=torch.int32, device="npu")
 
     def step_fn():
         qkv, z, b, a = fused_qkvzba_split_reshape_cat_contiguous(qkvz, ba, nk, nv, dk, dv)
+        # Verify zero-copy strided views (no Slice copies!).
+        assert qkv.data_ptr() == qkvz.data_ptr()
+        assert not qkv.is_contiguous()
+        assert not z.is_contiguous()
+        assert not a.is_contiguous()
+        assert not b.is_contiguous()
         qkv_c = gdn_causal_conv1d(
-            qkv, w_conv, conv_states=conv_st, cache_indices=idx, run_mode=1
+            qkv, w_conv, conv_states=conv_pool[0], cache_indices=idx, run_mode=1
         )
         o = gdn_recurrent(
-            qkv_c, a, b, A_log, dt_bias, ssm_st, idx,
+            qkv_c, a, b, A_log, dt_bias, ssm_pool[0], idx,
             hk=nk, hv=nv, dk=dk, dv=dv, scale=dk**-0.5, use_qk_l2norm=True,
         )
-        return gdn_gated_rmsnorm(
-            o.reshape(-1, dv), norm_w, z.reshape(-1, dv),
+        y = gdn_gated_rmsnorm(
+            o.reshape(-1, dv), norm_w, z,
             eps=1e-6, group_size=dv, norm_before_gate=True, activation="sigmoid",
         )
+        track_mamba_states_all_layers(
+            conv_pool, ssm_pool, idx, track_mask, track_idx, bs, check_freed_slots=True
+        )
+        return y
 
-    conv_backup, ssm_backup = conv_st.clone(), ssm_st.clone()
+    conv_backup, ssm_backup = conv_pool.clone(), ssm_pool.clone()
     _ = step_fn()
     _sync()
 
-    conv_st.copy_(conv_backup)
-    ssm_st.copy_(ssm_backup)
+    conv_pool.copy_(conv_backup)
+    ssm_pool.copy_(ssm_backup)
     g = torch.npu.NPUGraph()
     with torch.npu.graph(g):
         out_graph = step_fn()
     _sync()
 
-    qkvz.copy_(torch.randn_like(qkvz))
-    ba.copy_(torch.randn_like(ba))
-    conv_init = torch.randn_like(conv_st)
-    ssm_init = torch.randn_like(ssm_st) * 0.2
-    conv_st.copy_(conv_init)
-    ssm_st.copy_(ssm_init)
+    fused_proj.copy_(torch.randn_like(fused_proj))
+    track_mask.copy_(torch.tensor([False, True, False, True], dtype=torch.bool, device="npu"))
+    conv_init = torch.randn_like(conv_pool)
+    ssm_init = torch.randn_like(ssm_pool) * 0.2
+    conv_pool.copy_(conv_init)
+    ssm_pool.copy_(ssm_init)
     g.replay()
     _sync()
-    graph_y, graph_conv, graph_ssm = out_graph.clone(), conv_st.clone(), ssm_st.clone()
+    graph_y, graph_conv, graph_ssm = out_graph.clone(), conv_pool.clone(), ssm_pool.clone()
 
-    conv_st.copy_(conv_init)
-    ssm_st.copy_(ssm_init)
+    conv_pool.copy_(conv_init)
+    ssm_pool.copy_(ssm_init)
     eager_y = step_fn()
     _sync()
 
     assert torch.equal(graph_y, eager_y)
-    assert torch.equal(graph_conv, conv_st)
-    assert torch.equal(graph_ssm, ssm_st)
+    assert torch.equal(graph_conv, conv_pool)
+    assert torch.equal(graph_ssm, ssm_pool)
+
+
+@pytest.mark.parametrize("bs,seq_w,state_dtype,write_inter", [
+    (128, 1, torch.float32, False),
+    (128, 4, torch.bfloat16, True),
+    (1, 4, torch.bfloat16, True),
+])
+def test_gdn_recurrent_high_bs_strided_and_pad(bs, seq_w, state_dtype, write_inter):
+    from sglang.srt.hardware_backend.npu.qwen4 import gdn_fused_gating, gdn_recurrent
+
+    torch.manual_seed(77)
+    hk, hv, dk, dv = 8, 16, 128, 128
+    T = bs * seq_w
+    qkv_w = 2 * hk * dk + hv * dv
+    fused = torch.randn((T, qkv_w + hv * dv + 2 * hv), dtype=torch.bfloat16, device="npu") * 0.4
+    mix = fused[:, :qkv_w]
+    b = fused[:, qkv_w + hv * dv : qkv_w + hv * dv + hv]
+    a = fused[:, qkv_w + hv * dv + hv :]
+    assert not mix.is_contiguous() and not a.is_contiguous() and not b.is_contiguous()
+
+    A_log = torch.randn((hv,), dtype=torch.float32, device="npu") * 0.3
+    dt_bias = torch.randn((hv,), dtype=torch.bfloat16, device="npu") * 0.3
+    pool = torch.randn((bs + 4, hv, dv, dk), dtype=state_dtype, device="npu") * 0.2
+    idx = torch.arange(bs, dtype=torch.int32, device="npu")
+    if bs >= 4:
+        idx[-2:] = -1
+    inter = (
+        torch.zeros((bs, seq_w, hv, dv, dk), dtype=state_dtype, device="npu")
+        if write_inter
+        else None
+    )
+    scale = dk**-0.5
+    pool_init = pool.clone()
+
+    out = gdn_recurrent(
+        mix, a, b, A_log, dt_bias, pool, idx,
+        hk=hk, hv=hv, dk=dk, dv=dv, scale=scale, use_qk_l2norm=True,
+        intermediate_state=inter,
+    )
+    _sync()
+
+    # Check a representative subset (first, middle, last valid, and pad rows) against FP64 CPU ref
+    q_all = mix[:, : hk * dk].contiguous().view(T, hk, dk)
+    k_all = mix[:, hk * dk : 2 * hk * dk].contiguous().view(T, hk, dk)
+    v_all = mix[:, 2 * hk * dk :].contiguous().view(T, hv, dv)
+    g_ref, beta_ref = gdn_fused_gating(A_log, a.contiguous(), b.contiguous(), dt_bias, True)
+
+    check_rows = sorted(set([0, bs // 2, max(0, bs - 3), bs - 1]))
+    tol = 0.03 if state_dtype == torch.float32 else 0.06
+    for bi in check_rows:
+        slot = int(idx[bi].item())
+        s0, s1 = bi * seq_w, (bi + 1) * seq_w
+        if slot < 0:
+            assert torch.all(out[s0:s1] == 0)
+            continue
+        cur_s = pool_init[slot].cpu().double().clone()
+        for t in range(seq_w):
+            o_t, cur_s, _ = _ref_delta_rule_fp64(
+                q_all[s0 + t : s0 + t + 1], k_all[s0 + t : s0 + t + 1], v_all[s0 + t : s0 + t + 1],
+                g_ref[s0 + t : s0 + t + 1], beta_ref[s0 + t : s0 + t + 1], cur_s, scale, True,
+            )
+            assert (out[s0 + t].cpu().float() - o_t[0].float()).abs().max().item() < tol
+            if inter is not None:
+                assert (inter[bi, t].cpu().float() - cur_s.to(state_dtype).float()).abs().max().item() < tol
+        if inter is None:
+            assert (pool[slot].cpu().float() - cur_s.to(state_dtype).float()).abs().max().item() < tol
+        else:
+            assert torch.equal(pool[slot], pool_init[slot])
+
+
+@pytest.mark.parametrize("activation", ["sigmoid", "swish"])
+@pytest.mark.parametrize("norm_before_gate", [True, False])
+@pytest.mark.parametrize("T,z_stride", [(1, 6176), (17, 6144), (128, 6176)])
+def test_gdn_gated_rmsnorm_strided_3d_and_2d(activation, norm_before_gate, T, z_stride):
+    from sglang.srt.hardware_backend.npu.qwen4 import gdn_gated_rmsnorm
+
+    torch.manual_seed(81)
+    nv, dv = 16, 128
+    H = nv * dv
+    x = torch.randn((T * nv, dv), dtype=torch.bfloat16, device="npu")
+    w = torch.randn((dv,), dtype=torch.bfloat16, device="npu")
+    buf = torch.randn((T, z_stride), dtype=torch.bfloat16, device="npu")
+    z_3d = buf[:, z_stride - H :].view(T, nv, dv)
+    if T > 1:
+        assert not z_3d.is_contiguous()
+        assert z_3d.stride() == (z_stride, dv, 1)
+    else:
+        assert z_3d.stride(1) == dv and z_3d.stride(2) == 1
+
+    out_strided = gdn_gated_rmsnorm(
+        x, w, z_3d, eps=1e-6, group_size=dv, norm_before_gate=norm_before_gate, activation=activation
+    )
+    out_contig = gdn_gated_rmsnorm(
+        x, w, z_3d.contiguous().reshape(-1, dv), eps=1e-6, group_size=dv,
+        norm_before_gate=norm_before_gate, activation=activation,
+    )
+    _sync()
+    assert torch.equal(out_strided, out_contig)
+
+    # Also test 2D strided z directly
+    z_2d_strided = buf[:, z_stride - H :]
+    out_2d_strided = gdn_gated_rmsnorm(
+        x.view(T, H), w, z_2d_strided, eps=1e-6, group_size=dv,
+        norm_before_gate=norm_before_gate, activation=activation,
+    )
+    _sync()
+    assert torch.equal(out_2d_strided.reshape(-1, dv), out_contig)
+
+
+def test_gdn_chunk_prefill_strided_ab():
+    from sglang.srt.hardware_backend.npu.qwen4 import (
+        gdn_chunk_prefill,
+        gdn_prepare_chunk_indices,
+    )
+
+    torch.manual_seed(82)
+    hk, hv, dk, dv = 8, 16, 128, 128
+    seq_lens = [35, 130]
+    T = sum(seq_lens)
+    q = torch.randn((T, hk, dk), dtype=torch.bfloat16, device="npu") * 0.4
+    k = torch.randn((T, hk, dk), dtype=torch.bfloat16, device="npu") * 0.4
+    v = torch.randn((T, hv, dv), dtype=torch.bfloat16, device="npu") * 0.4
+    fused = torch.randn((T, 6176), dtype=torch.bfloat16, device="npu") * 0.4
+    b_strided = fused[:, 6144 : 6144 + hv]
+    a_strided = fused[:, 6144 + hv :]
+    assert not a_strided.is_contiguous() and not b_strided.is_contiguous()
+    A_log = torch.randn((hv,), dtype=torch.float32, device="npu") * 0.3
+    dt_bias = torch.randn((hv,), dtype=torch.bfloat16, device="npu") * 0.3
+    qsl = torch.tensor([0, 35, T], dtype=torch.int32, device="npu")
+    cidx = gdn_prepare_chunk_indices(qsl, 64)
+    init = torch.randn((2, hv, dv, dk), dtype=torch.float32, device="npu") * 0.2
+
+    o_s, s_s, _ = gdn_chunk_prefill(
+        q, k, v, a_strided, b_strided, qsl,
+        A_log=A_log, dt_bias=dt_bias, initial_state=init.clone(), chunk_indices=cidx,
+    )
+    o_c, s_c, _ = gdn_chunk_prefill(
+        q, k, v, a_strided.contiguous(), b_strided.contiguous(), qsl,
+        A_log=A_log, dt_bias=dt_bias, initial_state=init.clone(), chunk_indices=cidx,
+    )
+    _sync()
+    assert torch.equal(o_s, o_c)
+    assert torch.equal(s_s, s_c)
+
+
+@pytest.mark.parametrize("all_layers", [False, True])
+@pytest.mark.parametrize("ssm_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("mask_mode", ["empty", "sparse", "full"])
+@pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("strided_pool", [False, True])
+def test_gdn_track_mamba_state_and_zero_triton(
+    monkeypatch, all_layers, ssm_dtype, mask_mode, idx_dtype, strided_pool
+):
+    from sglang.kernels.ops.mamba import mamba_state_scatter_triton as msst
+
+    def _forbid_triton(*args, **kwargs):
+        raise AssertionError("Triton kernel must NEVER run on NPU!")
+
+    monkeypatch.setattr(msst, "track_mamba_state_if_needed_kernel", _forbid_triton)
+
+    torch.manual_seed(91)
+    L, pool, bs = (4 if all_layers else 1), 16, 10
+    C, W, hv, dv, dk = 512, 3, 4, 64, 64
+    if all_layers:
+        if strided_pool:
+            conv_raw = torch.randn((L, pool, 2, W, C), dtype=torch.bfloat16, device="npu")
+            ssm_raw = torch.randn((L, pool, 2, hv, dv, dk), dtype=ssm_dtype, device="npu")
+            conv_pool = conv_raw[:, :, 0]
+            ssm_pool = ssm_raw[:, :, 0]
+            assert not conv_pool.is_contiguous() and not ssm_pool.is_contiguous()
+        else:
+            conv_pool = torch.randn((L, pool, W, C), dtype=torch.bfloat16, device="npu")
+            ssm_pool = torch.randn((L, pool, hv, dv, dk), dtype=ssm_dtype, device="npu")
+    else:
+        if strided_pool:
+            conv_raw = torch.randn((pool, 2, W, C), dtype=torch.bfloat16, device="npu")
+            ssm_raw = torch.randn((pool, 2, hv, dv, dk), dtype=ssm_dtype, device="npu")
+            conv_pool = conv_raw[:, 0]
+            ssm_pool = ssm_raw[:, 0]
+        else:
+            conv_pool = torch.randn((pool, W, C), dtype=torch.bfloat16, device="npu")
+            ssm_pool = torch.randn((pool, hv, dv, dk), dtype=ssm_dtype, device="npu")
+
+    src_idx = torch.tensor([0, 1, 2, 3, -1, 4, 5, 6, 7, 1], dtype=idx_dtype, device="npu")
+    dst_idx = torch.tensor([8, 9, 10, -1, 11, 12, 13, 6, 14, 15], dtype=idx_dtype, device="npu")
+    if mask_mode == "empty":
+        mask = torch.zeros((bs,), dtype=torch.bool, device="npu")
+    elif mask_mode == "sparse":
+        mask = torch.tensor(
+            [True, False, True, True, True, False, True, True, False, True],
+            dtype=torch.bool,
+            device="npu",
+        )
+    else:
+        mask = torch.ones((bs,), dtype=torch.bool, device="npu")
+
+    conv_ref = conv_pool.clone()
+    ssm_ref = ssm_pool.clone()
+    for i in range(bs):
+        if not bool(mask[i].item()):
+            continue
+        s, d = int(src_idx[i].item()), int(dst_idx[i].item())
+        if s < 0 or d < 0 or s == d:
+            continue
+        if all_layers:
+            conv_ref[:, d] = conv_ref[:, s]
+            ssm_ref[:, d] = ssm_ref[:, s]
+        else:
+            conv_ref[d] = conv_ref[s]
+            ssm_ref[d] = ssm_ref[s]
+
+    if all_layers:
+        msst.track_mamba_states_all_layers(
+            conv_pool, ssm_pool, src_idx, mask, dst_idx, bs, check_freed_slots=True
+        )
+    else:
+        msst.track_mamba_states_if_needed(
+            conv_pool, ssm_pool, src_idx, mask, dst_idx, bs, check_freed_slots=True
+        )
+    _sync()
+    assert torch.equal(conv_pool, conv_ref)
+    assert torch.equal(ssm_pool, ssm_ref)
+
+
+def test_mamba_scatter_and_commit_indices_zero_triton(monkeypatch):
+    from sglang.kernels.ops.mamba import mamba_state_scatter_triton as msst
+
+    def _forbid_triton(*args, **kwargs):
+        raise AssertionError("Triton kernel must NEVER run on NPU!")
+
+    monkeypatch.setattr(msst, "_fused_mamba_state_scatter_with_mask_kernel", _forbid_triton)
+    monkeypatch.setattr(msst, "_fused_commit_track_indices_kernel", _forbid_triton)
+
+    torch.manual_seed(92)
+    # 1. fused_mamba_state_scatter_with_mask (strided dst, int32 indices, src_indices=None + explicit)
+    L, pool, N, W, hv, dv, dk = 3, 12, 6, 4, 4, 32, 32
+    dst_raw = torch.randn((L, pool, 2, hv, dv, dk), dtype=torch.bfloat16, device="npu")
+    dst = dst_raw[:, :, 0]
+    src = torch.randn((L, N, W, hv, dv, dk), dtype=torch.bfloat16, device="npu")
+    dst_idx = torch.tensor([1, 3, -1, 5, 7, 9], dtype=torch.int32, device="npu")
+    steps = torch.tensor([2, -1, 1, 0, 3, -1], dtype=torch.int32, device="npu")
+    dst_ref = dst.clone()
+    for i in range(N):
+        st, d = int(steps[i].item()), int(dst_idx[i].item())
+        if st >= 0 and d >= 0:
+            dst_ref[:, d] = src[:, i, st]
+    msst.fused_mamba_state_scatter_with_mask(dst, src, dst_idx, steps, None)
+    _sync()
+    assert torch.equal(dst, dst_ref)
+
+    # 2. fused_commit_track_indices (with and without accept_index / seq_lens)
+    bs, dtn, tree_depth, interval = 8, 4, 4, 16
+    accept_lens = torch.tensor([1, 2, 3, 4, 1, 4, 2, 3], dtype=torch.int32, device="npu")
+    seq_lens = torch.tensor([14, 15, 13, 12, 0, 30, 14, 15], dtype=torch.int32, device="npu")
+    accept_index = torch.stack(
+        [torch.arange(dtn, dtype=torch.int32, device="npu") + b * dtn for b in range(bs)], dim=0
+    )
+    # Permute one row to verify accept_index lookup
+    accept_index[2] = torch.tensor([2 * dtn + 3, 2 * dtn + 1, 2 * dtn + 0, 2 * dtn + 2], dtype=torch.int32, device="npu")
+
+    for use_ai in (True, False):
+        for use_seq in (True, False):
+            last_out, track_out = msst.fused_commit_track_indices(
+                accept_index if use_ai else None,
+                accept_lens,
+                seq_lens if use_seq else None,
+                dtn,
+                interval,
+            )
+            _sync()
+            ref_last = []
+            ref_track = []
+            for b in range(bs):
+                al = int(accept_lens[b].item())
+                base = b * dtn
+                ref_last.append(int(accept_index[b, al - 1].item()) - base if use_ai else (al - 1))
+                if use_seq:
+                    pre = int(seq_lens[b].item())
+                    post = pre + al
+                    if (pre // interval) != (post // interval):
+                        tp = (post // interval) * interval
+                        ti = max(0, tp - pre - 1)
+                        cand = int(accept_index[b, ti].item()) - base if use_ai else ti
+                        ref_track.append(cand)
+                    else:
+                        ref_track.append(-1)
+            assert last_out.cpu().tolist() == ref_last
+            if use_seq:
+                assert track_out is not None and track_out.cpu().tolist() == ref_track
+            else:
+                assert track_out is None
+
+
+def test_ascend_backend_collapses_decode_track_30_to_1(monkeypatch):
+    from types import SimpleNamespace
+    from sglang.srt.hardware_backend.npu.attention import (
+        ascend_hybrid_linear_attn_backend as ahlab,
+    )
+
+    L, pool, bs = 30, 8, 4
+    conv_pool = torch.randn((L, pool, 3, 256), dtype=torch.bfloat16, device="npu")
+    ssm_pool = torch.randn((L, pool, 4, 32, 32), dtype=torch.bfloat16, device="npu")
+    conv_ref = conv_pool.clone()
+    ssm_ref = ssm_pool.clone()
+
+    calls = []
+    orig_fn = ahlab.track_mamba_state_npu
+
+    def _spy(*args, **kwargs):
+        calls.append(kwargs.get("all_layers", False))
+        return orig_fn(*args, **kwargs)
+
+    monkeypatch.setattr(ahlab, "track_mamba_state_npu", _spy)
+
+    backend = object.__new__(ahlab.AscendMambaAttnBackendBase)
+    backend.state_pool = SimpleNamespace(
+        mamba_cache=SimpleNamespace(conv=[conv_pool], temporal=ssm_pool)
+    )
+    backend.state_layer_indices = {i: i for i in range(L)}
+    backend.enable_unified_memory = False
+    track_idx = torch.tensor([4, 5, 6, 7], dtype=torch.int32, device="npu")
+    backend.forward_metadata = SimpleNamespace(mamba_track_indices=track_idx)
+
+    cache_idx = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device="npu")
+    mask = torch.tensor([True, False, True, False], dtype=torch.bool, device="npu")
+    fb = SimpleNamespace(mamba_track_mask=mask, batch_size=bs)
+
+    # Simulate AscendGDNAttnBackend.forward_decode calling without layer_id across all 30 layers
+    for i in range(L):
+        backend._track_mamba_state_decode(fb, conv_pool[i], ssm_pool[i], cache_idx)
+    _sync()
+
+    assert calls == [True], f"expected 1 all_layers launch, got {calls}"
+    conv_ref[:, 4] = conv_ref[:, 0]
+    conv_ref[:, 6] = conv_ref[:, 2]
+    ssm_ref[:, 4] = ssm_ref[:, 0]
+    ssm_ref[:, 6] = ssm_ref[:, 2]
+    assert torch.equal(conv_pool, conv_ref)
+    assert torch.equal(ssm_pool, ssm_ref)
+
+
+def test_qwen35_fused_in_proj_npu(monkeypatch):
+    from types import SimpleNamespace
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+    from sglang.srt.models import qwen3_5
+    from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet
+
+    monkeypatch.setattr(
+        qwen3_5, "get_lora", lambda: SimpleNamespace(enable_lora=False, lora_paths=None)
+    )
+
+    torch.manual_seed(93)
+    hidden, qkvz_w, ba_w = 2048, 6144, 32
+
+    class _FakeLinear(torch.nn.Module):
+        def __init__(self, out_f, in_f):
+            super().__init__()
+            self.quant_method = UnquantizedLinearMethod()
+            self.weight = torch.nn.Parameter(
+                torch.randn((out_f, in_f), dtype=torch.bfloat16, device="npu") * 0.02,
+                requires_grad=False,
+            )
+            self.bias = None
+
+        def forward(self, x):
+            return F.linear(x, self.weight, self.bias), None
+
+    mod = object.__new__(Qwen3_5GatedDeltaNet)
+    torch.nn.Module.__init__(mod)
+    mod.config = SimpleNamespace(model_type="qwen4_exp_text")
+    mod.in_proj_qkvz = _FakeLinear(qkvz_w, hidden)
+    mod.in_proj_ba = _FakeLinear(ba_w, hidden)
+    mod._fused_in_proj_weight = None
+    mod._fused_in_proj_qkvz_width = 0
+    mod.alt_stream = None
+    mod._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
+
+    w_qkvz_orig = mod.in_proj_qkvz.weight.clone()
+    w_ba_orig = mod.in_proj_ba.weight.clone()
+    mod.finalize_fused_in_proj()
+    assert mod._fused_in_proj_weight is not None
+    assert mod._fused_in_proj_weight.shape == (qkvz_w + ba_w, hidden)
+
+    for M in (1, 128, 512, 1024):
+        x = torch.randn((M, hidden), dtype=torch.bfloat16, device="npu")
+        got_qkvz, got_ba = mod._forward_input_proj(x)
+        ref_qkvz = F.linear(x, w_qkvz_orig)
+        ref_ba = F.linear(x, w_ba_orig)
+        _sync()
+        if 1 < M <= 512:
+            assert not got_qkvz.is_contiguous() and not got_ba.is_contiguous()
+        assert (got_qkvz.float() - ref_qkvz.float()).abs().max().item() < 0.05
+        assert (got_ba.float() - ref_ba.float()).abs().max().item() < 0.05
 
 
 def test_ascend_gdn_backend_contract():

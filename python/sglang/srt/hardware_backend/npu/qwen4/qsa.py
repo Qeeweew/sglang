@@ -93,8 +93,9 @@ def qsa_mqa_paged(
     page_table: torch.Tensor,
     context_lens: torch.Tensor,
     max_model_len: int,
+    rows_per_request: int = 1,
 ) -> torch.Tensor:
-    """Bare Ascend C 1C2V paged weight-free MQA indexer (decode/verify, Graph-safe)."""
+    """Bare Ascend C 1C2V grouped paged weight-free MQA indexer (decode/verify, Graph-safe)."""
     q_c = q.contiguous()
     m, h_q, d = q_c.shape
     if k_cache.ndim == 4:
@@ -108,10 +109,14 @@ def qsa_mqa_paged(
     out = torch.empty((m, int(max_model_len)), dtype=torch.float32, device=q_c.device)
     if m == 0 or max_model_len == 0:
         return out
-    m_rows = ((h_q + 15) // 16) * 16
-    ws_bytes = 64 * _odd_16k(2 * m_rows * 128 * 4)
+    max_group_q = 4 if h_q <= 4 else (2 if h_q <= 8 else 1)
+    m_rows = ((max_group_q * h_q + 15) // 16) * 16
+    k_tile = (512 if d <= 128 else 256) if page_size >= 4 else 128
+    ws_bytes = 64 * _odd_16k(2 * m_rows * k_tile * 4)
     ws = _get_workspace(q_c.device, "qsa_mqa", ws_bytes)
-    _native_lib().qwen4_qsa_mqa_paged(q_c, k_flat, pt, ctx, out, ws, page_size)
+    _native_lib().qwen4_qsa_mqa_paged(
+        q_c, k_flat, pt, ctx, out, ws, page_size, int(rows_per_request)
+    )
     return out
 
 
@@ -121,8 +126,9 @@ def qsa_sparse_attention(
     v_cache: torch.Tensor,
     token_slots: torch.Tensor,
     softmax_scale: Optional[float] = None,
+    output_gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Bare Ascend C 1C2V Flash-Sparse online-softmax GQA with Split-S (Graph-safe)."""
+    """Bare Ascend C 1C2V Flash-Sparse online-softmax GQA with Split-S & fused gate (Graph-safe)."""
     q_c = q.contiguous()
     k_c = k_cache.contiguous()
     v_c = v_cache.contiguous()
@@ -133,17 +139,29 @@ def qsa_sparse_attention(
     out = torch.empty_like(q_c)
     if m == 0:
         return out
+    gate_arg: Optional[torch.Tensor] = None
+    if output_gate is not None:
+        gate_arg = output_gate
+        if gate_arg.dtype != torch.bfloat16:
+            gate_arg = gate_arg.to(torch.bfloat16)
+        if gate_arg.stride(-1) != 1:
+            gate_arg = gate_arg.contiguous()
     g = h_q // h_kv
     m_rows = ((g + 15) // 16) * 16
-    tile_s = 128 if d <= 256 else 64
+    tile_s = 256 if d <= 256 else 64
     ws_probs_off = _align_up(m_rows * tile_s * 4, 512)
     ws_pv_off = _align_up(ws_probs_off + m_rows * tile_s * 2, 512)
-    ws_per_core = _odd_16k(ws_pv_off + m_rows * d * 4)
+    ws_k0_off = _align_up(ws_pv_off + m_rows * d * 4, 512)
+    ws_k1_off = _align_up(ws_k0_off + tile_s * d * 2, 512)
+    ws_v0_off = _align_up(ws_k1_off + tile_s * d * 2, 512)
+    ws_v1_off = _align_up(ws_v0_off + tile_s * d * 2, 512)
+    ws_ctrl_off = _align_up(ws_v1_off + tile_s * d * 2, 512)
+    ws_per_core = _odd_16k(ws_ctrl_off + 512)
     # Upper bound covering up to 64 AIC cores plus Split-S partial (O_part, m/l_part) buffers.
     # Split-S only activates when M * H_kv < cube_cores, so total_splits <= cube_cores <= 64.
     split_bytes = 64 * (g * d * 4 + 32 * 4) + 1024
     ws = _get_workspace(q_c.device, "qsa_sparse_attn", 64 * ws_per_core + split_bytes)
-    _native_lib().qwen4_qsa_sparse_attn(q_c, k_c, v_c, slots, out, ws, scale)
+    _native_lib().qwen4_qsa_sparse_attn(q_c, k_c, v_c, slots, out, ws, scale, gate_arg)
     return out
 
 
@@ -174,8 +192,9 @@ def qsa_logical_to_physical(
     sequence_lengths: torch.Tensor,
     table: torch.Tensor,
     row_map: Optional[torch.Tensor] = None,
+    page_size: int = 1,
 ) -> torch.Tensor:
-    """Bare Ascend C AIV logical-to-physical KV slot lookup (Graph-safe)."""
+    """Bare Ascend C AIV UB-cached logical-to-physical KV slot lookup (Graph-safe)."""
     li = _as_i32_contig(logical_indices)
     sids = _as_i32_contig(sequence_ids)
     slens = _as_i32_contig(sequence_lengths)
@@ -184,7 +203,46 @@ def qsa_logical_to_physical(
     out = torch.empty_like(li)
     if li.numel() == 0:
         return out
-    _native_lib().qwen4_qsa_logical_to_physical(li, sids, slens, rmap, tbl, out)
+    _native_lib().qwen4_qsa_logical_to_physical(
+        li, sids, slens, rmap, tbl, out, int(page_size)
+    )
+    return out
+
+
+def qsa_expand_blocks_to_physical(
+    block_indices: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    table: torch.Tensor,
+    compress_ratio: int,
+    token_topk: int,
+    sequence_ids: Optional[torch.Tensor] = None,
+    row_map: Optional[torch.Tensor] = None,
+    page_size: int = 1,
+) -> torch.Tensor:
+    """Bare Ascend C AIV fused block expansion + causal tail + physical slot lookup (Graph-safe)."""
+    blk = _as_i32_contig(block_indices)
+    qpos = _as_i32_contig(query_positions)
+    sids = _as_i32_contig(sequence_ids) if sequence_ids is not None else None
+    slens = _as_i32_contig(sequence_lengths)
+    rmap = _as_i32_contig(row_map) if row_map is not None else None
+    tbl = _as_i32_contig(table)
+    rows = blk.shape[0]
+    final_topk = int(token_topk) + int(compress_ratio) - 1
+    out = torch.empty((rows, final_topk), dtype=torch.int32, device=blk.device)
+    if rows > 0:
+        _native_lib().qwen4_qsa_expand_blocks_to_physical(
+            blk,
+            qpos,
+            sids,
+            slens,
+            rmap,
+            tbl,
+            out,
+            int(compress_ratio),
+            int(token_topk),
+            int(page_size),
+        )
     return out
 
 
@@ -242,4 +300,144 @@ def qsa_graph_metadata(
         int(indexer.compress_ratio),
         int(pool.qsa_ring_size),
         int(pool.qsa_compressed_page_size * indexer.compress_ratio),
+    )
+
+
+def qsa_gather_compressed_keys(
+    compressed: torch.Tensor,
+    token_slot_table: torch.Tensor,
+    cu_blocks: torch.Tensor,
+    total_blocks: int,
+    compress_ratio: int,
+) -> torch.Tensor:
+    """Bare Ascend C AIV run-coalesced compressed-key gather (replaces RepeatInterleave)."""
+    comp_c = compressed.contiguous()
+    out = comp_c.new_empty((int(total_blocks), *comp_c.shape[1:]))
+    if total_blocks <= 0 or token_slot_table.shape[0] <= 0:
+        return out
+    tbl = _as_i32_contig(token_slot_table)
+    cu = _as_i32_contig(cu_blocks)
+    _native_lib().qwen4_qsa_gather_compressed_keys(
+        comp_c, tbl, cu, out, int(compress_ratio)
+    )
+    return out
+
+
+def qsa_index_q_norm_rope_store(
+    qk: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    axis_map: torch.Tensor,
+    weight: torch.Tensor,
+    cache_loc: torch.Tensor,
+    key_state_buffer: torch.Tensor,
+    rope_position_buffer: torch.Tensor,
+    num_q_heads: int,
+    rotary_dim: int,
+    eps: float,
+    is_neox_style: bool,
+    q_heads_padded: Optional[int] = None,
+    out_dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """Bare Ascend C AIV fused QSA index-Q GemmaRMSNorm + MRoPE + raw-K/pos store (Graph-safe)."""
+    num_tokens = qk.shape[0]
+    head_dim = int(weight.shape[0])
+    hq_pad = int(num_q_heads) if q_heads_padded is None else int(q_heads_padded)
+    target_dtype = qk.dtype if out_dtype is None else out_dtype
+    if target_dtype != torch.bfloat16:
+        raise ValueError(f"NPU qsa_index_q_norm_rope_store expects bfloat16, got {target_dtype}")
+    q_out = torch.empty((num_tokens, hq_pad, head_dim), dtype=torch.bfloat16, device=qk.device)
+    if num_tokens == 0:
+        return q_out
+    qk_c = qk if qk.is_contiguous() else qk.contiguous()
+    pos = positions.unsqueeze(0) if positions.ndim == 1 else positions
+    if pos.dtype != torch.int64:
+        pos = pos.to(torch.int64)
+    if pos.stride(-1) != 1:
+        pos = pos.contiguous()
+    cs_c = cos_sin_cache if cos_sin_cache.is_contiguous() else cos_sin_cache.contiguous()
+    am_c = _as_i32_contig(axis_map)
+    w_c = (
+        weight
+        if (weight.dtype == torch.bfloat16 and weight.is_contiguous())
+        else weight.to(torch.bfloat16).contiguous()
+    )
+    loc_c = (
+        cache_loc
+        if (cache_loc.dtype == torch.int64 and cache_loc.is_contiguous())
+        else cache_loc.to(torch.int64).contiguous()
+    )
+    ks_2d = key_state_buffer.view(key_state_buffer.shape[0], -1)
+    if not ks_2d.is_contiguous():
+        raise ValueError("key_state_buffer must be contiguous for in-place store")
+    if not rope_position_buffer.is_contiguous():
+        raise ValueError("rope_position_buffer must be contiguous for in-place store")
+    _native_lib().qwen4_qsa_index_q_norm_rope_store(
+        qk_c,
+        pos,
+        cs_c,
+        am_c,
+        w_c,
+        loc_c,
+        q_out,
+        ks_2d,
+        rope_position_buffer,
+        int(num_q_heads),
+        int(rotary_dim),
+        float(eps),
+        bool(is_neox_style),
+    )
+    return q_out
+
+
+def qsa_index_k_compress_store(
+    key_state_buffer: torch.Tensor,
+    group_locs: torch.Tensor,
+    rope_position_buffer: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    axis_map: torch.Tensor,
+    weight: torch.Tensor,
+    write_locs: torch.Tensor,
+    compressed_k_buffer: torch.Tensor,
+    compress_ratio: int,
+    rotary_dim: int,
+    eps: float,
+    is_neox_style: bool,
+) -> None:
+    """Bare Ascend C AIV fused QSA index-K mean pool + GemmaRMSNorm + MRoPE + store (Graph-safe)."""
+    if group_locs.shape[0] == 0:
+        return
+    ks_c = key_state_buffer.reshape(key_state_buffer.shape[0], -1)
+    if ks_c.dtype != torch.bfloat16 or not ks_c.is_contiguous():
+        ks_c = ks_c.to(torch.bfloat16).contiguous()
+    gl_c = _as_i32_contig(group_locs)
+    rp_c = (
+        rope_position_buffer
+        if (rope_position_buffer.dtype == torch.int64 and rope_position_buffer.is_contiguous())
+        else rope_position_buffer.to(torch.int64).contiguous()
+    )
+    cs_c = cos_sin_cache if cos_sin_cache.is_contiguous() else cos_sin_cache.contiguous()
+    am_c = _as_i32_contig(axis_map)
+    w_c = (
+        weight
+        if (weight.dtype == torch.bfloat16 and weight.is_contiguous())
+        else weight.to(torch.bfloat16).contiguous()
+    )
+    wl_c = _as_i32_contig(write_locs)
+    ck_2d = compressed_k_buffer.view(compressed_k_buffer.shape[0], -1)
+    if not ck_2d.is_contiguous():
+        raise ValueError("compressed_k_buffer must be contiguous for in-place store")
+    _native_lib().qwen4_qsa_index_k_compress_store(
+        ks_c,
+        gl_c,
+        rp_c,
+        cs_c,
+        am_c,
+        w_c,
+        wl_c,
+        ck_2d,
+        int(compress_ratio),
+        int(rotary_dim),
+        float(eps),
+        bool(is_neox_style),
     )

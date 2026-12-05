@@ -209,6 +209,20 @@ def track_mamba_states_if_needed(
         mamba_track_indices: Indices to track for each batch element [batch_size]
         batch_size: Number of batch elements
     """
+    if conv_states.device.type == "npu":
+        from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_track_mamba_state
+
+        gdn_track_mamba_state(
+            conv_states,
+            ssm_states,
+            cache_indices,
+            mamba_track_mask,
+            mamba_track_indices,
+            batch_size,
+            all_layers=False,
+            check_freed_slots=check_freed_slots,
+        )
+        return
     _launch_track_mamba_states(
         conv_states,
         ssm_states,
@@ -340,6 +354,39 @@ def fused_mamba_state_scatter_with_mask(
         raise ValueError(
             f"dst and src must be on the same device. {dst.device=} {src.device=}"
         )
+    if dst.device.type == "npu":
+        if dst.ndim < 2 or src.ndim != dst.ndim + 1:
+            raise ValueError(f"Unexpected tensor ranks: {dst.ndim=} {src.ndim=}")
+        if dst.shape[0] != src.shape[0]:
+            raise ValueError(
+                f"Layer dimension mismatch: {dst.shape[0]=} vs {src.shape[0]=}"
+            )
+        if dst.shape[2:] != src.shape[3:]:
+            raise ValueError(
+                f"Trailing dims mismatch: {dst.shape[2:]=} vs {src.shape[3:]=}"
+            )
+        if dst_indices_raw.ndim != 1 or step_indices_raw.ndim != 1:
+            raise ValueError(
+                f"indices must be 1D: {dst_indices_raw.shape=} {step_indices_raw.shape=}"
+            )
+        if dst_indices_raw.shape[0] != step_indices_raw.shape[0]:
+            raise ValueError(
+                f"indices length mismatch: {dst_indices_raw.shape[0]=} vs {step_indices_raw.shape[0]=}"
+            )
+        _require_entry_contiguous_dst(dst, 2, "fused_mamba_state_scatter_with_mask")
+        _require_entry_contiguous_dst(src, 3, "fused_mamba_state_scatter_with_mask")
+        from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+            gdn_move_intermediate_cache,
+        )
+
+        gdn_move_intermediate_cache(
+            dst,
+            src,
+            dst_indices_raw,
+            src_indices_raw,
+            step_indices_raw,
+        )
+        return
     if not (dst.is_cuda or dst.is_xpu) or dst.device != src.device:
         raise ValueError(
             "fused_mamba_state_scatter_with_mask only supports CUDA/XPU tensors."
@@ -504,6 +551,50 @@ def fused_conv_window_scatter_with_mask(
     if total_requests == 0 or dst.numel() == 0:
         return
 
+    if dst.device.type == "npu":
+        _require_entry_contiguous_dst(dst, 2, "fused_conv_window_scatter_with_mask")
+        if (
+            src.device == dst.device
+            and dst.ndim == 4
+            and src.ndim == 5
+            and dst.shape[0] == src.shape[0]
+            and dst.shape[2:] == src.shape[3:]
+            and src.stride(4) == 1
+            and (src.shape[3] == 1 or src.stride(3) == src.shape[4])
+        ):
+            from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+                gdn_move_intermediate_cache,
+            )
+
+            gdn_move_intermediate_cache(
+                dst,
+                src,
+                dst_indices_raw,
+                src_indices_raw,
+                step_indices_raw,
+            )
+            return
+        src_rows = (
+            torch.arange(total_requests, dtype=torch.int64, device=dst.device)
+            if src_indices_raw is None
+            else src_indices_raw.to(torch.int64)
+        )
+        dst_rows = dst_indices_raw.to(torch.int64)
+        steps = step_indices_raw.to(torch.int64)
+        valid = (
+            (steps >= 0)
+            & (steps < src.shape[2])
+            & (dst_rows >= 0)
+            & (dst_rows < dst.shape[1])
+            & (src_rows >= 0)
+            & (src_rows < src.shape[1])
+        )
+        if valid.any():
+            v_dst = dst_rows[valid]
+            v_src = src_rows[valid]
+            v_step = steps[valid]
+            dst[:, v_dst] = src[:, v_src, v_step]
+        return
     if not (dst.is_cuda or dst.is_xpu) or dst.device != src.device:
         raise ValueError(
             "fused_conv_window_scatter_with_mask requires dst and src to be "
@@ -724,6 +815,19 @@ def fused_conv_window_scatter_multi(
     if n1 + n2 == 0:
         return
 
+    if pairs and pairs[0][0].device.type == "npu":
+        for dst, src in pairs:
+            if n1 > 0:
+                fused_conv_window_scatter_with_mask(
+                    dst, src, dst_indices_raw, step_indices_raw
+                )
+            if n2 > 0:
+                assert dst_indices2_raw is not None and step_indices2_raw is not None
+                fused_conv_window_scatter_with_mask(
+                    dst, src, dst_indices2_raw, step_indices2_raw
+                )
+        return
+
     BLOCK_SIZE = 1024
     key = tuple(
         (dst.data_ptr(), src.data_ptr())
@@ -907,6 +1011,16 @@ def fused_commit_track_indices(
 ):
     """Single-launch replacement for the eager verify-commit index math;
     accept_index is [bs, tree_depth] but its values index bs * draft_token_num rows."""
+    if accept_lens.device.type == "npu":
+        from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_commit_track_indices
+
+        return gdn_commit_track_indices(
+            accept_index,
+            accept_lens,
+            seq_lens,
+            draft_token_num,
+            mamba_track_interval,
+        )
     has_accept_index = accept_index is not None
     if has_accept_index:
         accept_index = accept_index.contiguous()
@@ -953,6 +1067,20 @@ def track_mamba_states_all_layers(
     destination indices are shared across layers, so a single launch once
     every layer's state is final is equivalent to the per-layer launches.
     """
+    if conv_states_pool.device.type == "npu":
+        from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_track_mamba_state
+
+        gdn_track_mamba_state(
+            conv_states_pool,
+            ssm_states_pool,
+            cache_indices,
+            mamba_track_mask,
+            mamba_track_indices,
+            batch_size,
+            all_layers=True,
+            check_freed_slots=check_freed_slots,
+        )
+        return
     _launch_track_mamba_states(
         conv_states_pool,
         ssm_states_pool,

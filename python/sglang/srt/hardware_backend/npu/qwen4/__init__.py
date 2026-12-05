@@ -32,8 +32,12 @@ from sglang.srt.hardware_backend.npu.qwen4.hc import (
     hc_mix,
 )
 from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+    qsa_expand_blocks_to_physical,
     qsa_fp4_fake_quant_kv,
+    qsa_gather_compressed_keys,
     qsa_graph_metadata,
+    qsa_index_k_compress_store,
+    qsa_index_q_norm_rope_store,
     qsa_logical_to_physical,
 )
 
@@ -120,6 +124,7 @@ def qsa_mqa_paged(
     page_table: torch.Tensor,
     context_lens: torch.Tensor,
     max_model_len: int,
+    rows_per_request: int = 1,
 ) -> torch.Tensor:
     m, h_q, d = q.shape
     if (
@@ -136,7 +141,14 @@ def qsa_mqa_paged(
             qsa_mqa_paged as _native_qsa_mqa_paged,
         )
 
-        return _native_qsa_mqa_paged(q, k_cache, page_table, context_lens, max_model_len)
+        return _native_qsa_mqa_paged(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            max_model_len,
+            rows_per_request=rows_per_request,
+        )
     logits = torch.full(
         (m, max_model_len), float("-inf"), dtype=torch.float32, device=q.device
     )
@@ -164,31 +176,56 @@ def qsa_topk(
     logits: torch.Tensor,
     lengths: torch.Tensor,
     topk: int,
-    starts: torch.Tensor,
+    starts: Optional[torch.Tensor] = None,
+    premasked: bool = False,
 ) -> torch.Tensor:
-    """Graph-safe Top-K over ``[starts[r], starts[r] + lengths[r])`` returning relative int32 indices."""
+    """Graph-safe Top-K over ``[starts[r], starts[r] + lengths[r])`` returning relative int32 indices.
+
+    When ``premasked=True`` (e.g. logits produced by native ``qsa_mqa_packed`` / ``qsa_mqa_paged``
+    which already fill all out-of-range positions with ``-inf``), skips the expensive ``[M, N]``
+    masking pass and masks only the ``[M, k_eff]`` selected indices.
+    """
     rows, cols = logits.shape
     device = logits.device
     if rows == 0:
         return torch.empty((0, topk), dtype=torch.int32, device=device)
     if cols == 0:
         return torch.full((rows, topk), -1, dtype=torch.int32, device=device)
-    starts_i64 = starts.to(torch.int64)
-    lengths_i64 = lengths.to(torch.int64)
-    col_idx = torch.arange(cols, device=device, dtype=torch.int64).unsqueeze(0)
-    valid = (col_idx >= starts_i64.unsqueeze(1)) & (
-        col_idx < (starts_i64 + lengths_i64).unsqueeze(1)
-    )
-    masked = torch.where(
-        valid, logits.float(), torch.full_like(logits, float("-inf"), dtype=torch.float32)
-    )
     k_eff = min(topk, cols)
-    _, abs_idx = torch.topk(masked, k_eff, dim=-1, largest=True, sorted=False)
-    rel_idx = (abs_idx - starts_i64.unsqueeze(1)).to(torch.int32)
-    rank = torch.arange(k_eff, device=device, dtype=torch.int64).unsqueeze(0)
-    rel_idx = torch.where(
-        rank < lengths_i64.unsqueeze(1), rel_idx, torch.full_like(rel_idx, -1)
-    )
+    if premasked:
+        scores = logits if logits.dtype == torch.float32 else logits.float()
+        vals, abs_idx = torch.topk(scores, k_eff, dim=-1, largest=True, sorted=True)
+        lengths_i32 = lengths if lengths.dtype == torch.int32 else lengths.to(torch.int32)
+        if starts is None:
+            rel_idx = abs_idx.to(torch.int32)
+        else:
+            starts_i32 = starts if starts.dtype == torch.int32 else starts.to(torch.int32)
+            rel_idx = abs_idx.to(torch.int32) - starts_i32.unsqueeze(1)
+        rank = torch.arange(k_eff, device=device, dtype=torch.int32).unsqueeze(0)
+        valid_out = (rank < lengths_i32.unsqueeze(1)) & torch.isfinite(vals)
+        rel_idx = torch.where(valid_out, rel_idx, -1)
+    else:
+        lengths_i64 = lengths.to(torch.int64)
+        col_idx = torch.arange(cols, device=device, dtype=torch.int64).unsqueeze(0)
+        if starts is None:
+            starts_i64 = None
+            valid = col_idx < lengths_i64.unsqueeze(1)
+        else:
+            starts_i64 = starts.to(torch.int64)
+            valid = (col_idx >= starts_i64.unsqueeze(1)) & (
+                col_idx < (starts_i64 + lengths_i64).unsqueeze(1)
+            )
+        masked = torch.where(
+            valid, logits.float(), torch.full_like(logits, float("-inf"), dtype=torch.float32)
+        )
+        _, abs_idx = torch.topk(masked, k_eff, dim=-1, largest=True, sorted=True)
+        rel_idx = (
+            abs_idx.to(torch.int32)
+            if starts_i64 is None
+            else (abs_idx - starts_i64.unsqueeze(1)).to(torch.int32)
+        )
+        rank = torch.arange(k_eff, device=device, dtype=torch.int64).unsqueeze(0)
+        rel_idx = torch.where(rank < lengths_i64.unsqueeze(1), rel_idx, -1)
     if k_eff < topk:
         pad = torch.full((rows, topk - k_eff), -1, dtype=torch.int32, device=device)
         rel_idx = torch.cat([rel_idx, pad], dim=1)
@@ -223,6 +260,7 @@ def qsa_sparse_attention(
     v_cache: torch.Tensor,
     token_slots: torch.Tensor,
     softmax_scale: Optional[float] = None,
+    output_gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m, h_q, d = q.shape
     h_kv = k_cache.shape[1]
@@ -243,7 +281,12 @@ def qsa_sparse_attention(
         )
 
         return _native_qsa_sparse_attention(
-            q, k_cache, v_cache, token_slots, softmax_scale=softmax_scale
+            q,
+            k_cache,
+            v_cache,
+            token_slots,
+            softmax_scale=softmax_scale,
+            output_gate=output_gate,
         )
     s = token_slots.shape[1]
     scale = softmax_scale if softmax_scale is not None else (d**-0.5)
@@ -258,6 +301,9 @@ def qsa_sparse_attention(
     scores = scores.masked_fill(~valid[:, None, None, :], float("-inf"))
     probs = torch.nan_to_num(torch.softmax(scores, dim=-1), nan=0.0)
     out = torch.matmul(probs, v_sel.permute(0, 2, 1, 3).float()).reshape(m, h_q, d)
+    if output_gate is not None:
+        gate_3d = output_gate.reshape(m, h_q, d) if output_gate.ndim == 2 else output_gate
+        out = out * torch.sigmoid(gate_3d.float())
     return out.to(q.dtype)
 
 
@@ -268,9 +314,13 @@ __all__ = [
     "qsa_mqa_paged",
     "qsa_topk",
     "qsa_expand_blocks",
+    "qsa_expand_blocks_to_physical",
     "qsa_sparse_attention",
     "qsa_fp4_fake_quant_kv",
+    "qsa_gather_compressed_keys",
     "qsa_graph_metadata",
+    "qsa_index_k_compress_store",
+    "qsa_index_q_norm_rope_store",
     "qsa_logical_to_physical",
     "hc_combine",
     "hc_combine_and_norm",
