@@ -1,0 +1,10 @@
+#pragma once
+#include <cstdint>
+
+extern "C" {
+void qwen4_top_p_renorm_probs_launch(void *stream, uint32_t vector_cores, uint8_t *probs,
+                                     uint8_t *top_p, uint8_t *out, int64_t M, int64_t V);
+
+void qwen4_sample_from_probs_launch(void *stream, uint32_t vector_cores, uint8_t *probs,
+                                    uint8_t *uniform, uint8_t *out_tok, int64_t bs, int64_t V);
+}

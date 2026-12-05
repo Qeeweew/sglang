@@ -470,6 +470,7 @@ class Sampler(nn.Module):
                     positions,
                     return_filtered_probs=return_sampling_mask,
                     max_top_k=sampling_info.facts.max_top_k,
+                    need_top_k=sampling_info.facts.need_top_k,
                 )
                 if return_sampling_mask:
                     (
@@ -836,6 +837,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     *,
     return_filtered_probs: bool = False,
     max_top_k: Optional[int] = None,
+    need_top_k: bool = True,
 ):
     """
     A top-k, top-p and min-p sampling implementation with native pytorch operations.
@@ -847,6 +849,24 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
 
     max_top_k, when given, must be >= every value in top_ks.
     """
+    if (
+        probs.device.type == "npu"
+        and not need_top_k
+        and sampling_seeds is None
+        and not return_filtered_probs
+    ):
+        from sglang.srt.hardware_backend.npu.qwen4.sampling import (
+            npu_sample_from_probs,
+            npu_top_p_renorm_probs,
+        )
+
+        filtered = npu_top_p_renorm_probs(probs, top_ps)
+        if need_min_p_sampling:
+            min_p_thresholds = filtered.amax(dim=-1, keepdim=True) * min_ps.view(-1, 1)
+            filtered = filtered.masked_fill(filtered < min_p_thresholds, 0.0)
+        u = torch.rand((filtered.shape[0],), dtype=torch.float32, device=filtered.device)
+        return npu_sample_from_probs(filtered, u)
+
     # The top-k mask below zeroes every column at rank >= top_k, so the max_top_k
     # leading columns carry all the mass that survives and sorting only those is
     # exact. The seeded path keeps the full sort because the order of tied

@@ -18,6 +18,7 @@ from sglang.kernels.ops.speculative.spec_tree import (
 )
 from sglang.kernels.ops.speculative.verify_sampling import (
     chain_speculative_sampling_triton,
+    compact_chain_speculative_sampling_target_only,
     tree_speculative_sampling_target_only,
 )
 from sglang.kernels.plugin_kernels.nvidia.spec import ShardedLogitsView
@@ -69,7 +70,25 @@ _is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
-_PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
+_PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get() or _is_npu
+_NPU_COMPACT_TOP_K_BUCKETS = (32, 64, 128, 256, 512, 1024)
+
+
+def npu_compact_verify_top_k_cap(
+    max_top_k: Optional[int], vocab_size: int
+) -> Optional[int]:
+    """Bucket a finite batch max_top_k to a fixed compact support width on NPU."""
+    if (
+        max_top_k is None
+        or max_top_k < 1
+        or max_top_k > _NPU_COMPACT_TOP_K_BUCKETS[-1]
+        or vocab_size <= 0
+    ):
+        return None
+    for cap in _NPU_COMPACT_TOP_K_BUCKETS:
+        if max_top_k <= cap:
+            return min(cap, vocab_size)
+    return min(_NPU_COMPACT_TOP_K_BUCKETS[-1], vocab_size)
 
 LocalKeysFn = Callable[[Any], Optional[torch.Tensor]]
 
@@ -1065,80 +1084,152 @@ def _tree_accept(
                 tp_group.broadcast(accept_index, src=0)
                 tp_group.broadcast(num_correct_drafts, src=0)
     else:
-        if use_rejection_sampling:
-            sampling_fn = chain_speculative_sampling_triton
-            if get_spec().speculative_use_block_verification:
-                sampling_fn = partial(sampling_fn, block_verification=True)
+        W = verify_input.draft_token_num
+        npu_compact_k = (
+            npu_compact_verify_top_k_cap(
+                sampling_info.facts.max_top_k, next_token_logits.shape[-1]
+            )
+            if (
+                _is_npu
+                and next_token_logits.device.type == "npu"
+                and not use_rejection_sampling
+                and verify_input.tree_topk == 1
+                and W == verify_input.max_tree_depth
+                and sampling_info.facts.need_top_k
+            )
+            else None
+        )
+
+        if npu_compact_k is not None:
+            # Compact exact top-k (+ full-distribution top-p + min-p) verify on NPU:
+            # zero full-vocab sort, zero D2H .item() sync, zero [bs, W, V] scatter/cumsum.
+            scaled_logits = (
+                next_token_logits.reshape(bs, W, -1).float()
+                / sampling_info.temperatures.to(torch.float32).reshape(bs, 1, 1)
+            )
+            full_probs = torch.softmax(scaled_logits, dim=-1).reshape(bs * W, -1)
+            maybe_detect_nan(full_probs, "v2 verify: target_probs after softmax")
+            tk_probs, tk_ids = torch.topk(
+                full_probs, k=npu_compact_k, dim=-1, sorted=True
+            )
+            del scaled_logits, full_probs
+            tk_probs = tk_probs.reshape(bs, W, npu_compact_k)
+            tk_ids = tk_ids.reshape(bs, W, npu_compact_k)
+            if sampling_info.facts.need_top_p:
+                top_ps = sampling_info.top_ps.to(torch.float32).reshape(bs, 1, 1)
+                cum = torch.cumsum(tk_probs, dim=-1)
+                remove_p = (cum - tk_probs) > top_ps
+                remove_p[..., 0] = False
+                tk_probs = tk_probs.masked_fill(remove_p, 0.0)
+            top_ks = (
+                sampling_info.top_ks.to(torch.int64)
+                .clamp(1, npu_compact_k)
+                .reshape(bs, 1, 1)
+            )
+            ranks = torch.arange(
+                npu_compact_k, device=device, dtype=torch.int64
+            ).reshape(1, 1, npu_compact_k)
+            tk_probs = tk_probs.masked_fill(ranks >= top_ks, 0.0)
+            if sampling_info.facts.need_min_p:
+                min_ps = sampling_info.min_ps.to(torch.float32).reshape(bs, 1, 1)
+                tk_probs = tk_probs.masked_fill(
+                    tk_probs < tk_probs[..., :1] * min_ps, 0.0
+                )
+            tk_probs = tk_probs / tk_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            coins, coins_for_final_sampling = _verify_coins(
+                sampling_info=sampling_info,
+                seq_lens=batch.seq_lens,
+                draft_token_num=W,
+                candidates=candidates,
+                device=device,
+            )
+            compact_chain_speculative_sampling_target_only(
+                predicts=predict,  # mutable
+                accept_index=accept_index,  # mutable
+                accept_token_num=num_correct_drafts,  # mutable
+                candidates=candidates,
+                retrive_index=verify_input.retrieve_index,
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                topk_ids=tk_ids,
+                topk_probs=tk_probs,
+                threshold_single=get_spec().speculative_accept_threshold_single,
+                threshold_acc=get_spec().speculative_accept_threshold_acc,
+            )
+            del tk_probs, tk_ids, coins, coins_for_final_sampling
         else:
-            sampling_fn = tree_speculative_sampling_target_only
+            if use_rejection_sampling:
+                sampling_fn = chain_speculative_sampling_triton
+                if get_spec().speculative_use_block_verification:
+                    sampling_fn = partial(sampling_fn, block_verification=True)
+            else:
+                sampling_fn = tree_speculative_sampling_target_only
 
-        target_probs = sampling_softmax(
-            next_token_logits,
-            temperatures=sampling_info.temperatures,
-            rows_per_request=verify_input.draft_token_num,
-        )  # (bs * num_draft_tokens, vocab_size)
-        maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
-        target_probs = _apply_joint_top_k_top_p(
-            target_probs,
-            sampling_info,
-            verify_input.draft_token_num,
-            top_k_renorm_prob,
-            top_p_renorm_prob,
-        )
-        if sampling_info.facts.need_min_p:
-            target_probs = min_p_renorm_prob(
+            target_probs = sampling_softmax(
+                next_token_logits,
+                temperatures=sampling_info.temperatures,
+                rows_per_request=W,
+            )  # (bs * num_draft_tokens, vocab_size)
+            maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
+            target_probs = _apply_joint_top_k_top_p(
                 target_probs,
-                torch.repeat_interleave(
-                    sampling_info.min_ps, verify_input.draft_token_num, dim=0
-                ),
+                sampling_info,
+                W,
+                top_k_renorm_prob,
+                top_p_renorm_prob,
             )
-        target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
-        draft_probs = (
-            verify_input.draft_probs
-            if use_rejection_sampling
-            else torch.zeros_like(target_probs)
-        )
-        # Defense-in-depth behind the spec_hook startup allowlist: validate
-        # the actual kernel inputs before the Triton kernel.
-        if use_rejection_sampling and (
-            draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]
-        ):
-            raise ValueError(
-                "Rejection sampling requires a target-vocab draft proposal "
-                "distribution; the current speculative algorithm/draft worker "
-                "does not produce one (draft_probs missing or vocab-mismatched)."
+            if sampling_info.facts.need_min_p:
+                target_probs = min_p_renorm_prob(
+                    target_probs,
+                    torch.repeat_interleave(sampling_info.min_ps, W, dim=0),
+                )
+            target_probs = target_probs.reshape(bs, W, -1)
+            draft_probs = (
+                verify_input.draft_probs
+                if use_rejection_sampling
+                else (None if _is_npu else torch.zeros_like(target_probs))
             )
+            # Defense-in-depth behind the spec_hook startup allowlist: validate
+            # the actual kernel inputs before the Triton kernel.
+            if use_rejection_sampling and (
+                draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]
+            ):
+                raise ValueError(
+                    "Rejection sampling requires a target-vocab draft proposal "
+                    "distribution; the current speculative algorithm/draft worker "
+                    "does not produce one (draft_probs missing or vocab-mismatched)."
+                )
 
-        coins, coins_for_final_sampling = _verify_coins(
-            sampling_info=sampling_info,
-            seq_lens=batch.seq_lens,
-            draft_token_num=verify_input.draft_token_num,
-            candidates=candidates,
-            device=device,
-        )
-        sampling_fn(
-            predicts=predict,  # mutable
-            accept_index=accept_index,  # mutable
-            accept_token_num=num_correct_drafts,  # mutable
-            candidates=candidates,
-            # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
-            retrive_index=verify_input.retrieve_index,
-            retrive_next_token=verify_input.retrieve_next_token,
-            retrive_next_sibling=verify_input.retrieve_next_sibling,
-            uniform_samples=coins,
-            uniform_samples_for_final_sampling=coins_for_final_sampling,
-            target_probs=target_probs,
-            draft_probs=draft_probs,
-            threshold_single=get_spec().speculative_accept_threshold_single,
-            threshold_acc=get_spec().speculative_accept_threshold_acc,
-            deterministic=True,
-        )
-        del (
-            target_probs,
-            draft_probs,
-            coins,
-            coins_for_final_sampling,
-        )
+            coins, coins_for_final_sampling = _verify_coins(
+                sampling_info=sampling_info,
+                seq_lens=batch.seq_lens,
+                draft_token_num=W,
+                candidates=candidates,
+                device=device,
+            )
+            sampling_fn(
+                predicts=predict,  # mutable
+                accept_index=accept_index,  # mutable
+                accept_token_num=num_correct_drafts,  # mutable
+                candidates=candidates,
+                # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
+                retrive_index=verify_input.retrieve_index,
+                retrive_next_token=verify_input.retrieve_next_token,
+                retrive_next_sibling=verify_input.retrieve_next_sibling,
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs,
+                draft_probs=draft_probs,
+                threshold_single=get_spec().speculative_accept_threshold_single,
+                threshold_acc=get_spec().speculative_accept_threshold_acc,
+                deterministic=True,
+            )
+            del (
+                target_probs,
+                draft_probs,
+                coins,
+                coins_for_final_sampling,
+            )
 
         # Sync sampling results across TP ranks: different GPUs may
         # produce slightly different target_probs due to floating-point

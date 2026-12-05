@@ -53,6 +53,19 @@ def _torch_top_p_renorm_prob(
     return out / out.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
 
+def _npu_top_p_renorm_prob(
+    probs: torch.Tensor, top_p: torch.Tensor
+) -> torch.Tensor:
+    """Native bare Ascend C top-p renormalization on NPU, with PyTorch fallback."""
+    if probs.device.type == "npu" and probs.ndim == 2:
+        from sglang.srt.hardware_backend.npu.qwen4.sampling import (
+            npu_top_p_renorm_probs,
+        )
+
+        return npu_top_p_renorm_probs(probs, top_p)
+    return _torch_top_p_renorm_prob(probs, top_p)
+
+
 if is_cuda():
     # Resolved on first call: CUDA builds without FlashInfer must still import
     # this module.
@@ -67,7 +80,7 @@ elif is_hip():
     )
 elif is_npu():
     top_k_renorm_prob = _torch_top_k_renorm_prob
-    top_p_renorm_prob = _torch_top_p_renorm_prob
+    top_p_renorm_prob = _npu_top_p_renorm_prob
 elif is_musa() or is_xpu():
     try:
         from sgl_kernel import top_k_renorm_prob, top_p_renorm_prob

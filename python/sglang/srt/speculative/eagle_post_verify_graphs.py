@@ -34,7 +34,10 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.speculative.eagle_utils import eagle_sample
+from sglang.srt.speculative.eagle_utils import (
+    eagle_sample,
+    npu_compact_verify_top_k_cap,
+)
 from sglang.srt.utils.device import is_npu
 
 _is_npu = is_npu()
@@ -143,11 +146,23 @@ class EaglePostVerifyGraphs:
         from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
 
         info = batch.sampling_info
+        npu_compact_k = (
+            npu_compact_verify_top_k_cap(
+                info.facts.max_top_k, logits_output.next_token_logits.shape[-1]
+            )
+            if (_is_npu and not info.facts.all_greedy and info.facts.need_top_k)
+            else None
+        )
         if (
             not can_run_cuda_graph
             or batch.forward_mode.is_idle()
             or verify_input.topk != 1
-            or (_is_npu and not info.facts.all_greedy)
+            or (
+                _is_npu
+                and not info.facts.all_greedy
+                and info.facts.need_top_k
+                and npu_compact_k is None
+            )
             or batch.hisparse_coordinator is not None
             or verify_input.draft_probs is not None
             or info.facts.edits_logits
@@ -166,7 +181,7 @@ class EaglePostVerifyGraphs:
             bool(info.facts.all_greedy),
             bool(info.facts.need_top_k),
             bool(info.facts.need_top_p),
-            max_top_k,
+            npu_compact_k if _is_npu else max_top_k,
             SIMULATE_ACC_LEN > 0,
             batch.mamba_track_indices is not None,
             verify_input.draft_token_num,
@@ -188,6 +203,13 @@ class EaglePostVerifyGraphs:
         from sglang.srt.runtime_context import mamba_track_grid
 
         info = batch.sampling_info
+        npu_compact_k = (
+            npu_compact_verify_top_k_cap(
+                info.facts.max_top_k, logits_output.next_token_logits.shape[-1]
+            )
+            if (_is_npu and not info.facts.all_greedy and info.facts.need_top_k)
+            else None
+        )
         return SimpleNamespace(
             num_requests=len(batch.seq_lens),
             tokens_per_request=verify_input.draft_token_num,
@@ -199,6 +221,7 @@ class EaglePostVerifyGraphs:
                 all_greedy=info.facts.all_greedy,
                 need_top_k=info.facts.need_top_k,
                 need_top_p=info.facts.need_top_p,
+                max_top_k=npu_compact_k,
             ),
             max_top_k=max_top_k,
             unused_sampling_tensor=torch.empty(0, device=batch.device),
