@@ -83,6 +83,27 @@ def gdn_fused_gating(
     return g, beta
 
 
+def _as_row_major_2d(t: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+    if t.dim() == 2 and t.shape == (rows, cols) and t.stride(1) == 1 and t.stride(0) >= cols:
+        return t
+    if (
+        t.dim() == 3
+        and t.shape[0] == 1
+        and t.shape[1] == rows
+        and t.shape[2] == cols
+        and t.stride(2) == 1
+        and t.stride(1) >= cols
+    ):
+        return t[0]
+    return t.reshape(rows, cols).contiguous()
+
+
+def _as_idx_1d(t: torch.Tensor) -> torch.Tensor:
+    if t.dtype in (torch.int32, torch.int64):
+        return t if t.is_contiguous() else t.contiguous()
+    return t.to(torch.int64).contiguous()
+
+
 def gdn_gated_rmsnorm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -93,7 +114,7 @@ def gdn_gated_rmsnorm(
     activation: str = "swish",
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fused Gated RMSNorm matching Qwen4/Qwen3.5 RMSNormGated."""
+    """Fused Gated RMSNorm matching Qwen4/Qwen3.5 RMSNormGated (zero-copy strided z)."""
     orig_shape = x.shape
     H = orig_shape[-1]
     G = H if group_size is None else int(group_size)
@@ -108,9 +129,10 @@ def gdn_gated_rmsnorm(
         and G <= 512
         and H % G == 0
     ):
-        x2d = x.reshape(-1, H).contiguous()
-        w1d = weight.contiguous()
-        z2d = z.reshape(-1, H).contiguous() if z is not None else None
+        w1d = weight if weight.is_contiguous() else weight.contiguous()
+        x2d = x.reshape(-1, H)
+        if not x2d.is_contiguous():
+            x2d = x2d.contiguous()
         direct_out = (
             out is not None
             and out.is_contiguous()
@@ -118,6 +140,49 @@ def gdn_gated_rmsnorm(
             and out.dtype == x.dtype
             and out.device == x.device
         )
+
+        # Zero-copy 3D token-strided z [T, nv, dv] paired with 2D [T*nv, dv] or 3D [T, nv, dv] x.
+        if (
+            z is not None
+            and z.dim() == 3
+            and z.shape[2] == G
+            and H == G
+            and w1d.numel() == G
+            and z.shape[0] * z.shape[1] == x2d.shape[0]
+            and z.stride(2) == 1
+            and z.stride(1) == G
+            and z.stride(0) >= z.shape[1] * G
+        ):
+            T_tok, nv_tok = z.shape[0], z.shape[1]
+            H_eff = nv_tok * G
+            x_eff = x2d.view(T_tok, H_eff)
+            z_eff = z.as_strided((T_tok, H_eff), (z.stride(0), 1), z.storage_offset())
+            out_eff = (
+                out.view(T_tok, H_eff)
+                if direct_out
+                else torch.empty((T_tok, H_eff), dtype=x.dtype, device=x.device)
+            )
+            if T_tok > 0 and nv_tok > 0:
+                _native_lib().qwen4_gdn_gated_rmsnorm(
+                    x_eff, w1d, z_eff, out_eff, G, act_mode, bool(norm_before_gate), float(eps)
+                )
+            if out is not None:
+                if not direct_out:
+                    out.copy_(out_eff.reshape(orig_shape))
+                return out
+            return out_eff.reshape(orig_shape)
+
+        if z is None:
+            z2d = None
+        elif (
+            z.dim() == 2
+            and z.shape == x2d.shape
+            and z.stride(1) == 1
+            and z.stride(0) >= H
+        ):
+            z2d = z
+        else:
+            z2d = z.reshape(-1, H).contiguous()
         out2d = out.reshape(-1, H) if direct_out else torch.empty_like(x2d)
         if x2d.shape[0] > 0:
             _native_lib().qwen4_gdn_gated_rmsnorm(
@@ -132,16 +197,15 @@ def gdn_gated_rmsnorm(
     # Generic fallback for non-BF16 or unusual group sizes
     xf = x.float()
     wf = weight.float()
-    if z is not None and not norm_before_gate:
-        zf = z.float()
+    zf = z.reshape(orig_shape).float() if (z is not None and z.shape != orig_shape) else (z.float() if z is not None else None)
+    if zf is not None and not norm_before_gate:
         gate = torch.sigmoid(zf) if activation == "sigmoid" else F.silu(zf)
         xf = xf * gate
     xf_g = xf.reshape(*orig_shape[:-1], H // G, G)
     inv_rms = torch.rsqrt(xf_g.pow(2).mean(dim=-1, keepdim=True) + eps)
     yf = (xf_g * inv_rms).reshape(orig_shape)
     yf = yf * (wf.view(*([1] * (len(orig_shape) - 1)), G) if wf.numel() == G and H != G else wf)
-    if z is not None and norm_before_gate:
-        zf = z.float()
+    if zf is not None and norm_before_gate:
         gate = torch.sigmoid(zf) if activation == "sigmoid" else F.silu(zf)
         yf = yf * gate
     res = yf.to(x.dtype)
@@ -238,7 +302,16 @@ def gdn_recurrent(
         scale = 1.0 / math.sqrt(dk)
     packed = k is None and v is None
     if packed:
-        q_in = q_or_mix.reshape(-1, 2 * hk * dk + hv * dv).contiguous()
+        mix_w = 2 * hk * dk + hv * dv
+        if (
+            q_or_mix.dim() == 2
+            and q_or_mix.shape[1] == mix_w
+            and q_or_mix.stride(1) == 1
+            and q_or_mix.stride(0) >= mix_w
+        ):
+            q_in = q_or_mix
+        else:
+            q_in = q_or_mix.reshape(-1, mix_w).contiguous()
         k_in, v_in = None, None
         total_tokens = q_in.shape[0]
     else:
@@ -248,8 +321,8 @@ def gdn_recurrent(
         v_in = v.reshape(-1, hv, dv).contiguous()
         total_tokens = q_in.shape[0]
 
-    a_in = a.reshape(total_tokens, hv).contiguous()
-    b_in = b.reshape(total_tokens, hv).contiguous()
+    a_in = _as_row_major_2d(a, total_tokens, hv)
+    b_in = _as_row_major_2d(b, total_tokens, hv)
     if a_in.dtype != b_in.dtype:
         a_in = a_in.float()
         b_in = b_in.float()
@@ -327,8 +400,8 @@ def gdn_chunk_prefill(
     if scale is None:
         scale = 1.0 / math.sqrt(dk)
 
-    ga_2d = g_or_a.reshape(T, hv).contiguous()
-    bb_2d = beta_or_b.reshape(T, hv).contiguous()
+    ga_2d = _as_row_major_2d(g_or_a, T, hv)
+    bb_2d = _as_row_major_2d(beta_or_b, T, hv)
     if A_log is not None:
         assert dt_bias is not None
         if ga_2d.dtype != bb_2d.dtype:
@@ -338,8 +411,10 @@ def gdn_chunk_prefill(
         if dt_in.dtype not in (torch.bfloat16, torch.float32):
             dt_in = dt_in.float()
     else:
-        ga_2d = ga_2d.float().contiguous()
-        bb_2d = bb_2d.float().contiguous()
+        if ga_2d.dtype != torch.float32:
+            ga_2d = ga_2d.float().contiguous()
+        if bb_2d.dtype != torch.float32:
+            bb_2d = bb_2d.float().contiguous()
         a_log_in, dt_in = None, None
 
     qsl_i32 = cu_seqlens.to(torch.int32).contiguous()
@@ -400,19 +475,25 @@ def gdn_move_intermediate_cache(
     ssm_states: torch.Tensor,
     intermediate_state_cache: torch.Tensor,
     dst_indices: torch.Tensor,
-    src_indices: torch.Tensor,
+    src_indices: Optional[torch.Tensor],
     step_indices: torch.Tensor,
     h_block_size: Optional[int] = None,
 ) -> None:
     del h_block_size
     if dst_indices.numel() == 0:
         return
+    dst_in = ssm_states.unsqueeze(-1) if ssm_states.dim() == 2 else ssm_states
+    src_in = (
+        intermediate_state_cache.unsqueeze(-1)
+        if intermediate_state_cache.dim() == 3
+        else intermediate_state_cache
+    )
     _native_lib().qwen4_gdn_move_intermediate_cache(
-        ssm_states,
-        intermediate_state_cache,
-        dst_indices.to(torch.int64).contiguous(),
-        src_indices.to(torch.int64).contiguous(),
-        step_indices.to(torch.int64).contiguous(),
+        dst_in,
+        src_in,
+        _as_idx_1d(dst_indices),
+        _as_idx_1d(src_indices) if src_indices is not None else None,
+        _as_idx_1d(step_indices),
     )
 
 
@@ -426,9 +507,9 @@ def gdn_copy_slots(
         return
     _native_lib().qwen4_gdn_copy_slots(
         state,
-        dst_indices.to(torch.int64).contiguous(),
-        src_indices.to(torch.int64).contiguous(),
-        step_indices.to(torch.int64).contiguous(),
+        _as_idx_1d(dst_indices),
+        _as_idx_1d(src_indices),
+        _as_idx_1d(step_indices),
     )
 
 
@@ -442,10 +523,74 @@ def gdn_conv_state_rollback(
         return
     _native_lib().qwen4_gdn_conv_state_rollback(
         conv_states,
-        slot_indices.to(torch.int64).contiguous(),
-        last_steps.to(torch.int64).contiguous(),
+        _as_idx_1d(slot_indices),
+        _as_idx_1d(last_steps),
         int(draft_token_num),
     )
+
+
+def gdn_track_mamba_state(
+    conv_states: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    mamba_track_mask: torch.Tensor,
+    mamba_track_indices: torch.Tensor,
+    batch_size: int,
+    *,
+    all_layers: bool = False,
+    check_freed_slots: bool = False,
+) -> None:
+    """Bare Ascend C decode/all-layers Mamba conv+SSM state tracking (zero Triton)."""
+    if batch_size <= 0:
+        return
+    mask_in = mamba_track_mask if mamba_track_mask.is_contiguous() else mamba_track_mask.contiguous()
+    if mask_in.dtype not in (torch.bool, torch.uint8, torch.int32, torch.int64):
+        mask_in = mask_in.to(torch.bool).contiguous()
+    _native_lib().qwen4_gdn_track_mamba_state(
+        conv_states,
+        ssm_states,
+        _as_idx_1d(cache_indices),
+        mask_in,
+        _as_idx_1d(mamba_track_indices),
+        int(batch_size),
+        bool(all_layers),
+        bool(check_freed_slots),
+    )
+
+
+def gdn_commit_track_indices(
+    accept_index: Optional[torch.Tensor],
+    accept_lens: torch.Tensor,
+    seq_lens: Optional[torch.Tensor],
+    draft_token_num: int,
+    mamba_track_interval: int,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Bare Ascend C verify-commit index calculation (zero Triton)."""
+    al_in = _as_idx_1d(accept_lens)
+    bs = int(al_in.shape[0])
+    ai_in = None
+    if accept_index is not None:
+        ai_in = accept_index if accept_index.is_contiguous() else accept_index.contiguous()
+        if ai_in.dtype not in (torch.int32, torch.int64):
+            ai_in = ai_in.to(torch.int64).contiguous()
+    seq_in = _as_idx_1d(seq_lens) if seq_lens is not None else None
+    last_correct_out = torch.empty((bs,), dtype=torch.int64, device=al_in.device)
+    track_steps_out = (
+        torch.empty((bs,), dtype=torch.int64, device=al_in.device)
+        if seq_in is not None
+        else None
+    )
+    if bs > 0:
+        _native_lib().qwen4_gdn_commit_track_indices(
+            ai_in,
+            al_in,
+            seq_in,
+            last_correct_out,
+            track_steps_out,
+            int(draft_token_num),
+            int(mamba_track_interval),
+        )
+    return last_correct_out, track_steps_out
 
 
 # Compatibility adapters matching TritonGDNKernel / FLA signatures when called outside AscendGDNAttnBackend.

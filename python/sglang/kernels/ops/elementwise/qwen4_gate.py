@@ -5,9 +5,15 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import round_bf16_to_fp32
+from sglang.srt.utils import is_npu
 
+_is_npu = is_npu()
 _QWEN4_HC_COUNT = 4
 _QWEN4_HIDDEN_SIZE = 2560
+
+
+def _is_npu_tensor(tensor: torch.Tensor) -> bool:
+    return _is_npu or tensor.device.type == "npu"
 
 
 @triton.jit
@@ -42,8 +48,21 @@ def _qwen4_gate_value_kernel(
 
 
 def can_fuse_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> bool:
-    """Return whether inputs match Qwen4's fixed BF16 gate/value contract."""
-
+    """Return whether inputs match Qwen4's BF16 gate/value contract."""
+    if _is_npu_tensor(gate):
+        return (
+            gate.dtype == torch.bfloat16
+            and gate.dim() == 3
+            and gate.shape[1] > 0
+            and gate.shape[2] == 1
+            and gate.is_contiguous()
+            and value.device == gate.device
+            and value.dtype == gate.dtype
+            and value.dim() == 2
+            and value.shape[0] == gate.shape[0]
+            and value.shape[1] > 0
+            and value.is_contiguous()
+        )
     return (
         gate.is_cuda
         and gate.dtype == torch.bfloat16
@@ -62,6 +81,10 @@ def fused_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> torch.Ten
 
     if not can_fuse_qwen4_gate_value(gate, value):
         raise ValueError("unsupported input for fused Qwen4 PLE gate/value")
+    if _is_npu_tensor(gate):
+        from sglang.srt.hardware_backend.npu.qwen4.ple import ple_gate_value
+
+        return ple_gate_value(gate, value)
     output = torch.empty(
         (gate.shape[0], _QWEN4_HC_COUNT, _QWEN4_HIDDEN_SIZE),
         dtype=value.dtype,
@@ -112,6 +135,22 @@ def _qwen4_gate_reduce_kernel(
 
 
 def can_fuse_qwen4_gate_reduce(key, query, value):
+    if _is_npu_tensor(key):
+        return (
+            key.dtype == torch.bfloat16
+            and key.ndim == 3
+            and key.shape[1] > 0
+            and key.shape[2] > 0
+            and key.is_contiguous()
+            and query.shape == key.shape
+            and query.dtype == key.dtype
+            and query.device == key.device
+            and query.is_contiguous()
+            and value.shape == (key.shape[0], key.shape[2])
+            and value.dtype == key.dtype
+            and value.device == key.device
+            and value.is_contiguous()
+        )
     return (
         key.is_cuda
         and key.dtype == torch.bfloat16
@@ -132,6 +171,10 @@ def can_fuse_qwen4_gate_reduce(key, query, value):
 def fused_qwen4_gate_reduce(key, query, value):
     if not can_fuse_qwen4_gate_reduce(key, query, value):
         raise ValueError("unsupported input for Qwen4 PLE gate reduction")
+    if _is_npu_tensor(key):
+        from sglang.srt.hardware_backend.npu.qwen4.ple import ple_gate_reduce
+
+        return ple_gate_reduce(key, query, value)
     output = torch.empty_like(key)
     if key.shape[0]:
         _qwen4_gate_reduce_kernel[(key.shape[0] * _QWEN4_HC_COUNT,)](

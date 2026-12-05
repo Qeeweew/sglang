@@ -737,7 +737,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         BF16 parameters alias the packed rows. FP8 keeps the original layouts
         for the separate path and publishes its derived-cache update constraint.
         """
-        if not (_is_cuda or _use_aiter) or self._fused_in_proj_weight is not None:
+        if not (_is_cuda or _use_aiter or _is_npu) or self._fused_in_proj_weight is not None:
             return
         if (
             _use_aiter
@@ -899,7 +899,25 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return self._forward_input_proj_fused_quant_amd(hidden_states)
 
         if (
+            _is_npu
+            and self._fused_in_proj_weight is not None
+            and hidden_states.dtype == torch.bfloat16
+            # On 910B3, one merged (M, qkvz+ba) GEMM is faster for 0 < M <= 512
+            # (decode / MTP verify / short prefill) and saves 30 GEMM launches/step;
+            # above 512 rows, two separate GEMMs are faster.
+            and 0 < hidden_states.shape[0] <= 512
+        ):
+            fused_out = torch.nn.functional.linear(
+                hidden_states, self._fused_in_proj_weight
+            )
+            return (
+                fused_out[:, : self._fused_in_proj_qkvz_width],
+                fused_out[:, self._fused_in_proj_qkvz_width :],
+            )
+
+        if (
             not _use_aiter
+            and not _is_npu
             and self._fused_in_proj_weight is not None
             and hidden_states.dtype == torch.bfloat16
             # Measured on cuBLAS above ~1k rows:
@@ -1030,11 +1048,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             else:
                 num_k_heads_tp = triton.cdiv(self.num_k_heads, self.attn_tp_size)
                 num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
-            # The strided views feed only prefill GDN; DP-relabeled decode rows
-            # run the decode kernels, so pick the layout from the logical mode.
-            use_strided_prefill_z = (
-                _is_cuda or _is_hip
-            ) and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            # The strided views feed prefill GDN on CUDA/HIP and ALL modes on NPU
+            # (bare Ascend C conv1d, recurrent, chunk_prefill, and gated_rmsnorm
+            # natively accept row-strided mixed_qkv/z/b/a with zero Slice copies).
+            use_strided_prefill_z = _is_npu or (
+                (_is_cuda or _is_hip)
+                and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            )
             split_fn = (
                 qwen3_5_gdn_prefill_projection_views
                 if use_strided_prefill_z

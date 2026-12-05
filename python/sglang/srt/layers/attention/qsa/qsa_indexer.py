@@ -133,6 +133,20 @@ class QSAIndexer(MultiPlatformOp):
 
     def _use_fused_prep(self, tensor: torch.Tensor) -> bool:
         """Whether the fused indexer-prep kernels support this configuration."""
+        if _is_npu and tensor.device.type == "npu":
+            return (
+                tensor.dtype == torch.bfloat16
+                and self.index_head_dim in (64, 128, 256)
+                and self.index_n_heads <= 16
+                and self.compress_ratio <= 16
+                and self.rotary_emb.rotary_dim % 2 == 0
+                and self.rotary_emb.rotary_dim <= self.index_head_dim
+                and not getattr(self.rotary_emb, "mrope_interleaved_glm", False)
+                and len(getattr(self.rotary_emb, "mrope_section", None) or ()) in (0, 3)
+                and getattr(self.rotary_emb, "cos_sin_cache", None) is not None
+                and self.rotary_emb.cos_sin_cache.device.type == "npu"
+                and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, torch.bfloat16)
+            )
         return (
             not _is_npu
             and tensor.is_cuda
@@ -224,10 +238,10 @@ class QSAIndexer(MultiPlatformOp):
         return self.apply_rope(block_positions, normalized)
 
     def _use_fused_compress(self, pool) -> bool:
-        return getattr(
-            pool, "qsa_rope_position_buffer", None
-        ) is not None and self._use_fused_prep(
-            pool.get_qsa_key_state_buffer(self.layer_id)
+        return (
+            getattr(pool, "qsa_rope_position_buffer", None) is not None
+            and (not _is_npu or pool.qsa_compressed_dtype == torch.bfloat16)
+            and self._use_fused_prep(pool.get_qsa_key_state_buffer(self.layer_id))
         )
 
     def _fused_compress_store(
@@ -240,13 +254,19 @@ class QSAIndexer(MultiPlatformOp):
     ) -> None:
         """Fused mean -> gemma norm -> MRoPE -> compressed-cache store;
         a None source_keys/source_rope reads the members from the pending ring."""
-        from sglang.kernels.ops.attention.qsa_indexer import qsa_index_k_compress_store
-
         if source_keys is None:
             source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
         if source_rope is None:
             source_rope = pool.qsa_rope_position_buffer
         compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
+        if _is_npu and source_keys.device.type == "npu":
+            from sglang.srt.hardware_backend.npu.qwen4 import (
+                qsa_index_k_compress_store,
+            )
+        else:
+            from sglang.kernels.ops.attention.qsa_indexer import (
+                qsa_index_k_compress_store,
+            )
         qsa_index_k_compress_store(
             source_keys.reshape(source_keys.shape[0], -1)
             .contiguous()
@@ -513,6 +533,7 @@ class QSAIndexer(MultiPlatformOp):
                     row_starts[chunk_slice],
                     row_ends[chunk_slice],
                     topk=self.block_topk,
+                    premasked=_is_npu and logits.device.type == "npu",
                 )
             selected = expand_qsa_block_indices(
                 block_indices,
@@ -562,6 +583,14 @@ class QSAIndexer(MultiPlatformOp):
                 compressed_lengths.to(torch.int32),
                 topk=self.block_topk,
                 row_starts=None,
+            )
+        elif _is_npu and logits.device.type == "npu":
+            block_indices = qsa_fast_topk(
+                logits,
+                None,
+                compressed_lengths,
+                topk=self.block_topk,
+                premasked=True,
             )
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
