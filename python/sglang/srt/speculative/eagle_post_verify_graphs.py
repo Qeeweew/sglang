@@ -175,6 +175,13 @@ class EaglePostVerifyGraphs:
         from sglang.srt.runtime_context import mamba_track_grid
 
         info = batch.sampling_info
+        npu_compact_k = (
+            npu_compact_verify_top_k_cap(
+                info.facts.max_top_k, logits_output.next_token_logits.shape[-1]
+            )
+            if (_is_npu and not info.facts.all_greedy and info.facts.need_top_k)
+            else None
+        )
         return SimpleNamespace(
             num_requests=len(batch.seq_lens),
             tokens_per_request=verify_input.draft_token_num,

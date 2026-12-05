@@ -100,6 +100,10 @@
     {
       "name": "qwen4_hc",
       "backend": "jit"
+    },
+    {
+      "name": "qwen4_sampling",
+      "backend": "jit"
     }
   ]
 }

@@ -485,7 +485,18 @@ def test_eagle_post_verify_graphs_npu_capture_and_replay(monkeypatch):
     monkeypatch.setattr("sglang.srt.runtime_context.mamba_track_grid", lambda _page: 64)
     monkeypatch.setattr(
         "sglang.srt.speculative.eagle_utils.get_spec",
-        lambda: SimpleNamespace(speculative_use_rejection_sampling=False),
+        lambda: SimpleNamespace(
+            speculative_use_rejection_sampling=False,
+            speculative_accept_threshold_single=1.0,
+            speculative_accept_threshold_acc=1.0,
+        ),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_parallel",
+        lambda: SimpleNamespace(
+            tp_group=SimpleNamespace(world_size=1),
+            attn_tp_group=SimpleNamespace(world_size=1),
+        ),
     )
     monkeypatch.setattr(
         "sglang.srt.distributed.parallel_state.graph_capture",
@@ -596,7 +607,16 @@ def test_eagle_post_verify_graphs_npu_capture_and_replay(monkeypatch):
     rnext = torch.tensor([[1, 2, 3, -1]] * bs, dtype=torch.int32, device=device)
     rsib = torch.full((bs, W), -1, dtype=torch.int32, device=device)
 
-    def _make_round(draft_toks, target_argm, seq_lens_val, greedy=True):
+    def _make_round(
+        draft_toks,
+        target_argm,
+        seq_lens_val,
+        greedy=True,
+        *,
+        need_top_k=False,
+        need_top_p=False,
+        max_top_k=None,
+    ):
         logits_buf.fill_(-10.0)
         for i, tok in enumerate(target_argm):
             logits_buf[i, tok] = 10.0
@@ -620,19 +640,61 @@ def test_eagle_post_verify_graphs_npu_capture_and_replay(monkeypatch):
             return_logprob=False,
             tree_cache=SimpleNamespace(page_size=64),
             sampling_info=SimpleNamespace(
+                temperatures=torch.ones((bs, 1), dtype=torch.float32, device=device),
+                top_ks=torch.full((bs,), max_top_k or 20, dtype=torch.int32, device=device),
+                top_ps=torch.full((bs,), 0.95, dtype=torch.float32, device=device),
                 facts=SamplingFacts(
                     all_greedy=greedy,
-                    need_top_k=False,
-                    need_top_p=False,
+                    need_top_k=need_top_k,
+                    need_top_p=need_top_p,
                     need_min_p=False,
+                    max_top_k=max_top_k,
                 ),
             ),
         )
         return batch, verify_input
 
-    # 1. Non-greedy must cleanly return None on NPU (falls back to eager).
-    b_ng, v_ng = _make_round([1, 2, 3, 4, 5, 6, 7, 8], [2, 3, 4, 5, 6, 7, 8, 9], [10, 20], greedy=False)
-    assert pvg.run(batch=b_ng, verify_input=v_ng, logits_output=logits_output, can_run_cuda_graph=True) is None
+    # 1. Heterogeneous top_k (need_top_k=True with unbounded max_top_k=None) falls back to eager.
+    b_unb, v_unb = _make_round(
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        [2, 3, 4, 5, 6, 7, 8, 9],
+        [10, 20],
+        greedy=False,
+        need_top_k=True,
+        need_top_p=True,
+        max_top_k=None,
+    )
+    assert (
+        pvg.run(
+            batch=b_unb,
+            verify_input=v_unb,
+            logits_output=logits_output,
+            can_run_cuda_graph=True,
+        )
+        is None
+    )
+
+    # 1b. Non-greedy compact top_k + top_p captures & replays NPUGraph cleanly on NPU.
+    for _ in range(8):
+        b_ng, v_ng = _make_round(
+            [10, 11, 12, 13, 20, 21, 22, 23],
+            [11, 12, 99, 14, 21, 88, 23, 24],
+            [10, 20],
+            greedy=False,
+            need_top_k=True,
+            need_top_p=True,
+            max_top_k=20,
+        )
+        res_ng = pvg.run(
+            batch=b_ng,
+            verify_input=v_ng,
+            logits_output=logits_output,
+            can_run_cuda_graph=True,
+        )
+        assert res_ng is not None
+        torch.npu.synchronize()
+        assert res_ng[1].cpu().tolist() == [3, 2]
+        assert res_ng[4].cpu().tolist() == [99, 88]
 
     # 2. Run 4 warmup rounds (2 per alternating slot) + 2 capture rounds + 2 pure-replay rounds.
     test_rounds = [
