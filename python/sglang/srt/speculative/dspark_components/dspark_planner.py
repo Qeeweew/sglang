@@ -1084,7 +1084,8 @@ class HeteroMoEDSparkCostModel:
         for slot in self.policy._slots.values():
             slot.latency_model = self.latency_model
 
-        self._token_buckets: dict[tuple[int, int], tuple[float, float, int]] = {}
+        self._token_buckets: dict[tuple[int, int], tuple[float, float, int, int]] = {}
+        self._token_obs_step: int = 0
 
     def is_active(self) -> bool:
         if self._force_active is not None:
@@ -1107,20 +1108,35 @@ class HeteroMoEDSparkCostModel:
         snap = self._telemetry.snapshot()
 
         if step_ms is not None and math.isfinite(step_ms) and step_ms > 0.0:
-            self.latency_model.observe_step_latency(bs, exec_steps, step_ms, snap)
-            offload_ms = self.latency_model.predict_offload_ms_for_tokens(m, snap)
-            key = (bs, m)
-            prev = self._token_buckets.get(key)
-            lam = self.latency_model.lat_ema_alpha
-            if prev is None:
-                self._token_buckets[key] = (float(step_ms), offload_ms, 1)
-            else:
-                self._token_buckets[key] = (
-                    (1.0 - lam) * prev[0] + lam * float(step_ms),
-                    (1.0 - lam) * prev[1] + lam * offload_ms,
-                    prev[2] + 1,
-                )
-            self.policy.observe_step_latency(bs, exec_steps, float(step_ms))
+            # Update shared latency_model exactly once via policy (includes two-sided
+            # outlier/spike rejection & Winsorization).
+            accepted = self.policy.observe_step_latency(bs, exec_steps, float(step_ms))
+            if accepted:
+                self._token_obs_step += 1
+                offload_ms = self.latency_model.predict_offload_ms_for_tokens(m, snap)
+                key = (bs, m)
+                prev = self._token_buckets.get(key)
+                lam = self.latency_model.lat_ema_alpha
+                if prev is None:
+                    self._token_buckets[key] = (
+                        float(step_ms),
+                        offload_ms,
+                        1,
+                        self._token_obs_step,
+                    )
+                else:
+                    staleness = max(0, self._token_obs_step - prev[3])
+                    eff_lam = (
+                        min(0.65, lam * (1.0 + 0.08 * staleness))
+                        if staleness > 5
+                        else lam
+                    )
+                    self._token_buckets[key] = (
+                        (1.0 - eff_lam) * prev[0] + eff_lam * float(step_ms),
+                        (1.0 - eff_lam) * prev[1] + eff_lam * offload_ms,
+                        prev[2] + 1,
+                        self._token_obs_step,
+                    )
 
         if num_correct_drafts_per_req:
             self.policy.on_verify_complete_with_steps(
@@ -1128,6 +1144,10 @@ class HeteroMoEDSparkCostModel:
                 batch_size=bs,
                 executed_steps=exec_steps,
             )
+
+    def on_prefill(self) -> None:
+        """Reset cross-request acceptance bias on prefill while keeping latency calibration."""
+        self.policy.on_prefill()
 
     def recommended_max_verify_len(
         self,
@@ -1188,9 +1208,12 @@ class HeteroMoEDSparkCostModel:
 
             bucket = self._token_buckets.get((bs, m))
             if bucket is not None and bucket[2] > 0:
-                ema_ms, ema_offload_ms, count = bucket
+                ema_ms, ema_offload_ms, count, last_seen = bucket
                 adj_obs_ms = max(0.1, ema_ms + (offload_ms - ema_offload_ms))
-                w_obs = float(count) / (float(count) + prior_w)
+                stale_decay = self.latency_model.bucket_stale_decay
+                staleness = max(0, self._token_obs_step - last_seen)
+                freshness = (1.0 - stale_decay) ** staleness if stale_decay > 0.0 else 1.0
+                w_obs = (float(count) / (float(count) + prior_w)) * freshness
                 pred_ms = max(0.1, (1.0 - w_obs) * prior_ms + w_obs * adj_obs_ms)
             else:
                 pred_ms = max(0.1, prior_ms)
