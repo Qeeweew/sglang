@@ -6,8 +6,10 @@ import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
+from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import _NPUMoEMethodBase
 from sglang.srt.hardware_backend.npu.quantization.moe_utils import (
     create_ascend_moe_runner,
@@ -19,11 +21,11 @@ from sglang.srt.hardware_backend.npu.quantization.w8a16_g256.ops import (
     W8A16_C0,
     W8A16_GROUP_SIZE,
     W8A16GroupedGemmOp,
+    align_w8a16_k,
     build_grouped_metadata,
     quantize_and_repack_3d,
 )
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
-from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.ascend import AscendQuantInfo
@@ -50,7 +52,9 @@ class NPUW8A16G256MoEKernel(_NPUMoEMethodBase):
         weight = getattr(layer, f"{weight_prefix}_weight")
         orig_dtype = weight.dtype
         if orig_dtype in (torch.bfloat16, torch.float16):
-            packed_w, packed_s = quantize_and_repack_3d(weight.data, chunk_experts=32)
+            packed_w, packed_s = quantize_and_repack_3d(
+                weight.data, chunk_experts=32, pad_k=True
+            )
             layer.register_parameter(
                 f"{weight_prefix}_weight", Parameter(packed_w, requires_grad=False)
             )
@@ -117,6 +121,23 @@ class NPUW8A16G256MoEKernel(_NPUMoEMethodBase):
             )
             setattr(quant_info, "_w8a16_meta_tokens_key", tokens_key)
 
+        k_in = int(hidden_states.shape[-1])
+        k_weight = int(weight.shape[2])
+        if k_in != k_weight:
+            if k_in > k_weight:
+                raise ValueError(
+                    f"W8A16 G256 {weight_prefix} input width {k_in} exceeds "
+                    f"packed weight K={k_weight}"
+                )
+            if hidden_states.shape[0] > 0:
+                hidden_states = F.pad(hidden_states, (0, k_weight - k_in))
+            else:
+                hidden_states = torch.empty(
+                    (0, k_weight),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+
         out = _SHARED_GROUPED_OP.apply(
             hidden_states,
             weight,
@@ -151,15 +172,19 @@ class NPUW8A16G256OnlineMoEMethod(UnquantizedFusedMoEMethod):
     ) -> None:
         if with_bias:
             raise ValueError("W8A16 G256 MoE does not support expert bias")
+        k2_pad = align_w8a16_k(intermediate_size_per_partition)
         if (
-            hidden_size % W8A16_GROUP_SIZE != 0
-            or intermediate_size_per_partition % W8A16_GROUP_SIZE != 0
-            or hidden_size % 64 != 0
-            or (2 * intermediate_size_per_partition) % 64 != 0
+            hidden_size <= 0
+            or hidden_size > 65535
+            or hidden_size % W8A16_GROUP_SIZE != 0
+            or intermediate_size_per_partition <= 0
+            or intermediate_size_per_partition % 64 != 0
+            or k2_pad > 65535
         ):
             raise ValueError(
-                "W8A16 G256 MoE requires hidden_size and intermediate_size_per_partition "
-                f"divisible by 256, got hidden={hidden_size}, "
+                "W8A16 G256 MoE requires hidden_size divisible by 256 (<=65535) and "
+                "intermediate_size_per_partition divisible by 64 (padded K<=65535), "
+                f"got hidden={hidden_size}, "
                 f"intermediate={intermediate_size_per_partition}"
             )
         original_loader = extra_weight_attrs["weight_loader"]
