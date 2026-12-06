@@ -241,7 +241,9 @@ def _hasher_forward(self, input_ids, batch):
     return result.permute(1, 0, 2)
 
 
-def _commit_after_verify(self, verify_ids_2d, req_pool_indices, commit_lens):
+def _commit_after_verify(self, verify_ids_2d, req_pool_indices, commit_lens=None, *, accept_lens=None):
+    if commit_lens is None:
+        commit_lens = accept_lens
     requests, block = verify_ids_2d.shape
     ids = verify_ids_2d.reshape(-1).to(torch.int32).contiguous()
     cu = torch.arange(requests + 1, device=ids.device, dtype=torch.int32) * block
