@@ -196,12 +196,36 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
                     ("scales", elements // 32, torch.uint8),
                 )
             )
-            for field, size, dtype in fields:
-                layer.register_buffer(
-                    f"{name}_{field}",
-                    torch.empty((self.e, size), dtype=dtype, device=self.device),
-                    persistent=False,
-                )
+            host_mapped = self.g32 and (
+                os.environ.get("SGLANG_QUAROT_G32_HOST_MAPPED_VRAM", "0")
+                .strip()
+                .lower()
+                in ("1", "true", "yes", "on")
+            )
+            if host_mapped:
+                from .kernels.ops.engram import HostBuffer
+
+                if not hasattr(layer, "_dsv41_host_buffers"):
+                    layer._dsv41_host_buffers = []
+                for field, size, dtype in fields:
+                    elem_bytes = 4 if dtype == torch.float32 else 1
+                    hb = HostBuffer(
+                        (self.e, size * elem_bytes), device=self.device.index
+                    )
+                    layer._dsv41_host_buffers.append(hb)
+                    buf = (
+                        hb.tensor.view(torch.float32).view(self.e, size)
+                        if dtype == torch.float32
+                        else hb.tensor
+                    )
+                    layer.register_buffer(f"{name}_{field}", buf, persistent=False)
+            else:
+                for field, size, dtype in fields:
+                    layer.register_buffer(
+                        f"{name}_{field}",
+                        torch.empty((self.e, size), dtype=dtype, device=self.device),
+                        persistent=False,
+                    )
         for name in (
             "w13_weight",
             "w13_weight_scale_inv",
