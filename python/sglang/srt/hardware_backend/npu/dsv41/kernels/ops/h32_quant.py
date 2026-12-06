@@ -15,7 +15,7 @@ def h32_quant(x, interleaved, *, count=None):
     return codes, scale
 
 
-def swiglu_h32_quant(gate_up, limit, *, count=None):
+def swiglu_h32_quant(gate_up, limit=0.0, *, count=None, interleaved=True):
     from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
         load_library,
     )
@@ -27,6 +27,6 @@ def swiglu_h32_quant(gate_up, limit, *, count=None):
     codes = gate_up.new_empty((rows, width), dtype=torch.int8)
     scale = gate_up.new_empty(rows, dtype=torch.float32)
     load_library().swiglu_h32_quant(
-        gate_up.contiguous(), codes, scale, float(limit), count
+        gate_up.contiguous(), codes, scale, float(limit), count, bool(interleaved)
     )
     return codes, scale

@@ -11,7 +11,7 @@ void run(const at::Tensor &input, const at::Tensor &codes, const at::Tensor &sca
                                            input.scalar_type() == at::kBFloat16),
                       "expected FP16/BF16 matrix");
     const auto rows = input.size(0), width = input.size(1);
-    TORCH_CHECK_VALUE(valid_width(width), "invalid H32 width");
+    TORCH_CHECK_VALUE(valid_width(width, interleaved), "invalid H32 width");
     check(input, input.scalar_type(), device);
     check(codes, at::kChar, device, {rows, width});
     check(scales, at::kFloat, device, {rows});
@@ -32,15 +32,15 @@ void run(const at::Tensor &input, const at::Tensor &codes, const at::Tensor &sca
 }
 
 void run_swiglu(const at::Tensor &gate_up, const at::Tensor &codes, const at::Tensor &scales,
-                double limit, const std::optional<at::Tensor> &count) {
+                double limit, const std::optional<at::Tensor> &count, bool interleaved) {
     const auto device = gate_up.device();
     TORCH_CHECK_VALUE(gate_up.dim() == 2 && (gate_up.scalar_type() == at::kHalf ||
                                              gate_up.scalar_type() == at::kBFloat16),
                       "expected FP16/BF16 packed gate_up matrix");
     TORCH_CHECK_VALUE(gate_up.size(1) % 2 == 0, "packed gate_up width must be even");
     const auto rows = gate_up.size(0), width = gate_up.size(1) / 2;
-    TORCH_CHECK_VALUE(valid_swiglu_width(width), "invalid fused SwiGLU+H32 width");
-    TORCH_CHECK_VALUE(std::isfinite(limit) && limit >= 0.0, "SwiGLU limit must be finite >= 0");
+    TORCH_CHECK_VALUE(valid_swiglu_width(width, interleaved), "invalid fused SwiGLU+H32 width");
+    TORCH_CHECK_VALUE(!std::isnan(limit), "SwiGLU limit must not be NaN");
     check(gate_up, gate_up.scalar_type(), device);
     check(codes, at::kChar, device, {rows, width});
     check(scales, at::kFloat, device, {rows});
@@ -56,8 +56,8 @@ void run_swiglu(const at::Tensor &gate_up, const at::Tensor &codes, const at::Te
     track(count, stream);
     const uint64_t workers = core_count(device.index());
     const bool bf16 = gate_up.scalar_type() == at::kBFloat16;
-    launch_swiglu(stream.stream(), uint32_t(workers), uint32_t(width), bf16, ptr(gate_up),
-                  ptr(codes), ptr(scales), ptr(count), float(limit), rows);
+    launch_swiglu(stream.stream(), uint32_t(workers), uint32_t(width), bf16, interleaved,
+                  ptr(gate_up), ptr(codes), ptr(scales), ptr(count), float(limit), rows);
 }
 
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
@@ -65,7 +65,7 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
           "interleaved, Tensor? count=None) -> ()",
           &run);
     m.def("swiglu_h32_quant(Tensor gate_up, Tensor(a!) codes, Tensor(b!) scales, float "
-          "limit, Tensor? count=None) -> ()",
+          "limit, Tensor? count=None, bool interleaved=True) -> ()",
           &run_swiglu);
 }
 } // namespace h32_quant

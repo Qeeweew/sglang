@@ -12,7 +12,8 @@ def pack_g32(codes, metadata):
         or metadata.device.type != "cpu"
         or codes.dtype != torch.uint8
         or metadata.dtype != torch.uint8
-        or depth % 256
+        or depth < 256
+        or depth % 64
         or width % 64
         or metadata.shape != (width, depth // 64 + 4)
     ):
