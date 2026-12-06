@@ -217,10 +217,11 @@ def adapt_accept(original_accept):
     @wraps(original_accept)
     def accept(self, *args, **kwargs):
         result = original_accept(self, *args, **kwargs)
-        if self._target_is_dsv41 and result.commit_lens.device.type == "npu":
+        commit_lens = getattr(result, "commit_lens", getattr(result, "accept_lens", None))
+        if self._target_is_dsv41 and commit_lens is not None and commit_lens.device.type == "npu":
             _target_state_commit(
                 self.model_runner.attn_backend,
-                result.commit_lens,
+                commit_lens,
                 folded=kwargs.get("folded_accept", False)
                 and getattr(self.verify_epilogue, "commits_target_state", False),
             )
