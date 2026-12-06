@@ -1639,8 +1639,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # Adaptive speculative
         self.adaptive_controller: Optional[AdaptiveController] = None
         self._adaptive_state_build_count: int = 0
-        self._pending_decode_steps: Deque[Tuple[int, int]] = deque()
+        self._pending_decode_steps: Deque[Tuple[int, int, int]] = deque()
+        self._decode_timing_epoch: int = 0
         self._last_decode_complete_ts: Optional[float] = None
+        self._last_decode_complete_epoch: Optional[int] = None
+        self._last_decode_complete_steps: Optional[int] = None
         self._last_post_verify_captures: int = 0
         if get_spec().speculative_adaptive and self._hosts_draft:
             policy = create_adaptive_spec_policy(
@@ -1755,7 +1758,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
     ):
         self._wait_for_fused_hicache_load(batch)
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+            self._decode_timing_epoch += 1
             self._last_decode_complete_ts = None
+            self._last_decode_complete_epoch = None
+            self._last_decode_complete_steps = None
+            if self.adaptive_controller is not None:
+                on_prefill_hook = getattr(self.adaptive_controller.params, "on_prefill", None)
+                if on_prefill_hook is not None:
+                    on_prefill_hook()
             if not (
                 batch.is_extend_in_batch and self.enable_dp_spec_prefill_coordination
             ):
@@ -1781,7 +1791,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             self.activate_step_by_batch(decode_bs)
             if self.adaptive_controller is not None and not batch.forward_mode.is_idle():
                 self._pending_decode_steps.append(
-                    (decode_bs, int(self.speculative_num_steps))
+                    (decode_bs, int(self.speculative_num_steps), self._decode_timing_epoch)
                 )
 
             if batch.spec_info is None:
@@ -2102,10 +2112,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if self.adaptive_controller is None:
             return
         if self._pending_decode_steps:
-            exec_bs, exec_steps = self._pending_decode_steps.popleft()
+            exec_bs, exec_steps, step_epoch = self._pending_decode_steps.popleft()
         else:
             exec_bs = int(batch_size or len(num_correct_drafts_per_req))
             exec_steps = int(self.speculative_num_steps)
+            step_epoch = self._decode_timing_epoch
         eff_bs = int(batch_size) if batch_size > 0 else exec_bs
 
         cur_pv_captures = (
@@ -2117,14 +2128,23 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self._last_post_verify_captures = cur_pv_captures
 
         now = time.perf_counter()
-        if self._last_decode_complete_ts is not None and not captured_this_step:
+        # Only attribute inter-completion wall-clock delta when no prefill epoch
+        # boundary, graph capture, or speculative step switch intervened, so
+        # overlap scheduling never leaks prefill TTFT or adjacent-step latency.
+        if (
+            self._last_decode_complete_ts is not None
+            and not captured_this_step
+            and step_epoch == self._last_decode_complete_epoch
+            and exec_steps == self._last_decode_complete_steps
+        ):
             step_ms = (now - self._last_decode_complete_ts) * 1000.0
-            # Filter out inter-request idle gaps so latency EMA tracks active steps.
-            if 0.05 <= step_ms <= 5000.0 and eff_bs > 0:
+            if 0.5 <= step_ms <= 2000.0 and eff_bs > 0:
                 self.adaptive_controller.observe_step_latency(
                     eff_bs, exec_steps, step_ms
                 )
         self._last_decode_complete_ts = now
+        self._last_decode_complete_epoch = step_epoch
+        self._last_decode_complete_steps = exec_steps
 
         if num_correct_drafts_per_req:
             self.adaptive_controller.on_verify_complete(
