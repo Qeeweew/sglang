@@ -2009,7 +2009,11 @@ class ModelConfig:
                 with open(quant_config_file) as f:
                     quant_config_dict = json.load(f)
                 quant_cfg = self._parse_modelopt_quant_config(quant_config_dict)
-        if quant_cfg is None and not self.is_draft_model:
+        if quant_cfg is None and not (
+            self.is_draft_model
+            and self.is_draft_quantization_explicit
+            and self.quantization is None
+        ):
             text_cfg = getattr(self.hf_config, "text_config", self.hf_config)
             if (
                 getattr(text_cfg, "quarot_g32_format", None)
@@ -2308,10 +2312,15 @@ class ModelConfig:
             # model; an embedded MTP draft may stay unquantized, so an explicit
             # nvfp4_online opt-in for the draft wins over checkpoint detection.
             # The online loader rejects already-packed weights at load time.
-            preserve_online_draft_quantization = (
-                self.is_draft_model
-                and self.quantization == "nvfp4_online"
-                and quant_method in ("modelopt_fp4", "modelopt_mixed")
+            preserve_online_draft_quantization = self.is_draft_model and (
+                (
+                    self.quantization == "nvfp4_online"
+                    and quant_method in ("modelopt_fp4", "modelopt_mixed")
+                )
+                or (
+                    self.quantization == "w8a16_g256"
+                    and quant_method == "quarot_g32"
+                )
             )
             # An explicit online-requantization request (e.g. quark_mxfp4 on top
             # of an NVFP4/mixed checkpoint) must not be overridden back to the
