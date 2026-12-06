@@ -33,8 +33,21 @@ def _env_dense_w8a16() -> bool:
     )
 
 
+def _env_mtp_w8a16() -> bool:
+    return os.environ.get("SGLANG_QUAROT_G32_MTP_W8A16", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _is_mtp_prefix(prefix: str) -> bool:
+    return prefix.startswith("mtp.") or ".mtp." in prefix
+
+
 class QuaRotG32Config(QuantizationConfig):
-    """QuaRot H32 + signed INT4 G32 W4A8 MoE config (optional online W8A16 G256 for dense)."""
+    """QuaRot H32 + signed INT4 G32 W4A8 MoE config with online W8A16 G256 for MTP/dense."""
 
     def __init__(
         self,
@@ -44,6 +57,7 @@ class QuaRotG32Config(QuantizationConfig):
         input_sign_folded: bool = False,
         mid_sign_folded: bool = True,
         dense_w8a16: Optional[bool] = None,
+        mtp_w8a16: Optional[bool] = None,
         ignored_layers: Optional[List[str]] = None,
         packed_modules_mapping: Optional[Dict[str, str]] = None,
     ) -> None:
@@ -61,6 +75,11 @@ class QuaRotG32Config(QuantizationConfig):
         self.input_sign_folded = bool(input_sign_folded)
         self.mid_sign_folded = bool(mid_sign_folded)
         self.dense_w8a16 = _env_dense_w8a16() if dense_w8a16 is None else bool(dense_w8a16)
+        self.mtp_w8a16 = (
+            (_env_mtp_w8a16() and is_npu())
+            if mtp_w8a16 is None
+            else bool(mtp_w8a16)
+        )
         self.ignored_layers = ignored_layers or []
         self.packed_modules_mapping = packed_modules_mapping or {}
         self._dense_w8a16_config = None
@@ -71,6 +90,19 @@ class QuaRotG32Config(QuantizationConfig):
                 ignored_layers=self.ignored_layers,
                 packed_modules_mapping=self.packed_modules_mapping,
             )
+        self._mtp_w8a16_config = None
+        if self.mtp_w8a16:
+            if self._dense_w8a16_config is not None:
+                self._mtp_w8a16_config = self._dense_w8a16_config
+            else:
+                from sglang.srt.layers.quantization.npu_w8a16_g256 import (
+                    NpuW8A16G256Config,
+                )
+
+                self._mtp_w8a16_config = NpuW8A16G256Config(
+                    ignored_layers=self.ignored_layers,
+                    packed_modules_mapping=self.packed_modules_mapping,
+                )
 
     @classmethod
     def get_name(cls) -> str:
@@ -115,6 +147,9 @@ class QuaRotG32Config(QuantizationConfig):
         dense_w8a16 = config.get("dense_w8a16", None)
         if dense_w8a16 is None and text_cfg is not None:
             dense_w8a16 = getattr(text_cfg, "quarot_g32_dense_w8a16", None)
+        mtp_w8a16 = config.get("mtp_w8a16", None)
+        if mtp_w8a16 is None and text_cfg is not None:
+            mtp_w8a16 = getattr(text_cfg, "quarot_g32_mtp_w8a16", None)
 
         ignored_layers = cls.get_from_keys_or(
             config, ["ignored_layers", "modules_to_not_convert"], None
@@ -128,6 +163,7 @@ class QuaRotG32Config(QuantizationConfig):
             input_sign_folded=input_sign_folded,
             mid_sign_folded=mid_sign_folded,
             dense_w8a16=dense_w8a16,
+            mtp_w8a16=mtp_w8a16,
             ignored_layers=ignored_layers,
             packed_modules_mapping=packed_modules_mapping,
         )
@@ -146,21 +182,24 @@ class QuaRotG32Config(QuantizationConfig):
             return None
 
         if isinstance(layer, LinearBase):
+            if _is_mtp_prefix(prefix):
+                if self._mtp_w8a16_config is not None:
+                    return self._mtp_w8a16_config.get_quant_method(layer, prefix)
+                return UnquantizedLinearMethod()
             if self._dense_w8a16_config is not None:
                 return self._dense_w8a16_config.get_quant_method(layer, prefix)
             return UnquantizedLinearMethod()
 
         if isinstance(layer, FusedMoE):
-            # MTP draft layers keep original BF16 experts untouched.
-            if (
-                prefix.startswith("mtp.")
-                or ".mtp." in prefix
-                or is_layer_skipped(
-                    prefix,
-                    self.ignored_layers,
-                    fused_mapping=self.packed_modules_mapping,
-                )
+            if is_layer_skipped(
+                prefix,
+                self.ignored_layers,
+                fused_mapping=self.packed_modules_mapping,
             ):
+                return UnquantizedFusedMoEMethod(layer.use_flashinfer_trtllm_moe)
+            if _is_mtp_prefix(prefix):
+                if self._mtp_w8a16_config is not None:
+                    return self._mtp_w8a16_config.get_quant_method(layer, prefix)
                 return UnquantizedFusedMoEMethod(layer.use_flashinfer_trtllm_moe)
             if is_npu():
                 from sglang.srt.hardware_backend.npu.quantization.quarot_g32.moe import (

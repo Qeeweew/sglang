@@ -3,6 +3,7 @@
 from .ops import (
     W8A16DenseOp,
     W8A16GroupedGemmOp,
+    align_w8a16_k,
     build_grouped_metadata,
     quantize_and_repack_2d,
     quantize_and_repack_3d,
@@ -13,6 +14,7 @@ from .ops import (
 __all__ = [
     "W8A16DenseOp",
     "W8A16GroupedGemmOp",
+    "align_w8a16_k",
     "build_grouped_metadata",
     "quantize_and_repack_2d",
     "quantize_and_repack_3d",
