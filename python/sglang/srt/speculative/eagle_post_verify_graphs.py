@@ -130,6 +130,10 @@ class EaglePostVerifyGraphs:
         would, so the eager verify takes the same fused chain; None when off."""
         return self._graphs.draw_sim_len_on(max_tree_depth, device)
 
+    @property
+    def capture_count(self) -> int:
+        return self._graphs.capture_count
+
     def join(self) -> None:
         """Order the current stream after the last side-stream mamba state commit; the
         worker calls it once the draft extend is enqueued."""
@@ -372,6 +376,7 @@ class _PostVerifyGraphs:
         self._sim_host: list[torch.Tensor] = []
         self._sim_done: list[Optional[torch.cuda.Event]] = []
         self._sim_turn = 0
+        self.capture_count = 0
 
     def run(
         self, *, key: tuple, inputs: dict, make_slot: Callable, sim_max_len: int
@@ -525,6 +530,7 @@ class _PostVerifyGraphs:
                     self._commit(slot, slot.outputs)
             curr_stream.wait_stream(self._capture_stream)
             slot.graph, slot.commit_graph = graph, None
+            self.capture_count += 1
             logger.info(
                 "Captured the EAGLE post-verify NPU graph for batch size %d",
                 slot.num_requests,
@@ -558,6 +564,7 @@ class _PostVerifyGraphs:
             self._commit(slot, slot.outputs)
         torch.cuda.current_stream().wait_stream(self._side_stream)
         slot.graph, slot.commit_graph = graph, commit_graph
+        self.capture_count += 1
         logger.info(
             "Captured the EAGLE post-verify graphs for batch size %d",
             slot.num_requests,
