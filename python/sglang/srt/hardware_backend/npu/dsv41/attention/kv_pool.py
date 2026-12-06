@@ -312,8 +312,13 @@ class RequestStateCleanup:
             allocator._size_swa = self.available_size() * allocator.swa_ring_cost_tokens
 
     def free(self, req):
-        if self._dsv41_allocator is not None:
-            self._dsv41_allocator.free(req=req, req_to_token_pool=self)
+        alloc = self._dsv41_allocator
+        if alloc is not None and hasattr(alloc, "get_kvcache"):
+            idx = req if isinstance(req, int) else getattr(getattr(req, "kv", None), "req_pool_idx", None)
+            if idx is not None:
+                kvcache = alloc.get_kvcache()
+                if hasattr(kvcache, "clear_request_scoped_state"):
+                    kvcache.clear_request_scoped_state(int(idx))
         super().free(req)
 
 
