@@ -1,7 +1,8 @@
+from collections import deque
 import contextlib
 import logging
 import time
-from typing import Callable, List, Optional
+from typing import Callable, Deque, List, Optional, Tuple
 
 import torch
 
@@ -37,6 +38,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
     check_cuda_graph_backend,
+    with_phase,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -65,7 +67,10 @@ from sglang.srt.speculative.adaptive_runtime_state import (
     AdaptiveController,
     SpecRuntimeState,
 )
-from sglang.srt.speculative.adaptive_spec_params import AdaptiveSpeculativeParams
+from sglang.srt.speculative.adaptive_spec_params import (
+    AdaptiveSpeculativeParams,
+    create_adaptive_spec_policy,
+)
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
@@ -1633,14 +1638,18 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
         # Adaptive speculative
         self.adaptive_controller: Optional[AdaptiveController] = None
+        self._adaptive_state_build_count: int = 0
+        self._pending_decode_steps: Deque[Tuple[int, int]] = deque()
+        self._last_decode_complete_ts: Optional[float] = None
+        self._last_post_verify_captures: int = 0
         if get_spec().speculative_adaptive and self._hosts_draft:
-            self.adaptive_controller = AdaptiveController(
-                self,
-                AdaptiveSpeculativeParams(
-                    initial_steps=self.speculative_num_steps,
-                    cfg_path=get_spec().speculative_adaptive_config,
-                ),
+            policy = create_adaptive_spec_policy(
+                initial_steps=self.speculative_num_steps,
+                cfg_path=get_spec().speculative_adaptive_config,
+                policy_name=getattr(get_spec(), "speculative_adaptive_policy", None),
+                model_config=self.target_worker.model_config,
             )
+            self.adaptive_controller = AdaptiveController(self, policy)
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
@@ -1724,12 +1733,18 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     cuda_graph_runner_for_draft_extend=self._draft_worker.cuda_graph_runner_for_draft_extend,
                 )
             )
-            self.adaptive_controller.init_states(
-                cuda_graph_bs=(
-                    None
-                    if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+            decode_graph_bs = (
+                None
+                if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+                else (
+                    list(get_exec().graph.cuda_graph_config.decode.bs)
+                    if get_exec().graph.cuda_graph_config is not None
+                    and get_exec().graph.cuda_graph_config.decode.bs
                     else get_exec().graph.cuda_graph_bs_decode
-                ),
+                )
+            )
+            self.adaptive_controller.init_states(
+                cuda_graph_bs=decode_graph_bs,
             )
 
     def forward_batch_generation(
@@ -1740,6 +1755,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
     ):
         self._wait_for_fused_hicache_load(batch)
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+            self._last_decode_complete_ts = None
             if not (
                 batch.is_extend_in_batch and self.enable_dp_spec_prefill_coordination
             ):
@@ -1761,7 +1777,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
                         batch, plan, on_publish, pp_proxy_tensors
                     )
         else:
-            self.activate_step_by_batch(batch.seq_lens.shape[0])
+            decode_bs = int(batch.seq_lens.shape[0])
+            self.activate_step_by_batch(decode_bs)
+            if self.adaptive_controller is not None and not batch.forward_mode.is_idle():
+                self._pending_decode_steps.append(
+                    (decode_bs, int(self.speculative_num_steps))
+                )
 
             if batch.spec_info is None:
                 capture_mode = (
@@ -2078,9 +2099,38 @@ class EAGLEWorkerV2(BaseSpecWorker):
     def on_verify_complete_cpu(
         self, num_correct_drafts_per_req: list[int], batch_size: int = 0
     ) -> None:
-        if self.adaptive_controller is not None:
+        if self.adaptive_controller is None:
+            return
+        if self._pending_decode_steps:
+            exec_bs, exec_steps = self._pending_decode_steps.popleft()
+        else:
+            exec_bs = int(batch_size or len(num_correct_drafts_per_req))
+            exec_steps = int(self.speculative_num_steps)
+        eff_bs = int(batch_size) if batch_size > 0 else exec_bs
+
+        cur_pv_captures = (
+            self._post_verify_graphs.capture_count
+            if self._post_verify_graphs is not None
+            else 0
+        )
+        captured_this_step = cur_pv_captures != self._last_post_verify_captures
+        self._last_post_verify_captures = cur_pv_captures
+
+        now = time.perf_counter()
+        if self._last_decode_complete_ts is not None and not captured_this_step:
+            step_ms = (now - self._last_decode_complete_ts) * 1000.0
+            # Filter out inter-request idle gaps so latency EMA tracks active steps.
+            if 0.05 <= step_ms <= 5000.0 and eff_bs > 0:
+                self.adaptive_controller.observe_step_latency(
+                    eff_bs, exec_steps, step_ms
+                )
+        self._last_decode_complete_ts = now
+
+        if num_correct_drafts_per_req:
             self.adaptive_controller.on_verify_complete(
-                num_correct_drafts_per_req, batch_size=batch_size
+                num_correct_drafts_per_req,
+                batch_size=eff_bs,
+                executed_steps=exec_steps,
             )
 
     def activate_step_by_batch(self, batch_size: int) -> None:
@@ -2096,6 +2146,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         cuda_graph_bs=None,
     ) -> SpecRuntimeState:
         """Build a SpecRuntimeState for the given step configuration."""
+        self._adaptive_state_build_count += 1
         tic = time.perf_counter()
         before_mem = get_available_gpu_memory(self.device, self.gpu_id)
 
@@ -2135,12 +2186,17 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     self.device, self.gpu_id
                 )
                 target_graph_tic = time.perf_counter()
-                target_graph_runner = TargetGraphRunnerCls(
-                    target_model_runner,
-                    attn_backend=target_attn_backend,
-                    speculative_num_steps=speculative_num_steps,
-                    speculative_num_draft_tokens=speculative_num_draft_tokens,
-                )
+                prev_target_attn = target_model_runner.attn_backend
+                target_model_runner.attn_backend = target_attn_backend
+                try:
+                    target_graph_runner = TargetGraphRunnerCls(
+                        target_model_runner,
+                        attn_backend=target_attn_backend,
+                        speculative_num_steps=speculative_num_steps,
+                        speculative_num_draft_tokens=speculative_num_draft_tokens,
+                    )
+                finally:
+                    target_model_runner.attn_backend = prev_target_attn
                 target_graph_after_mem = get_available_gpu_memory(
                     self.device, self.gpu_id
                 )
@@ -2247,6 +2303,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             get_spec().speculative_num_draft_tokens,
             get_exec().graph.cuda_graph_bs_decode,
             get_exec().graph.disable_cuda_graph,
+            get_exec().graph.cuda_graph_config,
         )
 
         self.speculative_num_steps = speculative_num_steps
@@ -2260,13 +2317,28 @@ class EAGLEWorkerV2(BaseSpecWorker):
         )
         if cuda_graph_bs is not None:
             # BS-aware adaptive spec may prune cuda_graph_bs to an empty list
-            # for steps that no BS range uses (e.g. step=1). Disable graph
-            # capture for those steps; restore in finally so subsequent steps
-            # are not affected.
+            # for steps that no BS range uses (e.g. step=1). Override both
+            # cuda_graph_bs_decode and cuda_graph_config.decode so capture
+            # runners and check_cuda_graph_backend observe the pruned BS list.
+            old_graph_cfg = backup[14]
+            graph_cfg_override = {}
+            if old_graph_cfg is not None:
+                if cuda_graph_bs:
+                    graph_cfg_override["cuda_graph_config"] = with_phase(
+                        old_graph_cfg, Phase.DECODE, bs=list(cuda_graph_bs)
+                    )
+                else:
+                    graph_cfg_override["cuda_graph_config"] = with_phase(
+                        old_graph_cfg,
+                        Phase.DECODE,
+                        bs=[],
+                        backend=Backend.DISABLED,
+                    )
             get_context().override(
                 "adaptive_spec.capture_override",
-                cuda_graph_bs_decode=cuda_graph_bs,
+                cuda_graph_bs_decode=list(cuda_graph_bs),
                 **({"disable_cuda_graph": True} if not cuda_graph_bs else {}),
+                **graph_cfg_override,
             )
         dw._rebuild_topk1_chain_buffers()
 
@@ -2291,6 +2363,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 speculative_num_draft_tokens=backup[11],
                 cuda_graph_bs_decode=backup[12],
                 disable_cuda_graph=backup[13],
+                cuda_graph_config=backup[14],
             )
             dw._rebuild_topk1_chain_buffers()
 

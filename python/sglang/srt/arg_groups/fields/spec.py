@@ -278,6 +278,10 @@ class Spec(msgspec.Struct):
         Optional[str],
         "Path to a JSON config file for adaptive speculative decoding tuning knobs.",
     ] = None
+    speculative_adaptive_policy: A[
+        Optional[Literal["default", "hetero_moe"]],
+        "Adaptive speculative decoding policy ('default' heuristic or 'hetero_moe' cost-aware controller; falls back to SGLANG_ADAPTIVE_SPEC_POLICY env).",
+    ] = None
     spec_trace_dir: A[
         Optional[str], "Directory to write decoupled speculative decoding trace files."
     ] = None

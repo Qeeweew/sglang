@@ -1211,6 +1211,15 @@ def commit_mamba_states_after_verify(
 
     attn_backend = model_runner.attn_backend
     if hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
+        if _commit_ascend_gdn_adaptive_verify(
+            attn_backend=attn_backend,
+            last_correct_step_indices=last_correct_step_indices,
+            mamba_track_indices=batch.mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            draft_token_num=draft_token_num,
+            state_slots=state_slots,
+        ):
+            return
         attn_backend.update_mamba_state_after_mtp_verify(
             last_correct_step_indices=last_correct_step_indices,
             mamba_track_indices=batch.mamba_track_indices,
@@ -1219,6 +1228,131 @@ def commit_mamba_states_after_verify(
             req_pool_indices=batch.req_pool_indices[:bs],
             state_slots=state_slots,
         )
+
+
+def _commit_ascend_gdn_adaptive_verify(
+    *,
+    attn_backend,
+    last_correct_step_indices: torch.Tensor,
+    mamba_track_indices: Optional[torch.Tensor],
+    mamba_steps_to_track: Optional[torch.Tensor],
+    draft_token_num: int,
+    state_slots: Optional[ForwardStateSlots],
+) -> bool:
+    """Adaptive-width GDN state commit for AscendHybridLinearAttnBackend.
+
+    When adaptive speculation runs at ``draft_token_num < max_draft_tokens``:
+      1. ``qwen4_gdn_recurrent`` writes intermediate SSM snapshots packed with
+         request stride ``draft_token_num`` (not ``max_draft_tokens``), so we
+         re-view ``intermediate_ssm`` per layer to ``[L, bs, draft_token_num, ...]``.
+      2. ``qwen4_gdn_causal_conv1d`` shifted the extended conv window (allocated
+         for ``max_draft_tokens``) by only ``draft_token_num`` rows, so accepted
+         step ``st`` lives at column ``st + (max_draft_tokens - draft_token_num)``.
+         Shifting non-negative step indices by ``delta`` aligns rollback with
+         the exact accepted token while keeping ``w_state = w_ext - (max_W - 1)``.
+    """
+    if type(attn_backend).__name__ != "AscendHybridLinearAttnBackend":
+        return False
+    linear_backend = getattr(attn_backend, "linear_attn_backend", None)
+    state_pool = getattr(linear_backend, "state_pool", None)
+    if state_pool is None:
+        return False
+    mamba_caches = state_pool.get_speculative_mamba2_params_all_layers()
+    intermediate_state_cache = getattr(mamba_caches, "intermediate_ssm", None)
+    if intermediate_state_cache is None or intermediate_state_cache.ndim < 3:
+        return False
+    max_draft_tokens = int(intermediate_state_cache.shape[2])
+    actual_w = int(draft_token_num)
+    if actual_w <= 0 or actual_w >= max_draft_tokens:
+        return False
+
+    from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+        gdn_conv_state_rollback as conv_state_rollback,
+        gdn_copy_slots as copy_state_slots,
+        gdn_move_intermediate_cache as move_intermediate_cache,
+    )
+
+    request_number = int(last_correct_step_indices.shape[0])
+    if state_slots is None:
+        state_slots = attn_backend.forward_state_slots(
+            request_number, mamba_track_indices
+        )
+    state_indices_tensor = state_slots.working[:request_number]
+    if mamba_track_indices is not None:
+        assert state_slots.track is not None
+        mamba_track_indices = state_slots.track[:request_number]
+
+    conv_states = mamba_caches.conv[0]
+    ssm_states = mamba_caches.temporal
+
+    num_layers = int(intermediate_state_cache.shape[0])
+    trailing = intermediate_state_cache.shape[3:]
+    inter_view = intermediate_state_cache.reshape(num_layers, -1, *trailing)[
+        :, : request_number * actual_w
+    ].reshape(num_layers, request_number, actual_w, *trailing)
+
+    move_intermediate_cache(
+        ssm_states,
+        inter_view,
+        state_indices_tensor,
+        None,
+        last_correct_step_indices,
+    )
+
+    delta = max_draft_tokens - actual_w
+    shifted_last_steps = torch.where(
+        last_correct_step_indices >= 0,
+        last_correct_step_indices + delta,
+        last_correct_step_indices,
+    )
+    shifted_track_steps = None
+
+    if mamba_track_indices is not None:
+        assert mamba_steps_to_track is not None
+        move_intermediate_cache(
+            ssm_states,
+            inter_view,
+            mamba_track_indices,
+            None,
+            mamba_steps_to_track,
+        )
+        copy_state_slots(
+            conv_states,
+            mamba_track_indices,
+            state_indices_tensor,
+            mamba_steps_to_track,
+        )
+        shifted_track_steps = torch.where(
+            mamba_steps_to_track >= 0,
+            mamba_steps_to_track + delta,
+            mamba_steps_to_track,
+        )
+
+    if state_indices_tensor.numel() > 0:
+        conv_state_rollback(
+            conv_states,
+            state_indices_tensor,
+            shifted_last_steps,
+            max_draft_tokens,
+        )
+
+    if mamba_track_indices is not None and mamba_track_indices.numel() > 0:
+        assert shifted_track_steps is not None
+        conv_state_rollback(
+            conv_states,
+            mamba_track_indices,
+            shifted_track_steps,
+            max_draft_tokens,
+        )
+
+    attn_backend._update_ple_state_after_mtp_verify(
+        state_indices_tensor,
+        last_correct_step_indices,
+        mamba_track_indices,
+        mamba_steps_to_track,
+        None,
+    )
+    return True
 
 
 def relayed_commit_state_slots(

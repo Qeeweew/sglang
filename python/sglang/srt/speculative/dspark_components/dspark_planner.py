@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional, Union
+import math
+import os
+from typing import Optional, Sequence, Union
 
 import msgspec
 import torch
@@ -35,6 +37,16 @@ from sglang.srt.speculative.dspark_components.dspark_sps import (
 )
 from sglang.srt.speculative.dspark_components.dspark_sts import (
     load_sts_calibration_from_path,
+)
+from sglang.srt.speculative.hetero_adaptive_policy import (
+    HeteroMoEAdaptivePolicy,
+    HeteroMoELatencyModel,
+    estimate_active_experts,
+    extract_moe_params_from_model_config,
+)
+from sglang.srt.speculative.hetero_moe_telemetry import (
+    HeteroMoETelemetry,
+    get_hetero_moe_telemetry,
 )
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
@@ -143,6 +155,10 @@ class DSparkVerifyPlanner:
 
         self._ragged_verify_mode = read_ragged_verify_mode()
         self._schedule_cfg = DSparkScheduleConfig(gamma=self.gamma)
+        self._hetero_cost_model = HeteroMoEDSparkCostModel(
+            gamma=self.gamma,
+            model_config=getattr(self.model_runner, "model_config", None),
+        )
         self._budget_planner: Optional[HostConfidenceBudgetPlanner] = None
         self._dynamic_graph_tier = False
         self._dp_tier_gather_enabled = False
@@ -173,6 +189,7 @@ class DSparkVerifyPlanner:
                 cfg=self._schedule_cfg,
                 model_runner=self.model_runner,
                 relay_lag_steps=relay_lag_steps,
+                hetero_cost_model=self._hetero_cost_model,
             )
             self._dynamic_graph_tier = not is_dp_attention_enabled()
             self._dp_tier_gather_enabled = (
@@ -227,10 +244,33 @@ class DSparkVerifyPlanner:
         return self._ragged_verify_mode is RaggedVerifyMode.COMPACT
 
     @property
+    def hetero_cost_model(self) -> "HeteroMoEDSparkCostModel":
+        return self._hetero_cost_model
+
+    def observe_verify_complete(
+        self,
+        num_correct_drafts_per_req: Sequence[int],
+        *,
+        batch_size: int,
+        total_verify_tokens: int,
+        step_ms: Optional[float] = None,
+    ) -> None:
+        self._hetero_cost_model.observe_step(
+            batch_size=batch_size,
+            total_verify_tokens=total_verify_tokens,
+            step_ms=step_ms,
+            num_correct_drafts_per_req=num_correct_drafts_per_req,
+        )
+
+    @property
     def is_verify_all(self) -> bool:
         # A pinned budget (the SPS profiler's --fracs cells) is scheduled even
         # without a cost table; the scheduler refuses to pin one under an
         # SGLANG_SIMULATE_ACC_LEN that can run past the trimmed lengths.
+        # Under CPU-offloaded heterogeneous MoE, the active-expert fan-out cost
+        # curve is strongly non-flat even without an offline SPS table.
+        if self._hetero_cost_model.is_active():
+            return False
         return self._is_verify_all and (
             self._budget_planner is None
             or self._budget_planner.forced_budget_frac is None
@@ -945,11 +985,225 @@ class VerifyBudgetDecision(msgspec.Struct):
     predicted_theta: Optional[float] = None
 
 
+def _dspark_hetero_env_enabled() -> bool:
+    raw = os.environ.get("SGLANG_DSPARK_HETERO_ADAPTIVE", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _default_dspark_candidate_steps(gamma: int) -> list[int]:
+    env_raw = os.environ.get("SGLANG_DSPARK_HETERO_CANDIDATE_STEPS", "").strip()
+    if env_raw:
+        steps = sorted(
+            {
+                max(0, min(gamma, int(tok.strip())))
+                for tok in env_raw.split(",")
+                if tok.strip()
+            }
+        )
+        if steps:
+            return steps
+    base = [0, 1, 3, gamma]
+    return sorted({s for s in base if 0 <= s <= gamma})
+
+
+class HeteroMoEDSparkCostModel:
+    """Heterogeneous CPU+NPU MoE cost model & step advisor for DSpark.
+
+    When CPU offload is disabled (pure-NPU 8-card DSpark) and
+    ``SGLANG_DSPARK_HETERO_ADAPTIVE`` is unset, ``is_active()`` is ``False``
+    and DSpark executes its original pure-NPU scheduling & static Graph path
+    byte-for-byte.
+
+    When CPU offload is active (via ``HeteroMoETelemetry`` or env), augments
+    DSpark's verify-budget pricing with the active-expert fan-out latency model
+    refined online by measured ``(batch_size, total_verify_tokens) -> step_ms``,
+    and tracks tier-aligned adaptive step recommendations (e.g. ``s in {0,1,3,5}``
+    -> ``verify_len in {1,2,4,6}``) compatible with captured NPU Graph tiers.
+    """
+
+    def __init__(
+        self,
+        *,
+        gamma: int,
+        model_config=None,
+        telemetry: Optional[HeteroMoETelemetry] = None,
+        candidate_steps: Optional[list[int]] = None,
+        latency_model: Optional[HeteroMoELatencyModel] = None,
+        force_active: Optional[bool] = None,
+    ) -> None:
+        self.gamma = max(1, int(gamma))
+        self._telemetry = (
+            telemetry if telemetry is not None else get_hetero_moe_telemetry()
+        )
+        self._force_active = force_active
+        num_experts, top_k = extract_moe_params_from_model_config(
+            model_config, default_num_experts=384, default_top_k=6
+        )
+        self.latency_model = (
+            latency_model
+            if latency_model is not None
+            else HeteroMoELatencyModel(
+                num_experts=num_experts,
+                top_k=top_k,
+                gamma_skew=0.56,
+                t_base_0_ms=14.0,
+                t_tok_ms=0.60,
+                t_draft_0_ms=2.2,
+                t_draft_b_ms=0.10,
+                draft_is_parallel=True,
+                c_cpu_ms=2.6,
+                beta=1.05,
+            )
+        )
+        cands = (
+            sorted({max(0, min(self.gamma, int(s))) for s in candidate_steps})
+            if candidate_steps
+            else _default_dspark_candidate_steps(self.gamma)
+        )
+        self.policy = HeteroMoEAdaptivePolicy(
+            initial_steps=cands[-1],
+            cfg_dict={
+                "policy": "hetero_moe",
+                "num_experts": self.latency_model.num_experts,
+                "top_k": self.latency_model.top_k,
+                "gamma_skew": self.latency_model.gamma_skew,
+                "t_base_0_ms": self.latency_model.t_base_0_ms,
+                "t_tok_ms": self.latency_model.t_tok_ms,
+                "t_draft_0_ms": self.latency_model.t_draft_0_ms,
+                "t_draft_b_ms": self.latency_model.t_draft_b_ms,
+                "draft_is_parallel": True,
+                "c_cpu_ms": self.latency_model.c_cpu_ms,
+                "beta": self.latency_model.beta,
+                "1": {"candidate_steps": cands},
+            },
+            telemetry=self._telemetry,
+            draft_is_parallel=True,
+        )
+        # Share the exact same online-refined latency model instance.
+        self.policy.latency_model = self.latency_model
+        for slot in self.policy._slots.values():
+            slot.latency_model = self.latency_model
+
+        self._token_buckets: dict[tuple[int, int], tuple[float, float, int]] = {}
+
+    def is_active(self) -> bool:
+        if self._force_active is not None:
+            return bool(self._force_active)
+        if _dspark_hetero_env_enabled():
+            return True
+        return self._telemetry.snapshot().offload_enabled
+
+    def observe_step(
+        self,
+        *,
+        batch_size: int,
+        total_verify_tokens: int,
+        step_ms: Optional[float],
+        num_correct_drafts_per_req: Sequence[int],
+    ) -> None:
+        bs = max(1, int(batch_size or len(num_correct_drafts_per_req) or 1))
+        m = max(bs, int(total_verify_tokens))
+        exec_steps = max(0, min(self.gamma, round(m / bs) - 1))
+        snap = self._telemetry.snapshot()
+
+        if step_ms is not None and math.isfinite(step_ms) and step_ms > 0.0:
+            self.latency_model.observe_step_latency(bs, exec_steps, step_ms, snap)
+            offload_ms = self.latency_model.predict_offload_ms_for_tokens(m, snap)
+            key = (bs, m)
+            prev = self._token_buckets.get(key)
+            lam = self.latency_model.lat_ema_alpha
+            if prev is None:
+                self._token_buckets[key] = (float(step_ms), offload_ms, 1)
+            else:
+                self._token_buckets[key] = (
+                    (1.0 - lam) * prev[0] + lam * float(step_ms),
+                    (1.0 - lam) * prev[1] + lam * offload_ms,
+                    prev[2] + 1,
+                )
+            self.policy.observe_step_latency(bs, exec_steps, float(step_ms))
+
+        if num_correct_drafts_per_req:
+            self.policy.on_verify_complete_with_steps(
+                list(num_correct_drafts_per_req),
+                batch_size=bs,
+                executed_steps=exec_steps,
+            )
+
+    def recommended_max_verify_len(
+        self,
+        batch_size: int,
+        *,
+        min_verify_len: int = 1,
+        max_verify_len: Optional[int] = None,
+    ) -> int:
+        upper = self.gamma + 1 if max_verify_len is None else int(max_verify_len)
+        if not self.is_active():
+            return upper
+        rec_steps = self.policy.get_steps_for_batch(max(1, int(batch_size)))
+        rec_len = rec_steps + 1
+        return max(int(min_verify_len), min(upper, rec_len))
+
+    def step_time_seconds_tensor(
+        self,
+        *,
+        num_requests: int,
+        num_budgets: int,
+        sps_table: Union[SpsCostTable, SpsAdditiveCostTable],
+    ) -> torch.Tensor:
+        snap = self._telemetry.snapshot()
+        bs = max(1, int(num_requests))
+        budgets = torch.arange(int(num_budgets), dtype=torch.int64)
+        total_tokens = bs + budgets
+
+        if isinstance(sps_table, SpsAdditiveCostTable):
+            base_sec = _additive_step_time_tensor(
+                table=sps_table,
+                num_requests=bs,
+                num_budgets=int(num_budgets),
+            )
+            has_profiled_base = True
+        elif not is_uninitialized_sps_table(sps_table):
+            sps = _lookup_sps_tensor(sps_table=sps_table, batch_tokens=total_tokens)
+            base_sec = 1.0 / sps.clamp(min=1e-6)
+            has_profiled_base = True
+        else:
+            has_profiled_base = False
+            base_sec = torch.empty(int(num_budgets), dtype=torch.float64)
+
+        out = torch.empty(int(num_budgets), dtype=torch.float64)
+        scale = self.latency_model._global_scale
+        prior_w = self.latency_model.lat_prior_weight
+
+        for b_idx in range(int(num_budgets)):
+            m = bs + b_idx
+            offload_ms = self.latency_model.predict_offload_ms_for_tokens(m, snap)
+            if has_profiled_base:
+                prior_ms = float(base_sec[b_idx]) * 1000.0 + offload_ms
+            else:
+                draft_ms = self.latency_model.predict_draft_ms(
+                    bs, 1 if b_idx > 0 else 0
+                )
+                npu_base_ms = self.latency_model.predict_base_ms(bs, m)
+                prior_ms = (draft_ms + npu_base_ms + offload_ms) * scale
+
+            bucket = self._token_buckets.get((bs, m))
+            if bucket is not None and bucket[2] > 0:
+                ema_ms, ema_offload_ms, count = bucket
+                adj_obs_ms = max(0.1, ema_ms + (offload_ms - ema_offload_ms))
+                w_obs = float(count) / (float(count) + prior_w)
+                pred_ms = max(0.1, (1.0 - w_obs) * prior_ms + w_obs * adj_obs_ms)
+            else:
+                pred_ms = max(0.1, prior_ms)
+            out[b_idx] = pred_ms / 1000.0
+        return out
+
+
 def compute_verify_token_budget(
     *,
     history_survival_probs: torch.Tensor,
     sps_table: Union[SpsCostTable, SpsAdditiveCostTable],
     cfg: DSparkScheduleConfig,
+    hetero_cost_model: Optional[HeteroMoEDSparkCostModel] = None,
 ) -> VerifyBudgetDecision:
     num_requests = history_survival_probs.shape[0]
     max_len = cfg.resolved_max_verify_len()
@@ -962,7 +1216,16 @@ def compute_verify_token_budget(
     tau_star = num_requests + torch.cat(
         [torch.zeros(1, dtype=torch.float64), prefix_sum]
     )
-    if isinstance(sps_table, SpsAdditiveCostTable):
+    if hetero_cost_model is not None and hetero_cost_model.is_active():
+        step_time = hetero_cost_model.step_time_seconds_tensor(
+            num_requests=int(num_requests),
+            num_budgets=int(tau_star.numel()),
+            sps_table=sps_table,
+        )
+        theta = tau_star / step_time
+        idx = int(torch.argmax(theta))
+        predicted_step_seconds = float(step_time[idx])
+    elif isinstance(sps_table, SpsAdditiveCostTable):
         step_time = _additive_step_time_tensor(
             table=sps_table,
             num_requests=int(num_requests),
@@ -1022,11 +1285,13 @@ class HostConfidenceBudgetPlanner:
         cfg: DSparkScheduleConfig,
         model_runner,
         relay_lag_steps: int = 1,
+        hetero_cost_model: Optional[HeteroMoEDSparkCostModel] = None,
     ) -> None:
         cfg.validate()
         self.sps_table = sps_table
         self.cfg = cfg
         self._model_runner = model_runner
+        self._hetero_cost_model = hetero_cost_model
         self.forced_budget_frac: Optional[float] = None
         self.last_decision: Optional[VerifyBudgetDecision] = None
         self.lag_steps = max(
@@ -1065,6 +1330,7 @@ class HostConfidenceBudgetPlanner:
             history_survival_probs=survival,
             sps_table=self.sps_table,
             cfg=self.cfg,
+            hetero_cost_model=self._hetero_cost_model,
         )
         self.last_decision = decision
         return decision.budget

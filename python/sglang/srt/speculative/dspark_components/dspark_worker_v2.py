@@ -3,9 +3,11 @@ from sglang.srt.hardware_backend.npu.dsv41.dspark import worker as _dsv41_dspark
 
 from sglang.srt.hardware_backend.npu.dsv41.prefill import replay as _dsv41_prefill
 
+from collections import deque
 import logging
+import time
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Callable, Deque, Optional, Protocol, Tuple, runtime_checkable
 
 import torch
 
@@ -401,6 +403,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             tp_sync=self._tp_sync,
             online_confidence=self._acceptance_estimator is not None,
         )
+        self._pending_decode_verify: Deque[Tuple[int, int]] = deque()
+        self._last_decode_complete_ts: Optional[float] = None
         if (
             get_parallel().attn_dp_enabled
             and not self._draft_is_moe
@@ -856,11 +860,43 @@ class DSparkWorkerV2(BaseSpecWorker):
                     return self._forward_dp_spec_prefill_coordination(
                         batch, plan, on_publish, pp_proxy_tensors
                     )
+            self._last_decode_complete_ts = None
             self._verify_planner.note_non_decode_step()
             self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
         return self._forward_decode(batch, on_publish)
+
+    def on_verify_complete_cpu(
+        self, num_correct_drafts_per_req: list[int], batch_size: int = 0
+    ) -> None:
+        """Observe CPU-side verify acceptance and steady-state step latency."""
+        if not self._hosts_draft:
+            return
+        if self._pending_decode_verify:
+            exec_bs, total_verify_tokens = self._pending_decode_verify.popleft()
+        else:
+            exec_bs = int(batch_size or len(num_correct_drafts_per_req))
+            total_verify_tokens = max(
+                exec_bs, exec_bs * int(self.verify_num_draft_tokens)
+            )
+        eff_bs = int(batch_size) if batch_size > 0 else exec_bs
+
+        now = time.perf_counter()
+        step_ms: Optional[float] = None
+        if self._last_decode_complete_ts is not None:
+            dt_ms = (now - self._last_decode_complete_ts) * 1000.0
+            if 0.05 <= dt_ms <= 5000.0:
+                step_ms = dt_ms
+        self._last_decode_complete_ts = now
+
+        if eff_bs > 0 and (num_correct_drafts_per_req or step_ms is not None):
+            self._verify_planner.observe_verify_complete(
+                num_correct_drafts_per_req,
+                batch_size=eff_bs,
+                total_verify_tokens=total_verify_tokens,
+                step_ms=step_ms,
+            )
 
     def _forward_dp_spec_prefill_coordination(
         self, batch, plan, on_publish, pp_proxy_tensors
@@ -1187,6 +1223,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
         )
         run_compact = self._verify_planner.should_run_compact(layout=layout)
+        if not batch.forward_mode.is_idle():
+            planned_tokens = (
+                int(getattr(layout, "total_verify_tokens", 0) or 0)
+                if run_compact and layout is not None
+                else 0
+            )
+            if planned_tokens <= 0:
+                tier_hint = int(getattr(batch, "spec_verify_tier_num_tokens", 0) or 0)
+                planned_tokens = (
+                    tier_hint
+                    if tier_hint > 0
+                    else int(bs) * int(self.verify_num_draft_tokens)
+                )
+            self._pending_decode_verify.append((int(bs), planned_tokens))
 
         verify_ids_2d = proposal.verify_ids
         if verify_ids_2d is None:

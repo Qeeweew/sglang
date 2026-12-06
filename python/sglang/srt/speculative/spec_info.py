@@ -328,6 +328,7 @@ class SpeculativeAlgorithm(Enum):
 
         candidate_steps = resolve_candidate_steps_from_config(
             cfg_path=cfg.speculative_adaptive_config,
+            policy_name=getattr(cfg, "speculative_adaptive_policy", None),
         )
         # Adaptive spec requires topk=1 today, so each runtime state needs
         # steps + 1 draft-token slots. Revisit this if topk>1 is supported.

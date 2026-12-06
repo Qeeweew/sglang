@@ -1481,8 +1481,9 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         "HYV3ForCausalLM",
         "Xing4_0ForCausalLM",
         "HYV4ForCausalLM",
-        # Qwen4-Exp ships its NEXTN draft layer inside the target checkpoint.
+        # Qwen4 / Qwen4-Exp ships its NEXTN draft layer inside the target checkpoint.
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     ]:
         if cfg.speculative_draft_model_path is None:
             declare_resolution(
@@ -1757,6 +1758,7 @@ def _init_adaptive_speculative_params(server_args: ServerArgs) -> None:
 
     candidate_steps = resolve_candidate_steps_from_config(
         cfg_path=cfg.speculative_adaptive_config,
+        policy_name=cfg.speculative_adaptive_policy,
     )
 
     if cfg.speculative_eagle_topk is None:
