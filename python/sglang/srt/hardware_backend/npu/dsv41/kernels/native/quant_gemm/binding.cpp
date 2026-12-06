@@ -571,9 +571,19 @@ void run(const at::Tensor &activation, const at::Tensor &codes, const at::Tensor
                           count <= INT32_MAX - tile_rows(depth, width),
                       "unsupported decode geometry");
     check(activation, at::kChar, device, {count, depth});
-    check(channel, at::kFloat, device);
-    check(codes, at::kByte, device, {experts, width * depth / 2});
-    check(factors, at::kByte, device, {experts, width * depth / 64});
+    auto check_weight = [&](const at::Tensor &t, at::ScalarType dtype,
+                            at::IntArrayRef expected_shape) {
+        TORCH_CHECK_VALUE(t.device() == device || t.device().is_cpu(),
+                          "G32 weight tensor must reside on the active NPU or mapped host memory");
+        TORCH_CHECK_VALUE(t.scalar_type() == dtype && t.is_contiguous(),
+                          "G32 weight tensor has unexpected dtype or contiguity");
+        if (!expected_shape.empty()) {
+            TORCH_CHECK_VALUE(t.sizes() == expected_shape, "G32 weight tensor shape mismatch");
+        }
+    };
+    check_weight(channel, at::kFloat, {experts, width});
+    check_weight(codes, at::kByte, {experts, width * depth / 2});
+    check_weight(factors, at::kByte, {experts, width * depth / 64});
     check(token, at::kFloat, device, {count});
     const bool bf16 = output.scalar_type() == at::kBFloat16;
     check(output, bf16 ? at::kBFloat16 : at::kHalf, device, {count, width});
@@ -592,16 +602,27 @@ void run(const at::Tensor &activation, const at::Tensor &codes, const at::Tensor
                       "insufficient panel workspace");
     disjoint({output, scratch}, {activation, codes, factors, channel, token, routing});
     auto stream = c10_npu::getCurrentNPUStream(device.index());
-    for (const auto &tensor :
-         {activation, codes, factors, channel, token, routing, output, scratch}) {
+    uint8_t *codes_ptr = mapped(codes);
+    uint8_t *factors_ptr = mapped(factors);
+    uint8_t *channel_ptr = mapped(channel);
+    TORCH_CHECK_VALUE(uintptr_t(codes_ptr) % 32 == 0 && uintptr_t(factors_ptr) % 32 == 0 &&
+                          uintptr_t(channel_ptr) % 32 == 0,
+                      "unaligned weight tensor base");
+    for (const auto &tensor : {activation, token, routing, output, scratch}) {
         TORCH_CHECK_VALUE(tensor.is_same(token) || uintptr_t(ptr(tensor)) % 32 == 0,
                           "unaligned tensor base");
         record(tensor, stream);
     }
-    const auto alias = l2_bypass_alias(device.index());
+    for (const auto &tensor : {codes, factors, channel}) {
+        if (!tensor.device().is_cpu()) {
+            record(tensor, stream);
+        }
+    }
+    // L2 bypass alias applies only to HBM addresses; host-mapped PCIe pointers must stay unshifted.
+    const auto alias = codes.device().is_cpu() ? uintptr_t(0) : uintptr_t(l2_bypass_alias(device.index()));
     const Inputs inputs{
-        uintptr_t(ptr(activation)), uintptr_t(ptr(codes)),   uintptr_t(ptr(factors)),
-        uintptr_t(ptr(channel)),    uintptr_t(ptr(token)),   uintptr_t(ptr(routing)),
+        uintptr_t(ptr(activation)), uintptr_t(codes_ptr),    uintptr_t(factors_ptr),
+        uintptr_t(channel_ptr),     uintptr_t(ptr(token)),   uintptr_t(ptr(routing)),
         uintptr_t(ptr(output)),     uintptr_t(ptr(scratch)), uintptr_t(alias),
         int(experts)};
     if (prepare) {

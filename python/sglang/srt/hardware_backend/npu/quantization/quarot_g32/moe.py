@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -28,6 +29,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _SHARED_QUAROT_G32_OP = QuaRotG32MoEOp()
+
+
+def _env_host_mapped_vram() -> bool:
+    return os.environ.get("SGLANG_QUAROT_G32_HOST_MAPPED_VRAM", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
@@ -98,14 +108,46 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
             "loaded": {"w13": False, "w2": False},
         }
 
-        # Allocate ONLY final compressed 1C2V G32 payloads on NPU (never expand BF16 weights).
-        w13_packed = torch.empty((e_local, (2 * i_local) * h // 2), dtype=torch.uint8, device=device)
-        w13_factors = torch.empty((e_local, (2 * i_local) * h // 64), dtype=torch.uint8, device=device)
-        w13_channel = torch.ones((e_local, 2 * i_local), dtype=torch.float32, device=device)
+        # Allocate ONLY final compressed 1C2V G32 payloads (HBM resident by default, or
+        # zero-copy ACL_HOST_REG_MAPPED HostBuffer when SGLANG_QUAROT_G32_HOST_MAPPED_VRAM=1).
+        if _env_host_mapped_vram():
+            from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.engram import (
+                HostBuffer,
+            )
 
-        w2_packed = torch.empty((e_local, h * i_local // 2), dtype=torch.uint8, device=device)
-        w2_factors = torch.empty((e_local, h * i_local // 64), dtype=torch.uint8, device=device)
-        w2_channel = torch.ones((e_local, h), dtype=torch.float32, device=device)
+            dev_idx = device.index if device.index is not None else torch.npu.current_device()
+            hb_w13_w = HostBuffer((e_local, (2 * i_local) * h // 2), device=dev_idx)
+            hb_w13_f = HostBuffer((e_local, (2 * i_local) * h // 64), device=dev_idx)
+            hb_w13_c = HostBuffer((e_local, (2 * i_local) * 4), device=dev_idx)
+            hb_w2_w = HostBuffer((e_local, h * i_local // 2), device=dev_idx)
+            hb_w2_f = HostBuffer((e_local, h * i_local // 64), device=dev_idx)
+            hb_w2_c = HostBuffer((e_local, h * 4), device=dev_idx)
+            layer._quarot_host_buffers = (
+                hb_w13_w,
+                hb_w13_f,
+                hb_w13_c,
+                hb_w2_w,
+                hb_w2_f,
+                hb_w2_c,
+            )
+            w13_packed = hb_w13_w.tensor
+            w13_factors = hb_w13_f.tensor
+            w13_channel = hb_w13_c.tensor.view(torch.float32).view(e_local, 2 * i_local)
+            w13_channel.fill_(1.0)
+            w2_packed = hb_w2_w.tensor
+            w2_factors = hb_w2_f.tensor
+            w2_channel = hb_w2_c.tensor.view(torch.float32).view(e_local, h)
+            w2_channel.fill_(1.0)
+            layer._quarot_meta["host_mapped_vram"] = True
+        else:
+            w13_packed = torch.empty((e_local, (2 * i_local) * h // 2), dtype=torch.uint8, device=device)
+            w13_factors = torch.empty((e_local, (2 * i_local) * h // 64), dtype=torch.uint8, device=device)
+            w13_channel = torch.ones((e_local, 2 * i_local), dtype=torch.float32, device=device)
+
+            w2_packed = torch.empty((e_local, h * i_local // 2), dtype=torch.uint8, device=device)
+            w2_factors = torch.empty((e_local, h * i_local // 64), dtype=torch.uint8, device=device)
+            w2_channel = torch.ones((e_local, h), dtype=torch.float32, device=device)
+            layer._quarot_meta["host_mapped_vram"] = False
 
         def _make_loader(target_layer: torch.nn.Module):
             def _weight_loader(
@@ -277,8 +319,13 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
             layer.w2_weight_scale.zero_()
 
         top_k = int(getattr(layer, "top_k", 8))
+        npu_device = (
+            torch.device("npu", torch.npu.current_device())
+            if layer.w13_weight.device.type == "cpu"
+            else layer.w13_weight.device
+        )
         _SHARED_QUAROT_G32_OP.precompile(
-            device=layer.w13_weight.device,
+            device=npu_device,
             hidden_size=meta["h"],
             intermediate_size=meta["i_local"],
             num_local_experts=meta["e_local"],
