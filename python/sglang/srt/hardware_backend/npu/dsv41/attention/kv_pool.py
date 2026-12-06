@@ -87,6 +87,7 @@ class DSV41NPUTokenToKVPool(module.DSV4NPUTokenToKVPool):
         self._dsv41_state_owners = weakref.WeakSet()
         self._dsv41_ced_coverage = None
         self.c128_page_size = 64
+        self._npu_window_generation = kwargs.pop("npu_window_generation", None)
         DeepSeekV4TokenToKVPool.__init__(self, *args, **kwargs)
         from sglang.srt.hardware_backend.npu.dsv41.prefill.replay import ced_enabled
 
