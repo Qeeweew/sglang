@@ -238,7 +238,7 @@ def adapt_iterator(original):
             )
         draft = "DeepseekV4ForCausalLMDSpark" in getattr(config, "architectures", ())
         reader = ExpertCheckpoint(folder, draft=draft)
-        if not self.counter_before_loading_weights:
+        if not getattr(self, "counter_before_loading_weights", 0.0):
             self.counter_before_loading_weights = time.perf_counter()
         return iter(reader)
 
