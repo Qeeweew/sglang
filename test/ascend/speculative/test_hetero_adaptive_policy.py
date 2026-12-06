@@ -884,3 +884,284 @@ def test_ascend_gdn_adaptive_commit_view_and_conv_shift(monkeypatch):
     assert calls["rollback_dtn"] == [4, 4]
     # PLE still receives unshifted last_correct_step_indices [0, 1]
     assert calls["ple_last_steps"] == [0, 1]
+
+
+# ---------------------------------------------------------------------------
+# 10. Zero Exploration Tax, Agent Phase Transitions & Outlier Immunity
+# ---------------------------------------------------------------------------
+
+
+def _run_bs1_token_stream(
+    phases: list[tuple[float, int]],
+    curve: dict[int, float],
+    *,
+    fixed_s: int | None = None,
+    policy: HeteroMoEAdaptivePolicy | None = None,
+    seed: int = 42,
+    spike_steps: dict[int, float] | None = None,
+    prefill_between_phases: bool = False,
+) -> tuple[float, dict[int, int]]:
+    """Simulate a BS=1 multi-phase token stream under fixed or adaptive steps."""
+    rng = random.Random(seed)
+    tot_tokens = 0
+    tot_ms = 0.0
+    step_counts: dict[int, int] = {}
+    step_num = 0
+    for phase_idx, (alpha, target_tokens) in enumerate(phases):
+        if prefill_between_phases and phase_idx > 0 and policy is not None:
+            policy.on_prefill()
+        produced = 0
+        while produced < target_tokens:
+            s = fixed_s if fixed_s is not None else policy.get_steps_for_batch(1)
+            step_counts[s] = step_counts.get(s, 0) + 1
+            c = _sample_geom_accepts(rng, bs=1, s=s, alpha=alpha)[0]
+            true_ms = curve[s]
+            if policy is not None:
+                obs_ms = (
+                    spike_steps[step_num]
+                    if spike_steps is not None and step_num in spike_steps
+                    else true_ms * rng.uniform(0.96, 1.04)
+                )
+                policy.observe_step_latency(1, s, obs_ms)
+                policy.on_verify_complete_with_steps([c], batch_size=1, executed_steps=s)
+            produced += 1 + c
+            tot_tokens += 1 + c
+            tot_ms += true_ms
+            step_num += 1
+    return tot_tokens / (tot_ms / 1000.0), step_counts
+
+
+def test_zero_exploration_tax_at_high_acceptance():
+    """High-acceptance BS=1 stream (alpha=0.85) stays within <= 1.5% of oracle s=3."""
+    q38_curve = {0: 36.9, 1: 48.0, 2: 56.5, 3: 63.6}
+    seeds = [11, 22, 33, 44, 55, 66]
+    fixed3_scores: list[float] = []
+    adapt_scores: list[float] = []
+    total_switches = 0
+
+    for seed in seeds:
+        tel = HeteroMoETelemetry()
+        tel.report_cache_metrics(
+            hit_rate=0.33, offload_enabled=True, num_experts=512, top_k=10
+        )
+        mcfg = SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                num_experts=512, num_experts_per_tok=10, num_hidden_layers=48
+            )
+        )
+        pol = HeteroMoEAdaptivePolicy(initial_steps=3, telemetry=tel, model_config=mcfg)
+        f3, _ = _run_bs1_token_stream([(0.85, 512)], q38_curve, fixed_s=3, seed=seed)
+        ad, counts = _run_bs1_token_stream([(0.85, 512)], q38_curve, policy=pol, seed=seed)
+        fixed3_scores.append(f3)
+        adapt_scores.append(ad)
+        total_switches += pol.summary()["num_switches"]
+        assert counts.get(0, 0) == 0, f"Unexpected s=0 excursion at alpha=0.85: {counts}"
+
+    mean_f3 = sum(fixed3_scores) / len(fixed3_scores)
+    mean_ad = sum(adapt_scores) / len(adapt_scores)
+    rel_gap = (mean_f3 - mean_ad) / mean_f3
+    assert rel_gap <= 0.015, (
+        f"Exploration tax too high at alpha=0.85: adaptive={mean_ad:.2f} vs "
+        f"fixed_s3={mean_f3:.2f} (gap={rel_gap * 100:.2f}%)"
+    )
+    assert total_switches <= len(seeds), f"Too many switches at alpha=0.85: {total_switches} across {len(seeds)} runs"
+
+
+@pytest.mark.parametrize(
+    "curve,num_experts,top_k,hit_rate,alpha,min_gain_pct",
+    [
+        # Qwen3.8 empirical cache=6144 curve at low acceptance (<think> reasoning)
+        ({0: 36.9, 1: 48.0, 2: 56.5, 3: 63.6}, 512, 10, 0.33, 0.25, 25.0),
+        # Heavy offload (low-cache / DSV4.1-like fan-out) at alpha=0.30
+        ({0: 40.0, 1: 62.0, 2: 83.0, 3: 102.0}, 384, 6, 0.30, 0.30, 50.0),
+    ],
+)
+def test_low_acceptance_offload_beats_fixed_max(
+    curve, num_experts, top_k, hit_rate, alpha, min_gain_pct
+):
+    """Low-acceptance BS=1 stream (alpha=0.25-0.30) beats fixed s=3 by >= 25%."""
+    seeds = [101, 202, 303, 404]
+    f3_list: list[float] = []
+    ad_list: list[float] = []
+    for seed in seeds:
+        tel = HeteroMoETelemetry()
+        tel.report_cache_metrics(
+            hit_rate=hit_rate, offload_enabled=True, num_experts=num_experts, top_k=top_k
+        )
+        mcfg = SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                num_experts=num_experts, num_experts_per_tok=top_k, num_hidden_layers=48
+            )
+        )
+        pol = HeteroMoEAdaptivePolicy(initial_steps=3, telemetry=tel, model_config=mcfg)
+        f3, _ = _run_bs1_token_stream([(alpha, 512)], curve, fixed_s=3, seed=seed)
+        ad, counts = _run_bs1_token_stream([(alpha, 512)], curve, policy=pol, seed=seed)
+        f3_list.append(f3)
+        ad_list.append(ad)
+        assert counts.get(0, 0) > counts.get(3, 0)
+
+    gain_pct = (sum(ad_list) / sum(f3_list) - 1.0) * 100.0
+    assert gain_pct >= min_gain_pct, (
+        f"Expected >= {min_gain_pct:.1f}% gain over fixed s=3 at alpha={alpha}, "
+        f"got {gain_pct:.2f}%"
+    )
+
+
+@pytest.mark.parametrize(
+    "curve,num_experts,top_k,hit_rate",
+    [
+        # Qwen3.8 empirical cache=6144 curve
+        ({0: 36.9, 1: 48.0, 2: 56.5, 3: 63.6}, 512, 10, 0.33),
+        # Heavy offload curve (384E/top6)
+        ({0: 40.0, 1: 62.0, 2: 83.0, 3: 102.0}, 384, 6, 0.30),
+    ],
+)
+def test_agent_phase_transitions_beat_both_fixed_baselines(
+    curve, num_experts, top_k, hit_rate
+):
+    """Agent 4-phase (<think> 0.30 -> tool_calls 0.88 -> <think> 0.35 -> code 0.85)
+    beats BOTH fixed s=0 AND fixed s=3."""
+    phases = [(0.30, 256), (0.88, 256), (0.35, 256), (0.85, 256)]
+    seeds = [11, 22, 33, 44, 55, 66]
+    f0_list: list[float] = []
+    f3_list: list[float] = []
+    ad_list: list[float] = []
+
+    for seed in seeds:
+        tel = HeteroMoETelemetry()
+        tel.report_cache_metrics(
+            hit_rate=hit_rate, offload_enabled=True, num_experts=num_experts, top_k=top_k
+        )
+        mcfg = SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                num_experts=num_experts, num_experts_per_tok=top_k, num_hidden_layers=48
+            )
+        )
+        pol = HeteroMoEAdaptivePolicy(initial_steps=3, telemetry=tel, model_config=mcfg)
+        f0, _ = _run_bs1_token_stream(phases, curve, fixed_s=0, seed=seed)
+        f3, _ = _run_bs1_token_stream(phases, curve, fixed_s=3, seed=seed)
+        ad, counts = _run_bs1_token_stream(phases, curve, policy=pol, seed=seed)
+        f0_list.append(f0)
+        f3_list.append(f3)
+        ad_list.append(ad)
+        # Must actively exploit both s=0 during <think> and s=3 during tool_calls/code.
+        assert counts.get(0, 0) >= 80, f"Did not downshift to s=0 during <think>: {counts}"
+        assert counts.get(3, 0) >= 50, f"Did not upshift to s=3 during tool_calls: {counts}"
+
+    mean_f0 = sum(f0_list) / len(f0_list)
+    mean_f3 = sum(f3_list) / len(f3_list)
+    mean_ad = sum(ad_list) / len(ad_list)
+    assert mean_ad > mean_f0 * 1.04, (
+        f"Adaptive ({mean_ad:.2f}) did not clearly beat fixed s=0 ({mean_f0:.2f})"
+    )
+    assert mean_ad > mean_f3 * 1.08, (
+        f"Adaptive ({mean_ad:.2f}) did not clearly beat fixed s=3 ({mean_f3:.2f})"
+    )
+
+
+def test_outlier_spike_and_drain_glitch_immunity():
+    """First-decode 64K prefill TTFT spike, mid-stream 3.8s spikes, async 2-11ms
+    drain glitches, and cold-start stale-bucket drift must never poison EMA."""
+    q38_curve = {0: 36.9, 1: 48.0, 2: 56.5, 3: 63.6}
+    tel = HeteroMoETelemetry()
+    tel.report_cache_metrics(
+        hit_rate=0.33, offload_enabled=True, num_experts=512, top_k=10
+    )
+    mcfg = SimpleNamespace(
+        hf_text_config=SimpleNamespace(
+            num_experts=512, num_experts_per_tok=10, num_hidden_layers=48
+        )
+    )
+    pol = HeteroMoEAdaptivePolicy(initial_steps=3, telemetry=tel, model_config=mcfg)
+
+    # Step 0 receives a 62,000 ms 64K prefill TTFT leak -> must be rejected!
+    assert pol.observe_step_latency(1, 3, 62000.0) is False
+    assert pol.latency_model._global_obs_count == 0
+
+    # Establish steady state around 63.6 ms
+    for _ in range(6):
+        assert pol.observe_step_latency(1, 3, 63.6) is True
+    scale_before = pol.latency_model._global_scale
+    ema_before = pol.latency_model.get_observed_bucket(1, 3)[0]
+
+    # Inject mid-stream 3850 ms prefill overlap leak and 10.5 ms async drain glitch
+    assert pol.observe_step_latency(1, 3, 3850.0) is False
+    assert pol.observe_step_latency(1, 3, 10.5) is False
+    assert pol.observe_step_latency(1, 3, 2.5) is False
+    assert pol.latency_model._global_scale == pytest.approx(scale_before)
+    assert pol.latency_model.get_observed_bucket(1, 3)[0] == pytest.approx(ema_before)
+
+    # Full stream with injected spikes stays within 1.5% of oracle s=3 with zero s=0 drop
+    spikes = {0: 62000.0, 4: 3850.0, 9: 11.0, 20: 3900.0, 35: 9.5}
+    pol2 = HeteroMoEAdaptivePolicy(initial_steps=3, telemetry=tel, model_config=mcfg)
+    f3, _ = _run_bs1_token_stream([(0.85, 512)], q38_curve, fixed_s=3, seed=77)
+    ad, counts = _run_bs1_token_stream(
+        [(0.85, 512)], q38_curve, policy=pol2, seed=77, spike_steps=spikes
+    )
+    assert counts.get(0, 0) == 0
+    assert (f3 - ad) / f3 <= 0.015
+
+    # Verify DSpark cost model avoids double-observing latency_model and rejects spikes
+    dspark_cm = HeteroMoEDSparkCostModel(gamma=5, telemetry=tel)
+    for _ in range(5):
+        dspark_cm.observe_step(
+            batch_size=1,
+            total_verify_tokens=6,
+            step_ms=70.0,
+            num_correct_drafts_per_req=[4],
+        )
+    assert dspark_cm.latency_model._global_obs_count == 5
+    dspark_cm.observe_step(
+        batch_size=1,
+        total_verify_tokens=6,
+        step_ms=4200.0,
+        num_correct_drafts_per_req=[4],
+    )
+    # Spike rejected: obs count unchanged and token bucket not poisoned
+    assert dspark_cm.latency_model._global_obs_count == 5
+    assert dspark_cm._token_buckets[(1, 6)][0] == pytest.approx(70.0, rel=0.05)
+
+
+def test_prefill_boundary_soft_reset_and_cold_bucket_drift_recovery():
+    """on_prefill() clears cross-request stale low-alpha bias while preserving
+    latency calibration, and cold-start stale buckets rescale under speed drift."""
+    tel = HeteroMoETelemetry()
+    tel.report_cache_metrics(
+        hit_rate=0.30, offload_enabled=True, num_experts=256, top_k=8
+    )
+    pol = HeteroMoEAdaptivePolicy(
+        initial_steps=3,
+        cfg_dict={
+            "policy": "hetero_moe",
+            "num_experts": 256,
+            "top_k": 8,
+            "warmup_batches": 2,
+            "update_interval": 2,
+            "1": {"candidate_steps": [0, 1, 2, 3]},
+        },
+        telemetry=tel,
+    )
+
+    # Request 1: cold-start slow s=3 (95ms) + terrible acceptance -> drops to s=0
+    for _ in range(8):
+        s = pol.get_steps_for_batch(1)
+        pol.observe_step_latency(1, s, 95.0 if s == 3 else 45.0)
+        pol.on_verify_complete_with_steps([0], batch_size=1, executed_steps=s)
+    assert pol.get_steps_for_batch(1) == 0
+
+    # Chunked prefill boundary (3 chunks -> idempotent): resets to initial_steps=3
+    # without wiping latency calibration.
+    scale_before_prefill = pol.latency_model._global_scale
+    pol.on_prefill()
+    pol.on_prefill()
+    pol.on_prefill()
+    assert pol.get_steps_for_batch(1) == 3
+    assert pol.latency_model._global_scale == pytest.approx(scale_before_prefill)
+    assert pol._slots[1].estimator.alpha_geom > 0.25
+
+    # Now hardware warms up 2x faster (s=2 runs at 35ms while old s=3 bucket had 95ms).
+    # Verify stale s=3 bucket rescales down instead of staying poisoned near 95ms!
+    for _ in range(25):
+        pol.observe_step_latency(1, 2, 35.0)
+    pred_s3 = pol.latency_model.predict_step_ms(1, 3, tel.snapshot())
+    assert pred_s3 < 55.0, f"Stale cold-start s=3 bucket stayed poisoned at {pred_s3:.1f}ms"
