@@ -87,10 +87,19 @@ class AdaptiveController:
         self.worker = worker
         self.params: AdaptiveSpecPolicy = policy
         self._states: dict[int, SpecRuntimeState] = {}
+        self._switch_count: int = 0
 
     @property
     def candidate_steps(self) -> list[int]:
         return self.params.candidate_steps
+
+    @property
+    def registered_steps(self) -> list[int]:
+        return sorted(self._states)
+
+    @property
+    def switch_count(self) -> int:
+        return self._switch_count
 
     def register(self, state: SpecRuntimeState, steps: int | None = None) -> None:
         """Register a pre-built runtime state.
@@ -124,13 +133,33 @@ class AdaptiveController:
         if target != self.worker.speculative_num_steps:
             self._activate(target)
 
+    def observe_step_latency(
+        self, batch_size: int, steps: int, step_ms: float
+    ) -> None:
+        """Feed measured wall-clock verify step latency if the policy supports it."""
+        observer = getattr(self.params, "observe_step_latency", None)
+        if observer is not None:
+            observer(batch_size, steps, step_ms)
+
     def on_verify_complete(
-        self, num_correct_drafts_per_req: list[int], batch_size: int
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int,
+        *,
+        executed_steps: int | None = None,
     ) -> None:
         """Feed verify results; switch runtime state if the policy requests it."""
-        new_step = self.params.on_verify_complete(
-            num_correct_drafts_per_req, batch_size
-        )
+        hook_with_steps = getattr(self.params, "on_verify_complete_with_steps", None)
+        if hook_with_steps is not None:
+            new_step = hook_with_steps(
+                num_correct_drafts_per_req,
+                batch_size=batch_size,
+                executed_steps=executed_steps,
+            )
+        else:
+            new_step = self.params.on_verify_complete(
+                num_correct_drafts_per_req, batch_size
+            )
         if new_step is not None:
             self._activate(new_step)
 
@@ -140,4 +169,6 @@ class AdaptiveController:
             raise ValueError(
                 f"Missing adaptive runtime state for steps={speculative_num_steps}"
             )
+        if self.worker.speculative_num_steps != state.speculative_num_steps:
+            self._switch_count += 1
         self.worker.apply_runtime_state(state)
