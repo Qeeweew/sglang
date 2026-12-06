@@ -168,14 +168,20 @@ class NpuW8A16G256Config(QuantizationConfig):
                 return UnquantizedFusedMoEMethod(layer.use_flashinfer_trtllm_moe)
             h = getattr(layer, "hidden_size", 0)
             inter = getattr(layer, "intermediate_size_per_partition", 0)
+            inter_k_pad = (
+                ((inter + W8A16_G256_GROUP_SIZE - 1) // W8A16_G256_GROUP_SIZE)
+                * W8A16_G256_GROUP_SIZE
+                if inter > 0
+                else 0
+            )
             if (
                 h <= 0
                 or h > 65535
                 or h % W8A16_G256_GROUP_SIZE != 0
                 or h % W8A16_G256_GROUPED_N_ALIGN != 0
-                or inter <= 0
-                or inter > 65535
-                or inter % W8A16_G256_GROUP_SIZE != 0
+                or inter < W8A16_G256_GROUP_SIZE
+                or inter_k_pad > 65535
+                or inter % W8A16_G256_GROUPED_N_ALIGN != 0
                 or (2 * inter) % W8A16_G256_GROUPED_N_ALIGN != 0
                 or getattr(layer, "with_bias", False)
             ):

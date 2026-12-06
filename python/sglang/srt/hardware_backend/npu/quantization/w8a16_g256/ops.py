@@ -9,6 +9,11 @@ import torch
 W8A16_GROUP_SIZE = 256
 W8A16_C0 = 16
 
+
+def align_w8a16_k(k: int) -> int:
+    """Round K up to a multiple of W8A16_GROUP_SIZE (256)."""
+    return ((int(k) + W8A16_GROUP_SIZE - 1) // W8A16_GROUP_SIZE) * W8A16_GROUP_SIZE
+
 # 22 MiB per (device, stream) covers both w8a16_dense (<=10 MiB) and w8a16_grouped
 # (<=20.4 MiB for 20 cores * (1 MiB batched bridge + 16 KiB skew)), avoiding per-launch
 # caching allocator churn and per-NPUGraph pool bloat.
@@ -118,21 +123,34 @@ def quantize_and_repack_3d(
     weight_fp: torch.Tensor,
     *,
     chunk_experts: int = 32,
+    pad_k: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Quantize BF16/FP16 [E, N, K] experts on NPU in bounded chunks to N16 layout.
 
+    When pad_k=True and K % 256 != 0, each expert chunk is zero-padded
+    along K up to align_w8a16_k(K) before quantization (exact zero codes on
+    the padded tail, keeping peak HBM bounded to one chunk).
+
     Returns:
-        packed_weight: int8 [E, N/16, K, 16]
-        packed_scales: float16 [E, N/16, K/256, 16]
+        packed_weight: int8 [E, N/16, K_pad, 16]
+        packed_scales: float16 [E, N/16, K_pad/256, 16]
     """
     if weight_fp.ndim != 3 or weight_fp.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError(
             f"BF16/FP16 [E, N, K] expert weights required, got {weight_fp.dtype} {tuple(weight_fp.shape)}"
         )
     e, n, k = weight_fp.shape
-    if n % 64 != 0 or k % W8A16_GROUP_SIZE != 0 or e <= 0:
+    k_pad = align_w8a16_k(k) if pad_k else k
+    if (
+        e <= 0
+        or n <= 0
+        or n % 64 != 0
+        or k <= 0
+        or k_pad % W8A16_GROUP_SIZE != 0
+        or k_pad > 65535
+    ):
         raise ValueError(
-            f"W8A16 grouped GEMM requires E>0, N%64==0, K%256==0, got {(e, n, k)}"
+            f"W8A16 grouped GEMM requires E>0, N%64==0, 0<K<=65535 (aligned to 256), got {(e, n, k)}"
         )
     device = (
         weight_fp.device
@@ -140,10 +158,10 @@ def quantize_and_repack_3d(
         else torch.device(f"npu:{torch.npu.current_device()}")
     )
     packed_w = torch.empty(
-        (e, n // W8A16_C0, k, W8A16_C0), dtype=torch.int8, device=device
+        (e, n // W8A16_C0, k_pad, W8A16_C0), dtype=torch.int8, device=device
     )
     packed_s = torch.empty(
-        (e, n // W8A16_C0, k // W8A16_GROUP_SIZE, W8A16_C0),
+        (e, n // W8A16_C0, k_pad // W8A16_GROUP_SIZE, W8A16_C0),
         dtype=torch.float16,
         device=device,
     )
@@ -154,19 +172,23 @@ def quantize_and_repack_3d(
         if chunk.device != device:
             chunk = chunk.to(device)
         m_e = end - start
-        flat = chunk.view(m_e * n, k)
-        q_i8 = torch.empty((m_e * n, k), dtype=torch.int8, device=device)
+        if k_pad != k:
+            flat = torch.zeros((m_e * n, k_pad), dtype=chunk.dtype, device=device)
+            flat[:, :k].copy_(chunk.view(m_e * n, k))
+        else:
+            flat = chunk.view(m_e * n, k)
+        q_i8 = torch.empty((m_e * n, k_pad), dtype=torch.int8, device=device)
         scales = torch.empty(
-            (k // W8A16_GROUP_SIZE, m_e * n), dtype=torch.float16, device=device
+            (k_pad // W8A16_GROUP_SIZE, m_e * n), dtype=torch.float16, device=device
         )
         quantize_g256_weight(flat, q_i8, scales)
         packed_w[start:end].copy_(
-            q_i8.view(m_e, n // W8A16_C0, W8A16_C0, k).permute(0, 1, 3, 2)
+            q_i8.view(m_e, n // W8A16_C0, W8A16_C0, k_pad).permute(0, 1, 3, 2)
         )
         packed_s[start:end].copy_(
-            scales.view(k // W8A16_GROUP_SIZE, m_e, n // W8A16_C0, W8A16_C0).permute(
-                1, 2, 0, 3
-            )
+            scales.view(
+                k_pad // W8A16_GROUP_SIZE, m_e, n // W8A16_C0, W8A16_C0
+            ).permute(1, 2, 0, 3)
         )
     return packed_w, packed_s
 
@@ -412,6 +434,8 @@ class W8A16GroupedGemmOp:
         plans = set()
         for rows, mean, bound in (
             (8, 1.0, 8),
+            (32, 1.0, 32),
+            (40, 1.0, 40),
             (64, 1.0, 64),
             (256, 1.5, 256),
             (1024, 4.0, 1024),
