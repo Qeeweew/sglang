@@ -9,8 +9,9 @@ import bisect
 import json
 import logging
 import math
+import os
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sglang.srt.arg_groups.model_override_base import resolved_view, resolving_view
 from sglang.srt.runtime_context import attn_dp_enabled_of
@@ -55,10 +56,15 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
 
     cfg = resolving_view(server_args)
 
-    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+    algo_upper = (
+        cfg.speculative_algorithm.upper()
+        if isinstance(cfg.speculative_algorithm, str)
+        else cfg.speculative_algorithm
+    )
+    if algo_upper not in ("EAGLE", "EAGLE3", "NEXTN"):
         return (
             f"speculative_algorithm={cfg.speculative_algorithm} "
-            "(only EAGLE/EAGLE3 are supported)"
+            "(only EAGLE/EAGLE3/NEXTN are supported)"
         )
     platform_worker_cls = SpeculativeAlgorithm.from_string(
         cfg.speculative_algorithm
@@ -92,22 +98,75 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
     return None
 
 
+def resolve_adaptive_policy_name(
+    cfg_path: str | None = None,
+    policy_name: str | None = None,
+) -> str:
+    """Resolve active adaptive speculative policy name (``default`` or ``hetero_moe``)."""
+    if policy_name:
+        return policy_name.strip().lower()
+
+    # Check published RuntimeContext if available (e.g. called from model_runner.py).
+    try:
+        from sglang.srt.runtime_context import get_spec
+
+        spec_policy = getattr(get_spec(), "speculative_adaptive_policy", None)
+        if spec_policy:
+            return str(spec_policy).strip().lower()
+    except Exception:
+        pass
+
+    env_policy = os.environ.get("SGLANG_ADAPTIVE_SPEC_POLICY")
+    if env_policy and env_policy.strip():
+        return env_policy.strip().lower()
+
+    if cfg_path is not None:
+        with open(cfg_path, encoding="utf-8") as f:
+            raw_cfg = json.load(f)
+        cfg_policy = raw_cfg.get("policy")
+        if isinstance(cfg_policy, str) and cfg_policy.strip():
+            return cfg_policy.strip().lower()
+
+    return "default"
+
+
 def _load_adaptive_config(
     cfg_path: str | None,
+    policy_name: str | None = None,
 ) -> tuple[dict, dict[int, dict]]:
     """Load and validate adaptive config.
 
-    Uses ``DEFAULT_ADAPTIVE_CONFIG`` when *cfg_path* is ``None``.
+    Uses ``DEFAULT_HETERO_ADAPTIVE_CONFIG`` when *policy_name* resolves to
+    ``hetero_moe`` and *cfg_path* is ``None``, else ``DEFAULT_ADAPTIVE_CONFIG``.
     """
+    resolved_policy = resolve_adaptive_policy_name(
+        cfg_path=cfg_path, policy_name=policy_name
+    )
     if cfg_path is not None:
-        with open(cfg_path) as f:
+        with open(cfg_path, encoding="utf-8") as f:
             cfg = json.load(f)
+    elif resolved_policy == "hetero_moe":
+        from sglang.srt.speculative.hetero_adaptive_policy import (
+            DEFAULT_HETERO_ADAPTIVE_CONFIG,
+        )
+
+        env_steps_raw = os.environ.get("SGLANG_ADAPTIVE_SPEC_CANDIDATE_STEPS")
+        if env_steps_raw and env_steps_raw.strip():
+            parsed_steps = sorted(
+                {int(tok.strip()) for tok in env_steps_raw.split(",") if tok.strip()}
+            )
+            cfg = {
+                "policy": "hetero_moe",
+                "1": {"candidate_steps": parsed_steps},
+            }
+        else:
+            cfg = DEFAULT_HETERO_ADAPTIVE_CONFIG
     else:
         cfg = DEFAULT_ADAPTIVE_CONFIG
 
     bs_entries: dict[int, dict] = {}
     for key, entry in cfg.items():
-        if not key.isdigit():
+        if not str(key).isdigit():
             continue
 
         steps = entry.get("candidate_steps")
@@ -133,13 +192,44 @@ def _load_adaptive_config(
 
 def resolve_candidate_steps_from_config(
     cfg_path: str | None = None,
+    policy_name: str | None = None,
 ) -> list[int]:
     """Union of every BS slot's candidate steps; sizes the runtime buffers."""
-    _, bs_entries = _load_adaptive_config(cfg_path)
+    _, bs_entries = _load_adaptive_config(cfg_path, policy_name=policy_name)
     all_steps: set[int] = set()
     for entry in bs_entries.values():
         all_steps.update(entry["candidate_steps"])
     return sorted(all_steps)
+
+
+def create_adaptive_spec_policy(
+    initial_steps: int,
+    cfg_path: str | None = None,
+    *,
+    policy_name: str | None = None,
+    model_config: Any = None,
+):
+    """Construct the configured ``AdaptiveSpecPolicy`` instance."""
+    resolved = resolve_adaptive_policy_name(cfg_path=cfg_path, policy_name=policy_name)
+    if resolved == "hetero_moe":
+        from sglang.srt.speculative.hetero_adaptive_policy import (
+            HeteroMoEAdaptivePolicy,
+        )
+
+        return HeteroMoEAdaptivePolicy(
+            initial_steps=initial_steps,
+            cfg_path=cfg_path,
+            model_config=model_config,
+        )
+    if resolved != "default":
+        raise ValueError(
+            f"Unsupported adaptive speculative policy {resolved!r}. "
+            "Expected 'default' or 'hetero_moe'."
+        )
+    return AdaptiveSpeculativeParams(
+        initial_steps=initial_steps,
+        cfg_path=cfg_path,
+    )
 
 
 class AdaptiveStepSlot:

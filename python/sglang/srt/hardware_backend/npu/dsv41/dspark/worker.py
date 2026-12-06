@@ -8,6 +8,7 @@ commit; the same lengths commit the target backend's provisional C1/C2 state.
 from __future__ import annotations
 
 import logging
+import threading
 from functools import cache, wraps
 
 import torch
@@ -15,6 +16,41 @@ import torch
 from ..policy import enabled
 
 logger = logging.getLogger(__name__)
+
+_HETERO_COST_MODEL_LOCK = threading.RLock()
+_ACTIVE_HETERO_COST_MODEL = None
+
+
+def set_active_hetero_cost_model(cost_model) -> None:
+    """Register the active DSpark hetero MoE cost model for NPU schedule hooks."""
+    global _ACTIVE_HETERO_COST_MODEL
+    with _HETERO_COST_MODEL_LOCK:
+        _ACTIVE_HETERO_COST_MODEL = cost_model
+
+
+def get_active_hetero_cost_model():
+    with _HETERO_COST_MODEL_LOCK:
+        return _ACTIVE_HETERO_COST_MODEL
+
+
+def resolve_dspark_hetero_max_verify_len(*, rows: int, cfg, cost_model=None) -> int:
+    """Resolve effective per-request max_verify_len without altering pure-NPU runs.
+
+    When CPU offload is inactive (pure-NPU 8-card DSpark), returns
+    ``cfg.resolved_max_verify_len()`` unchanged. When heterogeneous MoE offload
+    is active, caps ``max_verify_len`` to the cost model's recommended tier
+    length while keeping the NPU schedule operator buffer shape static
+    (zero graph recapture).
+    """
+    maximum = int(cfg.resolved_max_verify_len())
+    model = cost_model if cost_model is not None else get_active_hetero_cost_model()
+    if model is None or not model.is_active():
+        return maximum
+    return model.recommended_max_verify_len(
+        batch_size=max(1, int(rows)),
+        min_verify_len=int(cfg.min_verify_len),
+        max_verify_len=maximum,
+    )
 
 
 def _attention_tp_enabled(worker):
@@ -152,6 +188,9 @@ def adapt_schedule(original_schedule):
             return original_schedule(cls, confidence=confidence, budget=budget, cfg=cfg)
         rows, gamma = confidence.shape
         maximum = cfg.resolved_max_verify_len()
+        effective_max = resolve_dspark_hetero_max_verify_len(rows=rows, cfg=cfg)
+        # Keep the operator cache key on static (rows, gamma, maximum) so
+        # dynamic hetero max_verify_len updates require zero graph recapture.
         op, output = _schedule(
             str(confidence.device),
             int(torch.npu.current_stream(confidence.device).npu_stream),
@@ -163,7 +202,7 @@ def adapt_schedule(original_schedule):
             confidence.float().contiguous(),
             int(budget),
             min_verify_len=cfg.min_verify_len,
-            max_verify_len=maximum,
+            max_verify_len=effective_max,
             survival_eps=cfg.survival_eps,
             out=output,
         )
@@ -197,6 +236,9 @@ def adapt_worker_init(original):
     @wraps(original)
     def initialize(self, *args, **kwargs):
         original(self, *args, **kwargs)
+        planner = getattr(self, "_verify_planner", None)
+        if planner is not None and hasattr(planner, "hetero_cost_model"):
+            set_active_hetero_cost_model(planner.hetero_cost_model)
         _install_verify_epilogue(self)
 
     return initialize
