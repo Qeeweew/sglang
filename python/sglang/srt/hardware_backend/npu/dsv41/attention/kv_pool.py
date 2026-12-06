@@ -159,6 +159,9 @@ class DSV41NPUTokenToKVPool(module.DSV4NPUTokenToKVPool):
         global_page_size,
         **kwargs,
     ):
+        layout = kwargs.get("kv_layout")
+        if not isinstance(layout, module.NPUDSV4KVLayout):
+            layout = module.NPUDSV4KVLayout.V41_BF16
         return BF16KVPool(
             size,
             page_size,
@@ -169,6 +172,7 @@ class DSV41NPUTokenToKVPool(module.DSV4NPUTokenToKVPool):
             device,
             enable_memory_saver,
             global_page_size=global_page_size,
+            layout=layout,
             kernel_page_size=page_size,
         )
 
