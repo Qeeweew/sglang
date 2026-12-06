@@ -3154,6 +3154,29 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     f"mlp.experts.{num_experts}.",
                 )
 
+            quarot_matched = False
+            for src_suffix, dst_suffix, q_shard_id in (
+                ("experts.gate_up_proj.weight", "experts.w13_weight", "w13_weight"),
+                ("experts.gate_up_proj.scale", "experts.w13_weight_scale", "w13_scale"),
+                ("experts.down_proj.weight", "experts.w2_weight", "w2_weight"),
+                ("experts.down_proj.scale", "experts.w2_weight_scale", "w2_scale"),
+            ):
+                if name.endswith(src_suffix):
+                    mapped_name = name[: -len(src_suffix)] + dst_suffix
+                    if mapped_name not in params_dict:
+                        raise KeyError(
+                            f"Parameter {mapped_name} not found for QuaRot G32 tensor {name}"
+                        )
+                    param = params_dict[mapped_name]
+                    param.weight_loader(
+                        param, loaded_weight, mapped_name, shard_id=q_shard_id
+                    )
+                    loaded_params.add(mapped_name)
+                    quarot_matched = True
+                    break
+            if quarot_matched:
+                continue
+
             is_fused_expert = (
                 "experts.gate_up_proj" in name or "experts.down_proj" in name
             )

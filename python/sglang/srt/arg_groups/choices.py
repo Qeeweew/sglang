@@ -61,6 +61,7 @@ QUANTIZATION_CHOICES = [
     "modelslim",  # for NPU
     "mxfp_w4a8",  # for NPU W4A8 (MXFP4 weights + MXFP8 activations)
     "w8a16_g256",  # for NPU W8A16 (INT8 G256 weights + BF16/FP16 activations)
+    "quarot_g32",  # for NPU QuaRot H32 + signed INT4 G32 W4A8 MoE
     "quark",  # AMD Quark quantizer (FP8 / MXFP4 / Int4FP8 etc.)
     "quark_int4fp8_moe",
     "quark_mxfp4",  # Online MOE + linear quantization (incl. NVFP4 -> MXFP4 requantization).

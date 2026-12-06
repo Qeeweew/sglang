@@ -556,6 +556,30 @@ def _get_quant_config(
             )
         if model_config.quantization == "nvfp4_online":
             return quant_cls(packed_modules_mapping=packed_modules_mapping)
+        if model_config.quantization == "quarot_g32":
+            text_cfg = getattr(
+                model_config.hf_config, "text_config", model_config.hf_config
+            )
+            return quant_cls.from_config(
+                {
+                    "quarot_g32_format": getattr(
+                        text_cfg, "quarot_g32_format", "quarot_h32_int4_g32_v1"
+                    ),
+                    "quarot_g32_interleaved": getattr(
+                        text_cfg,
+                        "quarot_g32_interleaved",
+                        int(getattr(text_cfg, "moe_intermediate_size", 512)) % 256 == 0,
+                    ),
+                    "quarot_g32_input_sign_folded": getattr(
+                        text_cfg, "quarot_g32_input_sign_folded", False
+                    ),
+                    "quarot_g32_mid_sign_folded": getattr(
+                        text_cfg, "quarot_g32_mid_sign_folded", True
+                    ),
+                    "packed_modules_mapping": packed_modules_mapping,
+                    "hf_config": model_config.hf_config,
+                }
+            )
         return quant_cls()
 
     config_files = glob.glob(os.path.join(hf_folder, "*.json"))

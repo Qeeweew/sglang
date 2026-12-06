@@ -2149,6 +2149,30 @@ class ModelConfig:
                 with open(quant_config_file) as f:
                     quant_config_dict = json.load(f)
                 quant_cfg = self._parse_modelopt_quant_config(quant_config_dict)
+        if quant_cfg is None and not self.is_draft_model:
+            text_cfg = getattr(self.hf_config, "text_config", self.hf_config)
+            if (
+                getattr(text_cfg, "quarot_g32_format", None)
+                == "quarot_h32_int4_g32_v1"
+            ):
+                quant_cfg = {
+                    "quant_method": "quarot_g32",
+                    "quarot_g32_format": "quarot_h32_int4_g32_v1",
+                    "quarot_g32_interleaved": bool(
+                        getattr(
+                            text_cfg,
+                            "quarot_g32_interleaved",
+                            int(getattr(text_cfg, "moe_intermediate_size", 512)) % 256
+                            == 0,
+                        )
+                    ),
+                    "quarot_g32_input_sign_folded": bool(
+                        getattr(text_cfg, "quarot_g32_input_sign_folded", False)
+                    ),
+                    "quarot_g32_mid_sign_folded": bool(
+                        getattr(text_cfg, "quarot_g32_mid_sign_folded", True)
+                    ),
+                }
         return quant_cfg
 
     def _find_quant_modelslim_config(self):
@@ -2256,6 +2280,9 @@ class ModelConfig:
         if getattr(self.hf_config, "quantization_config", None) or getattr(
             self.hf_config, "compression_config", None
         ):
+            return True
+        text_cfg = getattr(self.hf_config, "text_config", self.hf_config)
+        if getattr(text_cfg, "quarot_g32_format", None) == "quarot_h32_int4_g32_v1":
             return True
 
         # Check for HuggingFace quantization config
@@ -2379,6 +2406,7 @@ class ModelConfig:
             "auto-round",
             "minimax_m3_nvfp4",
             "w8a16_g256",
+            "quarot_g32",
         ]
         compatible_quantization_methods = {
             "modelopt_fp8": ["modelopt"],
