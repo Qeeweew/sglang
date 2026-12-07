@@ -43,7 +43,10 @@ class _NPUOnlineWeightLoader:
         )
         if self.weight_name == "weight":
             source = ModelWeightParameter(
-                data=data, input_dim=1, output_dim=0, weight_loader=self.weight_loader
+                data=data,
+                input_dim=1,
+                output_dim=0,
+                weight_loader=getattr(current, "weight_loader", self.weight_loader),
             )
         else:
             source = Parameter(data, requires_grad=False)

@@ -144,6 +144,7 @@ def adapt_get_config(original_get_config):
             if fmt not in (None, "quarot_h32_int4_g32_v1"):
                 raise ValueError(f"unrecognized target MoE format: {fmt}")
             config._dsv41_g32 = bool(fmt) and not config._dsv41_is_draft
+            config._dsv41_mid_hadamard = int(getattr(text, "quarot_g32_mid_hadamard", 32))
         return config
 
     return get_config
@@ -165,9 +166,43 @@ def adapt_get_method(original_get_method):
                 SharedW8A8Method,
                 W8A16LinearMethod,
             )
+            from sglang.srt.layers.quantization.npu_mxfp4_utils import (
+                local_input_size,
+            )
+            from sglang.srt.layers.quantization.npu_w8a16_g256 import (
+                _local_output_size,
+            )
+            from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+            from sglang.srt.layers.quantization.utils import is_layer_skipped
+
+            if is_layer_skipped(
+                prefix,
+                getattr(config, "ignored_layers", None) or [],
+                fused_mapping=getattr(config, "packed_modules_mapping", None) or {},
+            ):
+                return UnquantizedLinearMethod()
 
             if getattr(config, "_dsv41_g32", False) and ".shared_experts." in prefix:
                 return SharedW8A8Method(interleaved=prefix.endswith(".down_proj"))
+
+            if hasattr(layer, "input_size") and hasattr(layer, "output_size"):
+                local_k = local_input_size(layer)
+                local_n = _local_output_size(layer)
+                if (
+                    local_k <= 0
+                    or local_k > 65535
+                    or local_k % 256 != 0
+                    or local_n <= 0
+                    or local_n % 128 != 0
+                ):
+                    logger.warning(
+                        "V4.1/910B W8A16 G256: keeping %s unquantized BF16 "
+                        "(local N=%d, K=%d not aligned to N128/K256).",
+                        prefix,
+                        local_n,
+                        local_k,
+                    )
+                    return UnquantizedLinearMethod()
             return W8A16LinearMethod()
         if enabled():
             from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -180,6 +215,7 @@ def adapt_get_method(original_get_method):
                 return ResidentMXFP4Method(
                     is_draft=config._dsv41_is_draft,
                     g32=getattr(config, "_dsv41_g32", False),
+                    mid_hadamard=getattr(config, "_dsv41_mid_hadamard", 32),
                 )
         return original_get_method(config, layer, prefix)
 
