@@ -25,7 +25,7 @@ QUAROT_G32_FORMAT = "quarot_h32_int4_g32_v1"
 
 
 def _env_dense_w8a16() -> bool:
-    return os.environ.get("SGLANG_QUAROT_G32_DENSE_W8A16", "0").strip().lower() in (
+    return os.environ.get("SGLANG_QUAROT_G32_DENSE_W8A16", "1").strip().lower() in (
         "1",
         "true",
         "yes",
@@ -56,6 +56,7 @@ class QuaRotG32Config(QuantizationConfig):
         interleaved: bool = True,
         input_sign_folded: bool = False,
         mid_sign_folded: bool = True,
+        mid_hadamard: int = 32,
         dense_w8a16: Optional[bool] = None,
         mtp_w8a16: Optional[bool] = None,
         ignored_layers: Optional[List[str]] = None,
@@ -70,11 +71,21 @@ class QuaRotG32Config(QuantizationConfig):
             raise ValueError(
                 "QuaRotG32Config currently expects input_sign_folded=False (untouched router/HC)"
             )
+        mid_hadamard = int(mid_hadamard)
+        if mid_hadamard not in (32, 128):
+            raise ValueError(
+                f"unsupported quarot_g32_mid_hadamard={mid_hadamard}, expected 32 or 128"
+            )
         self.quarot_format = quarot_format
         self.interleaved = bool(interleaved)
         self.input_sign_folded = bool(input_sign_folded)
         self.mid_sign_folded = bool(mid_sign_folded)
-        self.dense_w8a16 = _env_dense_w8a16() if dense_w8a16 is None else bool(dense_w8a16)
+        self.mid_hadamard = mid_hadamard
+        self.dense_w8a16 = (
+            (_env_dense_w8a16() and is_npu())
+            if dense_w8a16 is None
+            else bool(dense_w8a16)
+        )
         self.mtp_w8a16 = (
             (_env_mtp_w8a16() and is_npu())
             if mtp_w8a16 is None
@@ -144,6 +155,7 @@ class QuaRotG32Config(QuantizationConfig):
         interleaved = bool(_get("quarot_g32_interleaved", default_interleaved))
         input_sign_folded = bool(_get("quarot_g32_input_sign_folded", False))
         mid_sign_folded = bool(_get("quarot_g32_mid_sign_folded", True))
+        mid_hadamard = int(_get("quarot_g32_mid_hadamard", 32))
         dense_w8a16 = config.get("dense_w8a16", None)
         if dense_w8a16 is None and text_cfg is not None:
             dense_w8a16 = getattr(text_cfg, "quarot_g32_dense_w8a16", None)
@@ -162,6 +174,7 @@ class QuaRotG32Config(QuantizationConfig):
             interleaved=interleaved,
             input_sign_folded=input_sign_folded,
             mid_sign_folded=mid_sign_folded,
+            mid_hadamard=mid_hadamard,
             dense_w8a16=dense_w8a16,
             mtp_w8a16=mtp_w8a16,
             ignored_layers=ignored_layers,

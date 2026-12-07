@@ -294,11 +294,20 @@ def adapt_init(original):
         original(self, config, layer_id, quant_config, prefix, **kwargs)
         if self.is_dsv41 and enabled_for(quant_config):
             layer = self.wo_a
-            layer.weight.data = torch.empty_like(layer.weight, dtype=torch.int8)
-            method = W8A16LinearMethod()
-            method.setup(layer, (layer.weight.shape[0],))
-            method.batches = self.n_local_groups
-            layer.quant_method = method
+            n, k = layer.weight.shape
+            if 0 < k <= 65535 and k % 256 == 0 and n > 0 and n % 128 == 0:
+                layer.weight.data = torch.empty_like(layer.weight, dtype=torch.int8)
+                method = W8A16LinearMethod()
+                method.setup(layer, (layer.weight.shape[0],))
+                method.batches = self.n_local_groups
+                layer.quant_method = method
+            else:
+                logger.warning(
+                    "V4.1/910B W8A16 G256: keeping wo_a unquantized BF16 "
+                    "(local N=%d, K=%d not aligned to N128/K256).",
+                    n,
+                    k,
+                )
 
     return init
 
