@@ -47,6 +47,7 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
         super().__init__()
         self.quant_config = quant_config
         self.interleaved = bool(quant_config.interleaved)
+        self.mid_hadamard = int(getattr(quant_config, "mid_hadamard", 32))
         self.swiglu_limit: float = 0.0
         self.runner = None
 
@@ -80,6 +81,11 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
             raise ValueError(
                 f"QuaRot G32 interleaved=True requires local intermediate % 256 == 0, "
                 f"got {intermediate_size_per_partition}"
+            )
+        if intermediate_size_per_partition % self.mid_hadamard != 0:
+            raise ValueError(
+                f"QuaRot G32 mid_hadamard={self.mid_hadamard} requires local intermediate % "
+                f"{self.mid_hadamard} == 0, got {intermediate_size_per_partition}"
             )
 
         device = torch.device("npu", torch.npu.current_device())
@@ -117,10 +123,10 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
 
             dev_idx = device.index if device.index is not None else torch.npu.current_device()
             hb_w13_w = HostBuffer((e_local, (2 * i_local) * h // 2), device=dev_idx)
-            hb_w13_f = HostBuffer((e_local, (2 * i_local) * h // 64), device=dev_idx)
+            hb_w13_f = HostBuffer((e_local, (2 * i_local) * h // 32), device=dev_idx)
             hb_w13_c = HostBuffer((e_local, (2 * i_local) * 4), device=dev_idx)
             hb_w2_w = HostBuffer((e_local, h * i_local // 2), device=dev_idx)
-            hb_w2_f = HostBuffer((e_local, h * i_local // 64), device=dev_idx)
+            hb_w2_f = HostBuffer((e_local, h * i_local // 32), device=dev_idx)
             hb_w2_c = HostBuffer((e_local, h * 4), device=dev_idx)
             layer._quarot_host_buffers = (
                 hb_w13_w,
@@ -141,11 +147,11 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
             layer._quarot_meta["host_mapped_vram"] = True
         else:
             w13_packed = torch.empty((e_local, (2 * i_local) * h // 2), dtype=torch.uint8, device=device)
-            w13_factors = torch.empty((e_local, (2 * i_local) * h // 64), dtype=torch.uint8, device=device)
+            w13_factors = torch.empty((e_local, (2 * i_local) * h // 32), dtype=torch.uint8, device=device)
             w13_channel = torch.ones((e_local, 2 * i_local), dtype=torch.float32, device=device)
 
             w2_packed = torch.empty((e_local, h * i_local // 2), dtype=torch.uint8, device=device)
-            w2_factors = torch.empty((e_local, h * i_local // 64), dtype=torch.uint8, device=device)
+            w2_factors = torch.empty((e_local, h * i_local // 32), dtype=torch.uint8, device=device)
             w2_channel = torch.ones((e_local, h), dtype=torch.float32, device=device)
             layer._quarot_meta["host_mapped_vram"] = False
 
@@ -228,7 +234,7 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
         kind = "scale" if is_scale else "weight"
 
         if is_w13:
-            exp_cols = h // 64 + 4 if is_scale else h // 2
+            exp_cols = h // 32 + 4 if is_scale else h // 2
             if tuple(local_raw.shape) != (e_local, 2 * i_global, exp_cols):
                 raise ValueError(
                     f"unexpected {shard_id} shape {tuple(local_raw.shape)}, "
@@ -244,7 +250,7 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
             else:
                 local_raw = local_raw.contiguous()
         else:
-            exp_cols = i_global // 64 + 4 if is_scale else i_global // 2
+            exp_cols = i_global // 32 + 4 if is_scale else i_global // 2
             if tuple(local_raw.shape) != (e_local, h, exp_cols):
                 raise ValueError(
                     f"unexpected {shard_id} shape {tuple(local_raw.shape)}, "
@@ -254,7 +260,7 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
                 lo, hi = tp_rank * i_local, (tp_rank + 1) * i_local
                 if is_scale:
                     local_raw = torch.cat(
-                        (local_raw[:, :, lo // 64 : hi // 64], local_raw[:, :, -4:]),
+                        (local_raw[:, :, lo // 32 : hi // 32], local_raw[:, :, -4:]),
                         dim=-1,
                     ).contiguous()
                 else:
@@ -333,6 +339,7 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
             dtype=meta["params_dtype"],
             interleaved=self.interleaved,
             swiglu_limit=self.swiglu_limit,
+            mid_hadamard=self.mid_hadamard,
             w13_weights=(
                 layer.w13_weight.data,
                 layer.w13_weight_scale.data,
@@ -374,5 +381,6 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
             intermediate_size=meta["i_local"],
             interleaved=self.interleaved,
             swiglu_limit=self.swiglu_limit,
+            mid_hadamard=self.mid_hadamard,
         )
         return StandardCombineInput(hidden_states=out)

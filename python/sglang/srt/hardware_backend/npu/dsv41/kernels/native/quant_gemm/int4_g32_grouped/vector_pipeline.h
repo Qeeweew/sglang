@@ -23,11 +23,8 @@ __aicore__ inline void load(const Inputs &args, const Tile &tile, int step, int 
         wait_flag(PIPE_V, PIPE_MTE2, ::event_t(slot));
     asc_copy_gm2ub(raw, reinterpret_cast<__gm__ uint8_t *>(args.codes) + start / 2,
                    uint32_t(count / 2));
-    auto source = reinterpret_cast<__gm__ uint8_t *>(args.factors) + start / 64;
-    if constexpr (scale_bytes % 32 == 0)
-        asc_copy_gm2ub(factors, source, uint32_t(scale_bytes));
-    else
-        asc_copy_gm2ub_align(factors, source, 1, count / 64, 0, 0, 0, 0);
+    auto source = reinterpret_cast<__gm__ uint8_t *>(args.factors) + start / 32;
+    asc_copy_gm2ub(factors, source, uint32_t(count / 32));
     set_flag(PIPE_MTE2, PIPE_V, ::event_t(slot));
 }
 __aicore__ inline void decode(int step, int serial, int known) {
@@ -36,42 +33,39 @@ __aicore__ inline void decode(int step, int serial, int known) {
     auto factors = ub_ptr<uint8_t>(factor_base + slot * scale_slot);
     wait_flag(PIPE_MTE2, PIPE_V, ::event_t(slot));
     auto rank = ub_ptr<half>(rank_base);
-    auto small = ub_ptr<half>(small_base);
     auto expanded = ub_ptr<half>(expanded_base);
     auto decoded = ub_ptr<int8_t>(output_base + slot * elements);
     const uint8_t repeats = count / 128;
-    // Full-chunk repeats >= kVectorPipeLatency self-space rank/small/mul_cast without barriers.
+    // Full-chunk repeats >= kVectorPipeLatency self-space expanded/rank/mul_cast without barriers:
+    // Dual-phase asc_int82half populates BG0 (+0) & BG1 (+128) copies per atom (B2),
+    // asc_int42half writes rank (B1, 64..128 cyc >= 32), then asc_mul_cast_half2int8 pairs
+    // even rank(B1, BG0) x expanded+128(B2, BG1) and odd rank+128(B1, BG1) x expanded(B2, BG0)
+    // -> decoded(B0) for 0% Bank and 0% BG conflict on 100% of repeats!
     constexpr bool kBarrierFree =
         local % elements == 0 && elements / 128 >= arch2201::kVectorPipeLatency;
     if constexpr (!kBarrierFree)
         pipe_barrier(PIPE_V);
-    if constexpr (elements % (128 * group) == 0) {
-        asc_set_vector_mask(UINT64_MAX, UINT64_MAX);
-        asc_int42half(small, reinterpret_cast<__ubuf__ int4b_t *>(factors),
-                      uint8_t(count / (128 * group)), 1, 1, 8, 2);
-    } else {
-        asc_int42half(small, reinterpret_cast<__ubuf__ int4b_t *>(factors),
-                      uint32_t(count / group));
-        asc_set_vector_mask(UINT64_MAX, UINT64_MAX);
-    }
+    asc_set_vector_mask(UINT64_MAX, UINT64_MAX);
+    asc_int82half(expanded, reinterpret_cast<__ubuf__ int8_t *>(factors), uint8_t(count / 1024), 1,
+                  0, 16, 1);
+    asc_int82half(expanded + 128, reinterpret_cast<__ubuf__ int8_t *>(factors),
+                  uint8_t(count / 1024), 1, 0, 16, 1);
     asc_int42half(rank, reinterpret_cast<__ubuf__ int4b_t *>(raw), repeats, 1, 1, 8, 2);
     if (known < 0 || serial + slots < known * blocks)
         set_flag(PIPE_V, PIPE_MTE2, ::event_t(slot));
     if constexpr (!kBarrierFree)
         pipe_barrier(PIPE_V);
-    asc_set_vector_mask(0, UINT64_MAX);
-    for (int offset = 0; offset < 32; offset += 16)
-        asc_add_scalar(expanded + offset, small + offset, half(9), uint8_t(count / 1024), 2, 0, 8,
-                       2);
-    asc_set_vector_mask(UINT64_MAX, UINT64_MAX);
-    pipe_barrier(PIPE_V);
     if (serial >= slots)
         wait_flag(PIPE_MTE3, PIPE_V, ::event_t(slot));
 #pragma unroll
-    for (int atom = 0; atom < elements / 1024; ++atom)
-        if (atom * 1024 < count)
-            asc_mul_cast_half2int8(decoded + atom * 1024, rank + atom * 1024, expanded + atom * 128,
-                                   uint8_t(8), 1, 1, 1, 4, 8, 0);
+    for (int atom = 0; atom < elements / 1024; ++atom) {
+        if (atom * 1024 < count) {
+            asc_mul_cast_half2int8(decoded + atom * 1024, rank + atom * 1024,
+                                   expanded + atom * 256 + 128, uint8_t(4), 1, 1, 1, 8, 16, 0);
+            asc_mul_cast_half2int8(decoded + atom * 1024 + 128, rank + atom * 1024 + 128,
+                                   expanded + atom * 256, uint8_t(4), 1, 1, 1, 8, 16, 0);
+        }
+    }
     set_flag(PIPE_V, PIPE_MTE3, ::event_t(slot));
 }
 __aicore__ inline void publish(int &batch, int &in_batch, int &inner, int serial, int lane,
@@ -128,6 +122,8 @@ __aicore__ inline void finish_tile(const Inputs &args, const Tile &tile, int job
     asc_copy_gm2ub_align(token, reinterpret_cast<__gm__ float *>(args.token) + tile.row + offset, 1,
                          valid * 4, 0, 0, 0, 0);
     CrossCoreWaitFlag<2, PIPE_MTE2>(4 + (job & 1));
+    // Retire all prior decode() reads of rank_base (Bank 1) before MTE2 writes final_dot_base (Bank 1).
+    native_device::pipe_fence<PIPE_V, PIPE_MTE2, EVENT_ID7>();
     if constexpr (row_split)
         asc_copy_gm2ub(dot, source + offset * columns, uint32_t(valid * columns * 4));
     else
@@ -189,6 +185,7 @@ __aicore__ inline void finish_tile(const Inputs &args, const Tile &tile, int job
         asc_float2half_rn(out, value, uint32_t(valid * channels));
 #endif
     }
+    pipe_barrier(PIPE_V);
     set_flag(PIPE_V, PIPE_MTE2, ::event_t(6));
     native_device::pipe_fence<PIPE_V, PIPE_MTE3>(6);
     asc_copy_ub2gm(dst, out, uint16_t(valid), channels / 16, 0, uint16_t((width - channels) / 16));

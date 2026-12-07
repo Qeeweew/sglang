@@ -15,7 +15,7 @@ def pack_g32(codes, metadata):
         or depth < 256
         or depth % 64
         or width % 64
-        or metadata.shape != (width, depth // 64 + 4)
+        or metadata.shape != (width, depth // 32 + 4)
     ):
         raise ValueError("invalid signed INT4 G32 checkpoint")
     stripe = next(
@@ -32,13 +32,11 @@ def pack_g32(codes, metadata):
     slab[..., 0, :] = (even & 15) | (odd << 4)
     slab[..., 1, :] = (even >> 4) | (odd & 240)
     data = metadata.numpy()
-    nibbles = data[:, :-4].reshape(-1, stripe, groups // 2).transpose(0, 2, 1)
-    even, odd = nibbles[..., ::2], nibbles[..., 1::2]
-    factors = np.empty(even.shape[:-1] + (2, stripe // 2), np.uint8)
-    factors[..., 0, :] = (even & 15) | (odd << 4)
-    factors[..., 1, :] = (even >> 4) | (odd & 240)
+    factors = np.ascontiguousarray(
+        data[:, :-4].reshape(-1, stripe, groups).transpose(0, 2, 1)
+    )
     channel = data[:, -4:].copy().view("<f4").reshape(-1)
-    if not np.all(np.isfinite(channel) & (channel > 0)):
+    if not np.all(np.isfinite(channel) & (channel != 0)):
         raise ValueError("invalid INT4 channel scale")
     return tuple(
         torch.from_numpy(value.reshape(-1)) for value in (slab, factors, channel)

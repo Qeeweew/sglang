@@ -21,7 +21,7 @@ constexpr int weight_steps = panels * blocks;
 constexpr bool carry_weights = weight_steps >= slots;
 constexpr int lookahead = blocks + 1 < weight_steps ? blocks + 1 : weight_steps - 1;
 constexpr int dot_k = dot_depth(columns), chunks = (panel + dot_k - 1) / dot_k;
-constexpr int scale_bytes = elements / 64, scale_slot = (scale_bytes + 31) / 32 * 32;
+constexpr int scale_bytes = elements / 32, scale_slot = (scale_bytes + 31) / 32 * 32;
 constexpr int sync_batch_cap = max_sync_batch(depth, width);
 constexpr int prefill_sync_batch = panels % 2 == 0 && sync_batch_cap >= 2 ? 2 : 1;
 constexpr int result_offset = slots * sync_batch_cap * weight_bytes, result_bytes = rows * columns * 4;
@@ -30,23 +30,30 @@ constexpr int final_elements = rows * half_n;
 constexpr int kUbBank = arch2201::kUbBankBytes;
 constexpr int kBg = arch2201::kUbBankGroupBytes;
 constexpr int align_bg0(int x) { return (x + 2 * kBg - 1) & ~(2 * kBg - 1); }
-// Bank 0 (MTE3): output + final_out; Bank 1: final_dot; Bank 2 (MTE2/V): rank, raw, scales, epilogue.
+// Strict 3-Bank & Dual-Phase BG zero-conflict UB partition:
+// - Bank 0 (MTE3): output + final_out
+// - Bank 1: rank (during decode) / final_dot (during finish_tile, temporally disjoint via EVENT_ID7)
+// - Bank 2 (MTE2/V): raw, expanded (dual-phase 512B/atom: BG0 copy at +0, BG1 copy at +256B),
+//   factors (BG1), epilogue channel/token/broadcast
+// asc_mul_cast_half2int8 hits 3 distinct physical banks AND opposite BG0 x BG1 on 100% of repeats!
 constexpr int output_base = 0;
 constexpr int final_out_base = align_bg0(output_base + slots * elements);
 constexpr int final_dot_base = kUbBank;
-constexpr int rank_base = 2 * kUbBank;
-constexpr int raw_base = align_bg0(rank_base + elements * 2);
-constexpr int expanded_base = align_bg0(raw_base + elements) + kBg;
-constexpr int small_base = align_bg0(expanded_base + elements / 4);
-constexpr int factor_base = align_bg0(small_base + elements / 16) + kBg;
+constexpr int rank_base = kUbBank;
+constexpr int raw_base = 2 * kUbBank;
+constexpr int expanded_base = align_bg0(raw_base + elements);
+constexpr int factor_base = align_bg0(expanded_base + elements / 2) + kBg;
 constexpr int final_channel_base = align_bg0(factor_base + slots * scale_slot) + kBg;
 constexpr int final_token_base = align_bg0(final_channel_base + columns * 4);
 constexpr int final_broadcast_base = align_bg0(final_token_base + rows * 4) + kBg;
 static_assert(final_out_base + final_elements * 2 <= kUbBank &&
               final_dot_base + final_elements * 4 <= 2 * kUbBank &&
+              rank_base + elements * 2 <= 2 * kUbBank &&
               final_broadcast_base + rows * 8 * 4 <= arch2201::kUbBytes);
-static_assert((expanded_base & 511) == 256 && (small_base & 511) == 0 &&
-              (final_channel_base & 511) == 256 && (final_broadcast_base & 511) == 256);
+static_assert((rank_base & 511) == 0 && (raw_base & 511) == 0 && (expanded_base & 511) == 0 &&
+              (factor_base & 511) == 256 && (final_channel_base & 511) == 256 &&
+              (final_broadcast_base & 511) == 256);
+static_assert(elements % 1024 == 0 && scale_bytes % 32 == 0);
 static_assert(columns == packed || (merged_stripes && half_n == packed && elements % (packed * group) == 0));
 static_assert(slots * columns * dot_k <= arch2201::kL0BBytes &&
               slots * rows * dot_k <= arch2201::kL0ABytes);

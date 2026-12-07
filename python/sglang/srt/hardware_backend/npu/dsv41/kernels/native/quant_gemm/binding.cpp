@@ -583,7 +583,7 @@ void run(const at::Tensor &activation, const at::Tensor &codes, const at::Tensor
     };
     check_weight(channel, at::kFloat, {experts, width});
     check_weight(codes, at::kByte, {experts, width * depth / 2});
-    check_weight(factors, at::kByte, {experts, width * depth / 64});
+    check_weight(factors, at::kByte, {experts, width * depth / 32});
     check(token, at::kFloat, device, {count});
     const bool bf16 = output.scalar_type() == at::kBFloat16;
     check(output, bf16 ? at::kBFloat16 : at::kHalf, device, {count, width});
