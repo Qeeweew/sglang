@@ -132,9 +132,10 @@ def weight_packer(k, n, device):
 class ResidentMXFP4Method(FusedMoEMethodBase):
     fuse_routed_scaling_factor_in_topk = True
 
-    def __init__(self, *, g32=False, is_draft=False):
+    def __init__(self, *, g32=False, is_draft=False, mid_hadamard=32):
         self.g32 = g32
         self.is_draft = is_draft
+        self.mid_hadamard = int(mid_hadamard)
 
     def _weights(self, name):
         fields = ("packed", "scales", "channel") if self.g32 else ("packed", "scales")
@@ -187,7 +188,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
             fields = (
                 (
                     ("packed", elements // 2, torch.uint8),
-                    ("scales", elements // 64, torch.uint8),
+                    ("scales", elements // 32, torch.uint8),
                     ("channel", width, torch.float32),
                 )
                 if self.g32
@@ -283,7 +284,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
             else (self.h, self.global_i // (32 if scale else 2))
         )
         if scale and self.g32:
-            expected = (expected[0], expected[1] // 2 + 4)
+            expected = (expected[0], expected[1] + 4)
         if tuple(raw.shape) != expected:
             raise ValueError(
                 f"MXFP4 {shard_id} source shape {tuple(raw.shape)} != {expected}"
@@ -294,7 +295,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         elif self.tp == 1:
             shard = raw
         elif scale and self.g32:
-            shard = torch.cat((raw[:, lo // 64 : hi // 64], raw[:, -4:]), dim=1)
+            shard = torch.cat((raw[:, lo // 32 : hi // 32], raw[:, -4:]), dim=1)
         else:
             divisor = 32 if scale else 2
             shard = raw[:, lo // divisor : hi // divisor]
@@ -460,13 +461,18 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
                 and gate_up.dtype in (torch.bfloat16, torch.float16)
             ):
                 codes, scale = swiglu_h32_quant(
-                    gate_up, float(self.limit), count=count
+                    gate_up,
+                    float(self.limit),
+                    count=count,
+                    hadamard_size=self.mid_hadamard,
                 )
             else:
                 activation(self.i, limit=self.limit, dtype="bf16", prefix=True)(
                     gate_up, out=mid, rows=count
                 )
-                codes, scale = h32_quant(mid, True, count=count)
+                codes, scale = h32_quant(
+                    mid, True, count=count, hadamard_size=self.mid_hadamard
+                )
             projections.down.from_quantized(
                 codes,
                 scale,

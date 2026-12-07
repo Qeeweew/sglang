@@ -576,6 +576,9 @@ def _get_quant_config(
                     "quarot_g32_mid_sign_folded": getattr(
                         text_cfg, "quarot_g32_mid_sign_folded", True
                     ),
+                    "quarot_g32_mid_hadamard": int(
+                        getattr(text_cfg, "quarot_g32_mid_hadamard", 32)
+                    ),
                     "packed_modules_mapping": packed_modules_mapping,
                     "hf_config": model_config.hf_config,
                 }

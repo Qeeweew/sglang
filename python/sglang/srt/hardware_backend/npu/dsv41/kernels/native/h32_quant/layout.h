@@ -68,7 +68,7 @@ struct H32UbLayout {
           a_lo(0ULL),
           a_hi(align_up_u64(uint64_t(r) * uint64_t(w) * 2ULL, kUbBgPeriod) + kUbBgBytes),
           red0(align_up_u64(a_hi + uint64_t(r) * uint64_t(w) * 2ULL, kUbBgPeriod)),
-          bank0_end(red0 + align_up_u64(uint64_t(r) * uint64_t(r2_stride) * 4ULL, 32ULL)),
+          bank0_end(red0 + align_up_u64(uint64_t(r) * uint64_t(r1_stride) * 4ULL, 32ULL)),
           b_lo(kUbBankBytes),
           b_hi(kUbBankBytes + align_up_u64(uint64_t(r) * uint64_t(w) * 2ULL, kUbBgPeriod) +
                kUbBgBytes),
@@ -83,7 +83,7 @@ struct H32UbLayout {
           scales1(scales0 + uint64_t(kScaleBatchRows) * 4ULL),
           bank2_end(scales1 + uint64_t(kScaleBatchRows) * 4ULL) {}
 
-    constexpr bool valid() const {
+    constexpr bool valid(uint32_t hadamard_size = 32u) const {
         const uint64_t full_fp32 = uint64_t(batch_rows) * uint64_t(width) * 4ULL;
         const bool bank0_ok = bank0_end <= kUbBankBytes && full_fp32 <= red0;
         const bool bank1_ok =
@@ -93,8 +93,10 @@ struct H32UbLayout {
                            (a_hi & (kUbBgPeriod - 1ULL)) == kUbBgBytes &&
                            (b_lo & (kUbBgPeriod - 1ULL)) == 0ULL &&
                            (b_hi & (kUbBgPeriod - 1ULL)) == kUbBgBytes;
-        const bool panels_ok = batch_rows * (width / kPanelElements) <= 255u;
-        return bank0_ok && bank1_ok && bank2_ok && bg_ok && panels_ok;
+        const uint32_t panels = batch_rows * (width / kPanelElements);
+        const bool panels_ok = (hadamard_size == 128u ? 2u * panels : panels) <= 255u;
+        const bool reps_ok = (batch_rows * (width / 2u)) / 64u <= 255u;
+        return bank0_ok && bank1_ok && bank2_ok && bg_ok && panels_ok && reps_ok;
     }
 };
 
@@ -162,7 +164,7 @@ struct SwiGluH32UbLayout {
           scales1(scales0 + uint64_t(kScaleBatchRows) * 4ULL),
           bank2_end(scales1 + uint64_t(kScaleBatchRows) * 4ULL) {}
 
-    constexpr bool valid() const {
+    constexpr bool valid(uint32_t hadamard_size = 32u) const {
         const uint64_t full_fp32 = uint64_t(batch_rows) * uint64_t(width) * 4ULL;
         const bool bank0_ok = bank0_end <= kUbBankBytes && full_fp32 <= red0;
         const bool bank1_ok =
@@ -176,7 +178,8 @@ struct SwiGluH32UbLayout {
                            (b_hi & (kUbBgPeriod - 1ULL)) == kUbBgBytes &&
                            (tmp_lo & (kUbBgPeriod - 1ULL)) == kUbBgBytes &&
                            (tmp_hi & (kUbBgPeriod - 1ULL)) == 0ULL;
-        const bool panels_ok = batch_rows * (width / kPanelElements) <= 255u;
+        const uint32_t panels = batch_rows * (width / kPanelElements);
+        const bool panels_ok = (hadamard_size == 128u ? 2u * panels : panels) <= 255u;
         const bool reps_ok = (batch_rows * (width / 2u)) / 64u <= 255u;
         return bank0_ok && bank1_ok && bank2_ok && bg_ok && panels_ok && reps_ok;
     }

@@ -38,7 +38,7 @@ def _g32_stripe(depth: int, width: int) -> int:
 def pack_g32_experts(
     codes: torch.Tensor, metadata: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Vectorized CPU repack of [E, N, K//2] codes & [E, N, K//64+4] metadata into 1C2V G32 panels.
+    """Vectorized CPU repack of [E, N, K//2] codes & [E, N, K//32+4] metadata into 1C2V G32 panels.
 
     Matches int4_g32_a8.pack_g32 bit-for-bit without expanding weights to BF16/FP16.
     """
@@ -62,7 +62,7 @@ def pack_g32_experts(
         or depth > 8192
         or depth % 64 != 0
         or width % 64 != 0
-        or tuple(metadata.shape) != (experts, width, depth // 64 + 4)
+        or tuple(metadata.shape) != (experts, width, depth // 32 + 4)
     ):
         raise ValueError(
             f"invalid signed INT4 G32 expert geometry: codes={tuple(codes.shape)}, "
@@ -81,23 +81,19 @@ def pack_g32_experts(
     slab[..., 1, :] = (even >> 4) | (odd & 240)
 
     meta_np = metadata.contiguous().numpy()
-    nibbles = (
+    factors = np.ascontiguousarray(
         meta_np[:, :, :-4]
-        .reshape(experts, width // stripe, stripe, groups // 2)
+        .reshape(experts, width // stripe, stripe, groups)
         .transpose(0, 1, 3, 2)
     )
-    even_f, odd_f = nibbles[..., ::2], nibbles[..., 1::2]
-    factors = np.empty(even_f.shape[:-1] + (2, stripe // 2), np.uint8)
-    factors[..., 0, :] = (even_f & 15) | (odd_f << 4)
-    factors[..., 1, :] = (even_f >> 4) | (odd_f & 240)
 
     channel = np.ascontiguousarray(meta_np[:, :, -4:]).view("<f4").reshape(experts, width)
-    if not np.all(np.isfinite(channel) & (channel > 0)):
-        raise ValueError("invalid non-finite or non-positive INT4 G32 channel scale")
+    if not np.all(np.isfinite(channel) & (channel != 0)):
+        raise ValueError("invalid non-finite or zero INT4 G32 channel scale")
 
     return (
         torch.from_numpy(slab.reshape(experts, width * depth // 2)),
-        torch.from_numpy(factors.reshape(experts, width * depth // 64)),
+        torch.from_numpy(factors.reshape(experts, width * depth // 32)),
         torch.from_numpy(channel),
     )
 
@@ -111,7 +107,7 @@ def pack_g32_experts_into(
     *,
     chunk_experts: int = 32,
 ) -> None:
-    """Stream-repack CPU [E, N, K//2] + [E, N, K//64+4] into pre-allocated NPU G32 buffers."""
+    """Stream-repack CPU [E, N, K//2] + [E, N, K//32+4] into pre-allocated NPU G32 buffers."""
     experts = int(codes.shape[0])
     step = max(1, int(chunk_experts))
     for start in range(0, experts, step):
@@ -201,6 +197,7 @@ class QuaRotG32MoEOp:
         swiglu_limit: float,
         w13_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         w2_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        mid_hadamard: int = 32,
     ) -> None:
         """Pre-compile all Ascend C kernels and pre-allocate workspaces before NPU Graph capture."""
         dev_idx = _device_index(device)
@@ -215,6 +212,7 @@ class QuaRotG32MoEOp:
             bf16,
             bool(interleaved),
             bool(clipped),
+            int(mid_hadamard),
         )
         if key in self._prepared:
             return
@@ -233,9 +231,13 @@ class QuaRotG32MoEOp:
             )
 
             # 1. Precompile h32_quant and swiglu_h32_quant
-            lib.precompile_h32_quant(int(hidden_size), bf16, False)
+            lib.precompile_h32_quant(int(hidden_size), bf16, False, 32)
             lib.precompile_swiglu_h32_quant(
-                int(intermediate_size), bf16, bool(interleaved), bool(clipped)
+                int(intermediate_size),
+                bf16,
+                bool(interleaved),
+                bool(clipped),
+                int(mid_hadamard),
             )
 
             # 2. Precompile int4_g32_a8 (w13 and w2)
@@ -286,6 +288,7 @@ class QuaRotG32MoEOp:
         intermediate_size: int,
         interleaved: bool,
         swiglu_limit: float,
+        mid_hadamard: int = 32,
     ) -> torch.Tensor:
         rows, hidden_size = x.shape
         top_k = int(topk_ids.shape[1])
@@ -335,7 +338,7 @@ class QuaRotG32MoEOp:
             False,
         )
 
-        # 5. Fused SwiGLU + H32 + INT8 quant (reads live valid row count metadata[1:2] on device)
+        # 5. Fused SwiGLU + H32/H128 + INT8 quant (reads live valid row count metadata[1:2] on device)
         mid_codes = torch.empty(
             (slots, intermediate_size), dtype=torch.int8, device=device
         )
@@ -347,6 +350,7 @@ class QuaRotG32MoEOp:
             float(swiglu_limit),
             metadata[1:2],
             bool(interleaved),
+            int(mid_hadamard),
         )
 
         # 6. Down INT4 G32 grouped GEMM -> BF16/FP16 [T*K, H]
@@ -378,6 +382,7 @@ class QuaRotG32MoEOp:
         intermediate_size: int,
         interleaved: bool,
         swiglu_limit: float = 0.0,
+        mid_hadamard: int = 32,
     ) -> torch.Tensor:
         if x.shape[0] == 0:
             return torch.empty_like(x)
@@ -404,6 +409,7 @@ class QuaRotG32MoEOp:
                 intermediate_size=intermediate_size,
                 interleaved=interleaved,
                 swiglu_limit=swiglu_limit,
+                mid_hadamard=mid_hadamard,
             )
 
         out = torch.empty_like(x_c)
@@ -419,5 +425,6 @@ class QuaRotG32MoEOp:
                 intermediate_size=intermediate_size,
                 interleaved=interleaved,
                 swiglu_limit=swiglu_limit,
+                mid_hadamard=mid_hadamard,
             )
         return out

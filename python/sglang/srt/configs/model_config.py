@@ -2176,6 +2176,9 @@ class ModelConfig:
                     "quarot_g32_mid_sign_folded": bool(
                         getattr(text_cfg, "quarot_g32_mid_sign_folded", True)
                     ),
+                    "quarot_g32_mid_hadamard": int(
+                        getattr(text_cfg, "quarot_g32_mid_hadamard", 32)
+                    ),
                 }
         return quant_cfg
 
