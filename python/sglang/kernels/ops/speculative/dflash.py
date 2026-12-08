@@ -4,6 +4,11 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
+from sglang.srt.utils import is_npu
+
+_is_npu = is_npu()
+
 
 @triton.jit
 def _prepare_dflash_mamba_commit_kernel(
@@ -431,7 +436,13 @@ def compute_dflash_correct_drafts_and_bonus(
     if block_size <= 0:
         raise ValueError(f"block_size must be positive, got {block_size}.")
 
-    if candidates.is_cuda:
+    if block_size == 1:
+        return (
+            torch.zeros(bs, dtype=torch.int32, device=candidates.device),
+            target_predict[:, 0].to(torch.int64).contiguous(),
+        )
+
+    if not _is_npu and inputs_on_cuda(candidates):
         num_correct_drafts = torch.empty(
             bs, dtype=torch.int32, device=candidates.device
         )
@@ -442,7 +453,7 @@ def compute_dflash_correct_drafts_and_bonus(
             num_correct_drafts,
             bonus_tokens,
             block_size,
-            BLOCK=triton.next_power_of_2(max(block_size - 1, 1)),
+            BLOCK=max(8, triton.next_power_of_2(max(block_size - 1, 1))),
         )
         return num_correct_drafts, bonus_tokens
 

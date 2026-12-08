@@ -248,6 +248,28 @@ class DSparkVerifyPlanner:
     def hetero_cost_model(self) -> "HeteroMoEDSparkCostModel":
         return self._hetero_cost_model
 
+    def static_adaptive_candidate_steps(self) -> list[int]:
+        if not self._hetero_cost_model.is_active():
+            return [self.gamma]
+        steps = {
+            max(0, min(self.gamma, int(s)))
+            for s in self._hetero_cost_model.policy.candidate_steps
+        }
+        steps.add(self.gamma)
+        return sorted(steps)
+
+    def select_static_verify_steps(self, batch_size: int) -> int:
+        if not self._hetero_cost_model.is_active():
+            return self.gamma
+        return (
+            self._hetero_cost_model.recommended_max_verify_len(
+                batch_size=batch_size,
+                min_verify_len=1,
+                max_verify_len=self.gamma + 1,
+            )
+            - 1
+        )
+
     def observe_verify_complete(
         self,
         num_correct_drafts_per_req: Sequence[int],
@@ -353,6 +375,7 @@ class DSparkVerifyPlanner:
     def note_non_decode_step(self) -> None:
         if self._budget_planner is not None:
             self._budget_planner.note_non_decode_step()
+        self._hetero_cost_model.on_prefill()
 
     def plans_verify_budget(self, *, num_reqs: int) -> bool:
         """Whether a verify budget can shrink a decode step of ``num_reqs``
@@ -1001,9 +1024,13 @@ class VerifyBudgetDecision(msgspec.Struct):
     predicted_theta: Optional[float] = None
 
 
-def _dspark_hetero_env_enabled() -> bool:
+def _dspark_hetero_env_enabled() -> Optional[bool]:
     raw = os.environ.get("SGLANG_DSPARK_HETERO_ADAPTIVE", "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return None
 
 
 def _default_dspark_candidate_steps(gamma: int) -> list[int]:
@@ -1106,8 +1133,9 @@ class HeteroMoEDSparkCostModel:
     def is_active(self) -> bool:
         if self._force_active is not None:
             return bool(self._force_active)
-        if _dspark_hetero_env_enabled():
-            return True
+        env_override = _dspark_hetero_env_enabled()
+        if env_override is not None:
+            return env_override
         return self._telemetry.snapshot().offload_enabled
 
     def observe_step(

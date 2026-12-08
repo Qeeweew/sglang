@@ -160,6 +160,7 @@ class TargetHiddenKvInjector:
         final_pos: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
         iteration_ids: Optional[IterationIds] = None,
+        iteration_cols: Optional[Cols] = None,
     ) -> None:
         self._inject(
             target_hidden=target_hidden,
@@ -171,6 +172,7 @@ class TargetHiddenKvInjector:
             final_pos=final_pos,
             target_hidden_is_projected=target_hidden_is_projected,
             iteration_ids=iteration_ids,
+            iteration_cols=iteration_cols,
         )
 
     def _inject(
@@ -185,6 +187,7 @@ class TargetHiddenKvInjector:
         final_pos: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
         iteration_ids: Optional[IterationIds] = None,
+        iteration_cols: Optional[Cols] = None,
         swa_loc: Optional[torch.Tensor] = None,
     ) -> None:
         if target_hidden is None or target_hidden.numel() == 0:
@@ -236,7 +239,9 @@ class TargetHiddenKvInjector:
 
         if iteration_ids is not None:
             swa_loc = iteration_ids.write_ids(
-                self.draft_model_runner.runner_ids, kind=IdSpaceKind.SLIDING_WINDOW
+                self.draft_model_runner.runner_ids,
+                kind=IdSpaceKind.SLIDING_WINDOW,
+                cols=iteration_cols,
             )
         if swa_loc is not None:
             swa_loc = swa_loc.to(device=device, dtype=torch.int64, non_blocking=True)

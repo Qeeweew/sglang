@@ -63,7 +63,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._decode_runner = cuda_graph_runner
         self._graphs: Dict[Any, Any] = {}
         self._outputs: Dict[Any, Any] = {}
-        self._pool = None
+        self._pool = getattr(cuda_graph_runner, "_shared_graph_pool", None)
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
         self._tp_group = get_parallel().tp_group

@@ -24,13 +24,14 @@ def _metadata(self, fb, in_capture=False):
     batch, rows = fb.batch_size, fb.input_ids.numel()
     info = fb.spec_info
     width = int(getattr(info, "draft_token_num", 6))
-    if width != 6 or rows != batch * width:
+    if width < 1 or rows != batch * width:
         raise ValueError(
-            "910B DSpark target verify requires six linear input rows per request"
+            f"910B DSpark target verify requires width >= 1 linear input rows per request "
+            f"(got width={width}, batch={batch}, rows={rows})"
         )
     if getattr(info, "ragged_verify_layout", None) is not None:
         raise ValueError(
-            "910B DSpark target verify currently uses the static six-row schedule"
+            "910B DSpark target verify currently uses static uniform-width schedules"
         )
     grouped = group_cp2_dp2.decode_step(fb)
     meta = self._bucket(batch, rows, "verify", with_queries=not grouped)
@@ -269,20 +270,18 @@ def _commit(self, commit_lens, req_pool_indices=None, *, folded=False):
         and bool(((counts < 0) | (counts > meta.verify_width)).any())
     ):
         raise ValueError(
-            "commit_lens must count 0..6 verified inputs, never the sampled bonus"
+            f"commit_lens must count 0..{meta.verify_width} verified inputs, "
+            "never the sampled bonus"
         )
     if not folded and (meta.verify_sources or meta.verify_window is not None):
-        resources = None
-        if getattr(meta, "group_decode", None) is not None:
-            # Commits run in stream order. Share capture scratch across buckets
-            # as the live batch shrinks.
-            if not hasattr(self, "_group_commit_capture"):
-                self._group_commit_capture = (
-                    torch.npu.Stream(device=self.device),
-                    torch.npu.graph_pool_handle(),
-                )
-            resources = self._group_commit_capture
-        graph = _commit_graph(meta, self.device, resources)
+        # Commits run in stream order. Share one capture stream and graph pool
+        # across verify buckets (multi-width static schedules and group decode).
+        if not hasattr(self, "_verify_commit_capture"):
+            self._verify_commit_capture = (
+                torch.npu.Stream(device=self.device),
+                torch.npu.graph_pool_handle(),
+            )
+        graph = _commit_graph(meta, self.device, self._verify_commit_capture)
         accepted = meta.verify_commit_lens
         accepted.zero_()
         accepted[: counts.numel()].copy_(counts, non_blocking=True)
@@ -300,6 +299,32 @@ def _commit(self, commit_lens, req_pool_indices=None, *, folded=False):
     statuses = {number: record.status for number, record in meta.verify_sources.items()}
     meta.verify_committed_generation = meta.verify_generation
     return statuses
+
+
+def _precapture_commit_graphs(self) -> int:
+    """Eagerly capture _commit_graph for all prepared static verify buckets."""
+    buckets = getattr(self, "buckets", None)
+    if not buckets:
+        return 0
+    captured = 0
+    for key, meta in buckets.items():
+        if len(key) < 3 or key[2] != "verify":
+            continue
+        if not hasattr(meta, "verify_sources"):
+            continue
+        if not (meta.verify_sources or meta.verify_window is not None):
+            continue
+        if any(rec.provisional is None for rec in meta.verify_sources.values()):
+            continue
+        if not hasattr(self, "_verify_commit_capture"):
+            self._verify_commit_capture = (
+                torch.npu.Stream(device=self.device),
+                torch.npu.graph_pool_handle(),
+            )
+        meta.verify_requests.zero_()
+        _commit_graph(meta, self.device, self._verify_commit_capture)
+        captured += 1
+    return captured
 
 
 def adapt_metadata(original_meta):

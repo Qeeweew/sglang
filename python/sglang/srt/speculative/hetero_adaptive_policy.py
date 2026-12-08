@@ -729,6 +729,7 @@ class AdaptiveStepRecord:
     cache_hit_rate: float
     active_experts_est: float
     timestamp_s: float
+    executed_steps: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -1150,6 +1151,7 @@ class HeteroStepSlot:
             cache_hit_rate=snap.hit_rate,
             active_experts_est=active_experts_est,
             timestamp_s=now_s,
+            executed_steps=eff_steps,
         )
         return switched, record
 

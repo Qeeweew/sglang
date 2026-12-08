@@ -42,6 +42,13 @@ class DSV41AttentionBackend(AttentionBackend):
 
         return _commit(self, lengths)
 
+    def precapture_verify_commit_graphs(self) -> int:
+        from sglang.srt.hardware_backend.npu.dsv41.dspark.verify import (
+            _precapture_commit_graphs,
+        )
+
+        return _precapture_commit_graphs(self)
+
     def __init__(self, runner):
         from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import PositionQuant
 

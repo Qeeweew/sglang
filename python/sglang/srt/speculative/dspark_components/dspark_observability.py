@@ -129,7 +129,7 @@ class DecodeStepObservation(msgspec.Struct):
     confidence: Optional[torch.Tensor]
     req_pool_indices: torch.Tensor
     prefix_lens: torch.Tensor
-    draft_tokens: torch.Tensor
+    draft_tokens: Optional[torch.Tensor]
     bonus_tokens: torch.Tensor
     correct_len: torch.Tensor
     cap_trim_lens: torch.Tensor
@@ -322,12 +322,13 @@ class DsparkInfoDumper:
         tensors: dict[str, torch.Tensor] = {
             "req_pool_indices": obs.req_pool_indices,
             "prefix_lens": obs.prefix_lens,
-            "draft_tokens": obs.draft_tokens,
             "bonus_tokens": obs.bonus_tokens,
             "correct_len": obs.correct_len,
             "cap_trim_lens": obs.cap_trim_lens,
             "commit_lens": obs.commit_lens,
         }
+        if obs.draft_tokens is not None:
+            tensors["draft_tokens"] = obs.draft_tokens
         if obs.verify_lens is not None:
             tensors["verify_lens"] = obs.verify_lens
         if obs.confidence is not None:
@@ -440,7 +441,7 @@ class DsparkInfoDumper:
     ) -> list[ReqDetail]:
         req_ids = host["req_pool_indices"].tolist()
         prefixes = host["prefix_lens"].tolist()
-        draft_rows = host["draft_tokens"].tolist()
+        draft_rows = host["draft_tokens"].tolist() if "draft_tokens" in host else None
         bonus = host["bonus_tokens"].tolist()
         correct = host["correct_len"].tolist()
         cap_trim = host["cap_trim_lens"].tolist()
@@ -456,8 +457,9 @@ class DsparkInfoDumper:
 
         reqs: list[ReqDetail] = []
         for row in range(bs):
+            row_drafts = [] if draft_rows is None else [int(t) for t in draft_rows[row]]
             verify_len = (
-                self.verify_num_draft_tokens
+                (len(row_drafts) + 1)
                 if verify_lens is None
                 else int(verify_lens[row])
             )
@@ -471,7 +473,7 @@ class DsparkInfoDumper:
                     correct_drafts=int(correct[row]),
                     cap_trim=int(cap_trim[row]),
                     bonus_token=int(bonus[row]),
-                    draft_tokens=[int(t) for t in draft_rows[row]],
+                    draft_tokens=row_drafts,
                     confidence=(
                         None
                         if conf_rows is None
@@ -698,7 +700,10 @@ class ConfidenceMetricsProbe:
                 )
                 self._compact_warned = True
             return
-        if confidence_raw is None:
+        if (
+            confidence_raw is None
+            or verify_ids_2d.shape[1] != self.verify_num_draft_tokens
+        ):
             return
 
         target_predict = torch.argmax(target_logits, dim=-1).view(
@@ -829,7 +834,7 @@ class DsparkStepObservers:
         confidence: Optional[torch.Tensor],
         confidence_raw: Optional[torch.Tensor],
         prefix_lens: torch.Tensor,
-        draft_tokens: torch.Tensor,
+        draft_tokens: Optional[torch.Tensor],
         draft_block,
         sampling_info,
         correct_len: torch.Tensor,
@@ -856,7 +861,13 @@ class DsparkStepObservers:
             target_logits=target_logits,
             bs=bs,
         )
-        if self._block_accept_recorder is not None and not proposal_folded:
+        if (
+            self._block_accept_recorder is not None
+            and not proposal_folded
+            and draft_block is not None
+            and draft_tokens is not None
+            and draft_tokens.shape[1] == self._gamma
+        ):
             self._block_accept_recorder.observe_verify_step(
                 forward_ct=forward_ct,
                 rids=[req.rid for req in reqs],
@@ -945,7 +956,10 @@ class DsparkStepObservers:
     ) -> None:
         if not self._sts_collect_path:
             return
-        if confidence_raw is None:
+        if (
+            confidence_raw is None
+            or verify_ids_2d.shape[1] != self._verify_num_draft_tokens
+        ):
             return
         if self._sts_recorder is None:
             self._sts_recorder = StsDataRecorder(

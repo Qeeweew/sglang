@@ -30,7 +30,7 @@ import dataclasses
 import inspect
 import logging
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Callable, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
 
 import torch
 import tqdm
@@ -315,6 +315,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         speculative_num_steps: Optional[int] = None,
         speculative_num_draft_tokens: Optional[int] = None,
         record_nolora_graph: bool = False,
+        graph_pool: Optional[Any] = None,
     ):
         super().__init__(model_runner)
         # The env only opts in to the automatic LoRA variant pair; explicit
@@ -538,6 +539,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         if self.require_gathered_buffer:
             assert self.require_mlp_tp_gather or self.require_attn_tp_gather
+
+        # Optional shared device graph memory pool (e.g. multi-width verify runners).
+        self._shared_graph_pool = graph_pool
 
         # Select device capabilities before allocating static inputs.
         self.backend = resolve_decode_backend(self)
