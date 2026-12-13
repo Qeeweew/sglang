@@ -90,7 +90,7 @@ __aicore__ inline void publish(int &batch, int &in_batch, int &inner, int serial
     }
 }
 
-template <bool row_split>
+template <bool row_split, bool deferred = false>
 __aicore__ inline void finish_tile(const Inputs &args, const Tile &tile, int job, int lane,
                                    __gm__ int8_t *bridge, const Tile *ahead) {
     constexpr int channels = row_split ? columns : half_n;
@@ -98,7 +98,8 @@ __aicore__ inline void finish_tile(const Inputs &args, const Tile &tile, int job
     const int offset = row_split ? lane * split : 0;
     const int valid = row_split ? (lane ? tile.valid - split : split) : tile.valid;
     const int first_col = row_split ? 0 : lane * half_n;
-    auto dot = ub_ptr<int32_t>(final_dot_base);
+    const bool short_result = !row_split || (defer_short_results && tile.valid <= fractal_rows);
+    auto dot = ub_ptr<int32_t>(short_result ? short_dot_base : final_dot_base);
     auto value = reinterpret_cast<__ubuf__ float *>(dot);
 #if A8_BF16
     using Output = bfloat16_t;
@@ -110,7 +111,7 @@ __aicore__ inline void finish_tile(const Inputs &args, const Tile &tile, int job
     auto token = ub_ptr<float>(final_token_base);
     auto broadcast = ub_ptr<float>(final_broadcast_base);
     auto source =
-        reinterpret_cast<__gm__ int32_t *>(bridge + result_offset + (job & 1) * result_bytes);
+        reinterpret_cast<__gm__ int32_t *>(bridge + result_position(tile.valid, job));
     auto dst = reinterpret_cast<__gm__ Output *>(args.output) + int64_t(tile.row + offset) * width +
                tile.col + first_col;
     if (job)
@@ -121,9 +122,10 @@ __aicore__ inline void finish_tile(const Inputs &args, const Tile &tile, int job
                    uint32_t(channels * 4));
     asc_copy_gm2ub_align(token, reinterpret_cast<__gm__ float *>(args.token) + tile.row + offset, 1,
                          valid * 4, 0, 0, 0, 0);
-    CrossCoreWaitFlag<2, PIPE_MTE2>(4 + (job & 1));
-    // Retire all prior decode() reads of rank_base (Bank 1) before MTE2 writes final_dot_base (Bank 1).
-    native_device::pipe_fence<PIPE_V, PIPE_MTE2, EVENT_ID7>();
+    CrossCoreWaitFlag<2, PIPE_MTE2>(4 + (job & fix_flag_mask));
+    // Only full epilogues reuse the decoder's rank buffer.
+    if (!short_result)
+        native_device::pipe_fence<PIPE_V, PIPE_MTE2, EVENT_ID7>();
     if constexpr (row_split)
         asc_copy_gm2ub(dot, source + offset * columns, uint32_t(valid * columns * 4));
     else
@@ -131,7 +133,8 @@ __aicore__ inline void finish_tile(const Inputs &args, const Tile &tile, int job
     set_flag(PIPE_MTE2, PIPE_V, ::event_t(6));
     if constexpr (carry_weights) {
         if (ahead)
-            load(args, *ahead, lookahead, (job + slots) * weight_steps + lookahead, lane);
+            load(args, *ahead, lookahead,
+                 (job + slots + int(deferred)) * weight_steps + lookahead, lane);
     }
     wait_flag(PIPE_MTE2, PIPE_V, ::event_t(6));
     asc_set_vector_mask(UINT64_MAX, UINT64_MAX);
@@ -185,20 +188,21 @@ __aicore__ inline void finish_tile(const Inputs &args, const Tile &tile, int job
         asc_float2half_rn(out, value, uint32_t(valid * channels));
 #endif
     }
-    pipe_barrier(PIPE_V);
+    // These events also retire the conversion before UB reuse and DMA.
     set_flag(PIPE_V, PIPE_MTE2, ::event_t(6));
     native_device::pipe_fence<PIPE_V, PIPE_MTE3>(6);
     asc_copy_ub2gm(dst, out, uint16_t(valid), channels / 16, 0, uint16_t((width - channels) / 16));
     set_flag(PIPE_MTE3, PIPE_V, ::event_t(6));
 }
+template <bool deferred = false>
 __aicore__ inline void finish(const Inputs &args, const Tile &tile, int job, int lane,
                               __gm__ int8_t *bridge, const Tile *ahead = nullptr) {
     if constexpr (rows > fractal_rows) {
-        if (tile.valid > fractal_rows) {
-            finish_tile<true>(args, tile, job, lane, bridge, ahead);
+        if (tile.valid > (defer_short_results ? 1 : fractal_rows)) {
+            finish_tile<true, deferred>(args, tile, job, lane, bridge, ahead);
             return;
         }
     }
-    finish_tile<false>(args, tile, job, lane, bridge, ahead);
+    finish_tile<false, deferred>(args, tile, job, lane, bridge, ahead);
 }
 } // namespace int4_g32_a8
