@@ -366,6 +366,14 @@ extern "C" void qwen4_sigmoid_mul_launch(void *stream, uint32_t blocks, uint8_t 
                            gate_stride_row, gate_stride_head);
 }
 
+extern "C" void qwen4_shared_gate_linear_launch(void *stream, uint8_t *input, uint8_t *weight,
+                                                uint8_t *out, uint32_t rows, uint32_t k) {
+    static thread_local native_jit::Kernel kernel(
+        "qwen4_shared_gate_linear", "qwen4_ple/shared_gate_linear.asc",
+        std::vector<std::string>{"--cce-auto-sync=off"}, 1);
+    kernel.launch_persistent(stream, 1, input, weight, out, rows, k);
+}
+
 extern "C" void qwen4_shared_expert_gate_launch(void *stream, uint32_t workers, uint8_t *x,
                                                  uint8_t *gate, uint8_t *out, int64_t rows,
                                                  int64_t width) {
