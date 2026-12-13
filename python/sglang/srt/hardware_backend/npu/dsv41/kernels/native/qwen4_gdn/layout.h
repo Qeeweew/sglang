@@ -62,9 +62,11 @@ template <uint32_t kG> struct GatedRmsNormPlan {
 // ---------------------------------------------------------------------------
 // 2. Causal Conv1D (3-bank zero-conflict, strided input support, 40-AIV L-split)
 // ---------------------------------------------------------------------------
-template <uint32_t kK> struct CausalConv1dPlan {
+template <uint32_t kK, bool kPrefill = false> struct CausalConv1dPlan {
     static constexpr uint32_t kTileC = 128u;
-    static constexpr uint32_t kTileT = 32u;
+    // In prefill, three groups of 16 rows amortize vector fences while keeping both
+    // BF16 windows, outputs and K <= 8 weights within the first UB bank.
+    static constexpr uint32_t kTileT = kPrefill ? 48u : 32u;
     static constexpr uint32_t kWinT = kTileT + (kK - 1u);
     static constexpr uint32_t kWinBfBytes = align_up(kWinT * kTileC * 2u, kVecBlockBytes);
     static constexpr uint32_t kWinF32Bytes = align_up(kWinT * kTileC * 4u, kVecBlockBytes);
