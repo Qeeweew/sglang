@@ -44,14 +44,16 @@ def torch_qsa_mqa_prefill(
     row_ends: torch.Tensor,
     score_scale: Optional[float] = None,
 ) -> torch.Tensor:
-    """Torch reference for packed, variable-length prefill MQA."""
+    """Packed prefill reference. NPU defaults to the unscaled sum of ReLU scores."""
 
     _validate_q(q)
     _validate_k(k)
     if q.shape[-1] != k.shape[-1]:
         raise ValueError("QSA query and key head dimensions must match")
     scores = torch.einsum("mhd,nd->mnh", q.float(), k[:, 0].float())
-    logits = torch.relu(scores).sum(dim=-1) / (score_scale or math.sqrt(q.shape[-1]))
+    logits = torch.relu(scores).sum(dim=-1)
+    if not _is_npu or score_scale is not None:
+        logits = logits / (score_scale or math.sqrt(q.shape[-1]))
     columns = torch.arange(k.shape[0], device=q.device).unsqueeze(0)
     valid = (columns >= row_starts.to(q.device).reshape(-1, 1)) & (
         columns < row_ends.to(q.device).reshape(-1, 1)
@@ -87,7 +89,7 @@ def torch_qsa_mqa_decode(
     max_model_len: int,
     score_scale: Optional[float] = None,
 ) -> torch.Tensor:
-    """Torch reference for variable-length paged decode MQA."""
+    """Paged decode reference. NPU defaults to the unscaled sum of ReLU scores."""
 
     _validate_decode_inputs(q, k_cache, page_table, context_lens)
     batch = q.shape[0]
@@ -97,7 +99,9 @@ def torch_qsa_mqa_decode(
         batch, total, q.shape[-1]
     )
     scores = torch.einsum("bhd,bnd->bnh", q.float(), gathered.float())
-    scores = torch.relu(scores).sum(dim=-1) / (score_scale or math.sqrt(q.shape[-1]))
+    scores = torch.relu(scores).sum(dim=-1)
+    if not _is_npu or score_scale is not None:
+        scores = scores / (score_scale or math.sqrt(q.shape[-1]))
     positions = torch.arange(total, device=q.device).unsqueeze(0)
     scores.masked_fill_(
         positions >= context_lens.to(q.device).reshape(-1, 1), -float("inf")

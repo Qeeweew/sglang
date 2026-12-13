@@ -892,21 +892,13 @@ class QwenSparseAttnBackend(AttentionBackend):
             compress_group_ring_locs=compress_group_ring_locs,
             extend_rope_matrix=extend_rope_matrix,
             defer_block_expansion=(
-                (
+                defer_prefill
+                or (
                     self._can_defer_block_expansion(forward_batch.forward_mode)
                     and decode_logical_positions is not None
                 )
-                or (
-                    _is_npu
-                    and not decode_like
-                    and prefill_tp_layout is None
-                    and forward_batch.attn_cp_metadata is None
-                    and not self.should_capture_mtp_sparse_indices(forward_batch)
-                    and self.qsa_profile is not None
-                    and self.compress_ratio == 4
-                    and self.qsa_profile.block_topk == 512
-                )
             ),
+            prefill_physical_page_size=physical_page_size,
             prefill_sequence_lengths_cpu=prefill_sequence_lengths_cpu,
         )
         return QwenSparseAttnMetadata(
@@ -1848,10 +1840,20 @@ class QwenSparseAttnBackend(AttentionBackend):
         save_kv_cache: bool = True,
         topk_indices: Optional[torch.Tensor] = None,
         output_gate: Optional[torch.Tensor] = None,
+        qsa_indices_are_physical: bool = False,
         **kwargs,
     ) -> Tuple[torch.Tensor, bool]:
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
+        if qsa_indices_are_physical and not (
+            _is_npu
+            and self.forward_metadata is not None
+            and self.forward_metadata.indexer_metadata.prefill_physical_page_size
+            and not self.forward_metadata.is_cuda_graph
+            and not self._is_speculative_paged_mode(forward_batch.forward_mode)
+            and topk_indices.shape[1] == self.qsa_profile.budget + self.compress_ratio - 1
+        ):
+            raise ValueError("Unexpected physical QSA slots outside packed NPU prefill")
         if getattr(
             forward_batch, "attn_cp_metadata", None
         ) is not None and is_cp_active(forward_batch):

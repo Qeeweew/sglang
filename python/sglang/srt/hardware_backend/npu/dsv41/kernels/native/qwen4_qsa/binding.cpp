@@ -96,10 +96,8 @@ void qwen4_qsa_mqa_packed(const at::Tensor &q, const at::Tensor &k, const at::Te
     track(out, stream);
     track(workspace, stream);
 
-    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
     qwen4_qsa_mqa_packed_launch(stream.stream(), cube_cores, ptr(q), ptr(k2d), ptr(row_starts),
-                                ptr(row_ends), ptr(out), ptr(workspace), M, N, u32(Hq), u32(D),
-                                inv_sqrt_d);
+                                ptr(row_ends), ptr(out), ptr(workspace), M, N, u32(Hq), u32(D));
 }
 
 void qwen4_qsa_mqa_paged(const at::Tensor &q, const at::Tensor &k_cache,
@@ -146,16 +144,15 @@ void qwen4_qsa_mqa_paged(const at::Tensor &q, const at::Tensor &k_cache,
     track(out, stream);
     track(workspace, stream);
 
-    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
     qwen4_qsa_mqa_paged_launch(stream.stream(), cube_cores, ptr(q), ptr(k_flat), ptr(page_table),
                                ptr(context_lens), ptr(out), ptr(workspace), M, max_pages,
                                max_model_len, total_slots, rows_per_request, u32(Hq), u32(D),
-                               u32(page_size), inv_sqrt_d);
+                               u32(page_size));
 }
 
-void qwen4_qsa_mqa_packed_topk(const at::Tensor &q, const at::Tensor &k,
-                               const at::Tensor &row_starts, const at::Tensor &row_ends,
-                               const at::Tensor &out, const at::Tensor &workspace) {
+void check_packed_topk(const at::Tensor &q, const at::Tensor &k, const at::Tensor &row_starts,
+                       const at::Tensor &row_ends, const at::Tensor &out,
+                       const at::Tensor &workspace, int64_t width) {
     const auto dev = q.device();
     check(q, at::kBFloat16, dev);
     check(k, at::kBFloat16, dev);
@@ -163,11 +160,19 @@ void qwen4_qsa_mqa_packed_topk(const at::Tensor &q, const at::Tensor &k,
                       "packed QSA TopK requires q [M, 4, 128]");
     TORCH_CHECK_VALUE(k.dim() == 2 && k.size(1) == q.size(2) && k.size(0) <= INT32_MAX,
                       "packed QSA TopK requires k [N, 128] with int32 row indices");
-    const auto M = q.size(0), N = k.size(0);
+    const auto M = q.size(0);
     check(row_starts, at::kInt, dev, {M});
     check(row_ends, at::kInt, dev, {M});
-    check(out, at::kInt, dev, {M, 512});
+    check(out, at::kInt, dev, {M, width});
     check(workspace, at::kByte, dev);
+}
+
+void qwen4_qsa_mqa_packed_topk(const at::Tensor &q, const at::Tensor &k,
+                               const at::Tensor &row_starts, const at::Tensor &row_ends,
+                               const at::Tensor &out, const at::Tensor &workspace) {
+    check_packed_topk(q, k, row_starts, row_ends, out, workspace, 512);
+    const auto dev = q.device();
+    const auto M = q.size(0), N = k.size(0);
     disjoint({out, workspace}, {q, k, row_starts, row_ends});
     if (M == 0)
         return;
@@ -184,8 +189,49 @@ void qwen4_qsa_mqa_packed_topk(const at::Tensor &q, const at::Tensor &k,
     for (const auto &t : {q, k, row_starts, row_ends, out, workspace})
         track(t, stream);
     qwen4_qsa_mqa_packed_topk_launch(stream.stream(), cube_cores, ptr(q), ptr(k), ptr(row_starts),
-                                     ptr(row_ends), ptr(out), ptr(workspace), M, N,
-                                     1.0f / std::sqrt(static_cast<float>(q.size(2))));
+                                     ptr(row_ends), ptr(out), ptr(workspace), M, N);
+}
+
+void qwen4_qsa_mqa_packed_topk_physical(
+    const at::Tensor &q, const at::Tensor &k, const at::Tensor &row_starts,
+    const at::Tensor &row_ends, const at::Tensor &out, const at::Tensor &workspace,
+    const at::Tensor &query_positions, const at::Tensor &sequence_ids,
+    const at::Tensor &sequence_lengths, const std::optional<at::Tensor> &row_map,
+    const at::Tensor &table, int64_t page_size) {
+    check_packed_topk(q, k, row_starts, row_ends, out, workspace, 2051);
+    const auto dev = q.device();
+    const auto M = q.size(0), N = k.size(0);
+    check(query_positions, at::kInt, dev, {M});
+    check(sequence_ids, at::kInt, dev, {M});
+    check(sequence_lengths, at::kInt, dev);
+    TORCH_CHECK_VALUE(sequence_lengths.dim() == 1, "sequence_lengths must be [B]");
+    const auto B = sequence_lengths.size(0);
+    if (row_map)
+        check(*row_map, at::kInt, dev, {B});
+    check(table, at::kInt, dev);
+    TORCH_CHECK_VALUE(table.dim() == 2 && page_size >= 4 && page_size <= 4096 &&
+                          (page_size & (page_size - 1)) == 0 && table.size(1) > 0 &&
+                          table.size(1) <= page_size * 4096,
+                      "packed physical QSA requires at most 4096 power-of-two pages");
+    // All token positions compared by the AIV must be exact in FP32.
+    TORCH_CHECK_VALUE(N > 0 && N <= 4000000, "invalid packed physical key count");
+    disjoint({out, workspace}, {q, k, row_starts, row_ends, query_positions, sequence_ids,
+                                sequence_lengths, row_map, table});
+    if (M == 0)
+        return;
+    c10_npu::NPUGuard guard(dev);
+    const uint32_t cores = u32(core_count(q.get_device(), true));
+    TORCH_CHECK_VALUE(uint64_t(workspace.numel()) >= qwen4_qsa::mqa_packed_topk_ws_bytes(cores),
+                      "packed physical QSA workspace too small");
+    auto stream = c10_npu::getCurrentNPUStream(q.get_device());
+    for (const auto &t : {q, k, row_starts, row_ends, out, workspace, query_positions,
+                          sequence_ids, sequence_lengths, table})
+        track(t, stream);
+    track(row_map, stream);
+    qwen4_qsa_mqa_packed_topk_physical_launch(
+        stream.stream(), cores, ptr(q), ptr(k), ptr(row_starts), ptr(row_ends), ptr(out),
+        ptr(workspace), ptr(query_positions), ptr(sequence_ids), ptr(sequence_lengths), ptr(row_map),
+        ptr(table), M, N, B, table.size(0), table.size(1), page_size);
 }
 
 void qwen4_qsa_mqa_paged_topk(const at::Tensor &q, const at::Tensor &k_cache,
@@ -234,11 +280,10 @@ void qwen4_qsa_mqa_paged_topk(const at::Tensor &q, const at::Tensor &k_cache,
     track(out, stream);
     track(workspace, stream);
 
-    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
     qwen4_qsa_mqa_paged_topk_launch(stream.stream(), cube_cores, vector_cores, ptr(q), ptr(k_flat),
                                     ptr(page_table), ptr(context_lens), ptr(out), ptr(workspace), M,
                                     max_pages, max_model_len, total_slots, rows_per_request,
-                                    u32(Hq), u32(D), u32(page_size), u32(topk), inv_sqrt_d);
+                                    u32(Hq), u32(D), u32(page_size), u32(topk));
 }
 
 void qwen4_qsa_sparse_attn(const at::Tensor &q, const at::Tensor &k_cache,
@@ -714,6 +759,11 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("qwen4_qsa_mqa_packed_topk(Tensor q, Tensor k, Tensor row_starts, Tensor row_ends, "
           "Tensor(a!) out, Tensor(b!) workspace) -> ()",
           &qwen4_qsa_mqa_packed_topk);
+    m.def("qwen4_qsa_mqa_packed_topk_physical(Tensor q, Tensor k, Tensor row_starts, "
+          "Tensor row_ends, Tensor(a!) out, Tensor(b!) workspace, Tensor query_positions, "
+          "Tensor sequence_ids, Tensor sequence_lengths, Tensor? row_map, Tensor table, "
+          "int page_size) -> ()",
+          &qwen4_qsa_mqa_packed_topk_physical);
     m.def("qwen4_qsa_mqa_paged_topk(Tensor q, Tensor k_cache, Tensor page_table, "
           "Tensor context_lens, Tensor(a!) out, Tensor(b!) workspace, int max_model_len, "
           "int page_size, int rows_per_request=1) -> ()",

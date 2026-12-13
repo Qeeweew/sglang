@@ -16,8 +16,7 @@ pytestmark = pytest.mark.skipif(not is_npu(), reason="Ascend 910B NPU required")
 def _ref_mqa_packed(q, k, rs, re):
     qf = q.cpu().double()
     kf = k.cpu().double()
-    scale = 1.0 / math.sqrt(q.shape[-1])
-    scores = torch.matmul(qf, kf.t()) * scale
+    scores = torch.matmul(qf, kf.t())
     logits = F.relu(scores).sum(dim=1).float()
     cols = torch.arange(k.shape[0]).unsqueeze(0)
     valid = (cols >= rs.cpu().unsqueeze(1)) & (cols < re.cpu().unsqueeze(1))
@@ -29,7 +28,6 @@ def _ref_mqa_paged(q, k_cache, pt, ctx, max_model_len):
     num_pages, page_size = k_cache.shape[0], k_cache.shape[1]
     k_flat = k_cache.cpu().reshape(num_pages * page_size, d).double()
     qf = q.cpu().double()
-    scale = 1.0 / math.sqrt(d)
     out = torch.full((m, max_model_len), float("-inf"), dtype=torch.float32)
     pt_c = pt.cpu()
     ctx_c = ctx.cpu()
@@ -40,7 +38,7 @@ def _ref_mqa_paged(q, k_cache, pt, ctx, max_model_len):
             continue
         slots = [int(pt_c[i, p // page_size]) * page_size + (p % page_size) for p in range(c)]
         ks = k_flat[slots]  # [c, D]
-        s = torch.matmul(qf[i], ks.t()) * scale  # [Hq, c]
+        s = torch.matmul(qf[i], ks.t())  # [Hq, c]
         out[i, :c] = F.relu(s).sum(dim=0).float()
     return out
 
@@ -1378,3 +1376,180 @@ def test_qsa_mqa_packed_topk_late_nonfinite():
     actual = qsa_mqa_packed_topk(*args, 512)
     assert actual is not None
     assert torch.equal(actual.cpu(), expected)
+
+
+def test_qsa_mqa_unscaled_tie_and_physical_order():
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+        qsa_mqa_packed,
+        qsa_mqa_packed_topk,
+        qsa_mqa_packed_topk_physical,
+        qsa_mqa_paged,
+        qsa_mqa_paged_topk,
+    )
+    from sglang.srt.layers.attention.qsa.mqa import (
+        torch_qsa_mqa_decode,
+        torch_qsa_mqa_prefill,
+    )
+
+    # The former per-head FP32 multiply made 2*s + 5*s greater
+    # than 3*s + 4*s. With unscaled sums the earlier key wins the tie.
+    q = torch.zeros((1, 4, 128), dtype=torch.bfloat16)
+    q[0, 0, 0] = q[0, 1, 1] = q[0, 2, 2] = 1
+    k = torch.zeros((1024, 1, 128), dtype=torch.bfloat16)
+    k[0, 0, :3] = torch.tensor([3, 4, -8])
+    k[1, 0, :3] = torch.tensor([2, 5, -1])
+    starts = torch.tensor([0], dtype=torch.int32)
+    ends = torch.tensor([1024], dtype=torch.int32)
+    pt = torch.arange(64, dtype=torch.int32).view(1, 64)
+    for ref in (
+        torch_qsa_mqa_prefill(q, k, starts, ends),
+        torch_qsa_mqa_decode(q, k.view(64, 16, 1, 128), pt, ends, 1024),
+    ):
+        assert ref[0, :2].tolist() == [7.0, 7.0]
+    q, k, starts, ends, pt = [x.npu() for x in (q, k, starts, ends, pt)]
+    kc = k.view(64, 16, 1, 128)
+    packed = qsa_mqa_packed(q, k, starts, ends)
+    paged = qsa_mqa_paged(q, kc, pt, ends, 1024)
+    assert packed.cpu()[0, :2].tolist() == paged.cpu()[0, :2].tolist() == [7.0, 7.0]
+    for idx in (
+        qsa_mqa_packed_topk(q, k, starts, ends, 512),
+        qsa_mqa_paged_topk(q, kc, pt, ends, 1024, topk=512),
+    ):
+        assert idx is not None and idx.cpu()[0, :2].tolist() == [0, 1]
+    table = torch.arange(4096, dtype=torch.int32, device="npu").view(1, -1)
+    slots = qsa_mqa_packed_topk_physical(
+        q, k, starts, ends, ends * 4 - 1, starts, ends * 4, table, page_size=64
+    )
+    assert slots is not None and slots.cpu()[0, :8].tolist() == list(range(8))
+
+    # With 511 higher scores, the same tie determines membership at rank 512.
+    k[2:513, 0, 0] = 8
+    selected = qsa_mqa_packed_topk(q, k, starts, ends, 512).cpu()
+    assert selected[0].tolist() == list(range(2, 513)) + [0]
+    slots = qsa_mqa_packed_topk_physical(
+        q, k, starts, ends, ends * 4 - 1, starts, ends * 4, table, page_size=64
+    )
+    assert slots.cpu()[0, 2044:].tolist() == [0, 1, 2, 3, -1, -1, -1]
+
+
+@pytest.mark.parametrize("page_size,width", [(4, 83), (64, 4099), (64, 262144)])
+def test_qsa_mqa_packed_topk_physical_and_graph(page_size, width):
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+        qsa_expand_blocks_to_physical,
+        qsa_mqa_packed_topk,
+        qsa_mqa_packed_topk_physical,
+    )
+
+    torch.manual_seed(115)
+    rows, keys = 337, 3077
+    q = torch.randn(rows, 4, 128, dtype=torch.bfloat16)
+    k = torch.randn(keys, 1, 128, dtype=torch.bfloat16)
+    k[1301, 0, 0] = float("nan")
+    k[-1, 0, 1] = float("inf")
+    rs = torch.arange(rows, dtype=torch.int32) % 13
+    re = torch.full_like(rs, keys)
+    re[:5] = rs[:5] + torch.tensor([0, 1, 511, 512, 513])
+    re[16:32] = rs[16:32]
+    sid = torch.arange(rows, dtype=torch.int32) % 5
+    sid[6:8] = torch.tensor([-1, 5])
+    lengths = torch.tensor([width, width + 12, min(width, 64), 0, width], dtype=torch.int32)
+    row_map = torch.tensor([2, 0, 1, 2, -1], dtype=torch.int32)
+    pos = torch.minimum((re - rs) * 4 + (sid % 4) - 1, torch.full_like(rs, width + 10))
+    pos[:4] = torch.tensor([2, 5, 6, 7])
+    tokens = torch.arange(width, dtype=torch.int32)
+    pages = (width + page_size - 1) // page_size
+    table = torch.stack([
+        ((tokens // page_size * 3 + i) % pages) * page_size + tokens % page_size
+        for i in range(3)
+    ])
+    stream = torch.npu.Stream()
+    with torch.npu.stream(stream):
+        q, k, rs, re, sid, lengths, row_map, pos, table = [
+            t.npu() for t in (q, k, rs, re, sid, lengths, row_map, pos, table)
+        ]
+
+        def fused():
+            return qsa_mqa_packed_topk_physical(
+                q, k, rs, re, pos, sid, lengths, table, page_size=page_size, row_map=row_map
+            )
+
+        def reference():
+            ids = qsa_mqa_packed_topk(q, k, rs, re, 512)
+            assert ids is not None
+            return qsa_expand_blocks_to_physical(
+                ids, pos, lengths, table, 4, 2048, sequence_ids=sid,
+                row_map=row_map, page_size=page_size,
+            )
+
+        actual = fused()
+        assert actual is not None and actual.shape == (rows, 2051)
+        assert torch.equal(actual.cpu(), reference().cpu())
+        assert qsa_mqa_packed_topk_physical(
+            q, k, rs, re, pos, sid, lengths, table, page_size=3, row_map=row_map
+        ) is None
+
+    if width == 4099:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream, auto_dispatch_capture=True):
+            replayed = fused()
+        assert replayed is not None
+        with torch.npu.stream(stream):
+            for size in (0, 513, 2701):
+                q.normal_()
+                k.normal_()
+                re.copy_(rs + size)
+                pos.fill_(4 * size + 2)
+                row_map.copy_(row_map.roll(1))
+                table.add_(page_size)
+                graph.replay()
+                assert torch.equal(replayed.cpu(), reference().cpu())
+
+
+@pytest.mark.parametrize("keys", [3840, 3841, 4096, 4097, 4353, 4609])
+@pytest.mark.parametrize("rows", [16, 29])
+def test_qsa_mqa_packed_topk_staggered_scans(rows, keys):
+    """Every pair has a different first scan and may end with a partial one."""
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+        qsa_expand_blocks_to_physical,
+        qsa_mqa_packed_topk,
+        qsa_mqa_packed_topk_physical,
+    )
+
+    # Exact scores with many ties. Starts straddle the first four scan
+    # boundaries and a later scan. Row zero forces the full tile count.
+    q = torch.zeros((rows, 4, 128), dtype=torch.bfloat16)
+    q[:, 0, 0] = torch.arange(rows) % 3 - 1
+    k = torch.zeros((keys, 128), dtype=torch.bfloat16)
+    k[:, 0] = (torch.arange(keys) * 7) % 47 - 23
+    offsets = [0, 255, 256, 257, 511, 512, 513, 767, 768, 769, 1023, 1024,
+               1025, 2047, 2048, 2049]
+    starts = torch.tensor((offsets * 2)[:rows], dtype=torch.int32)
+    ends = keys - torch.arange(rows, dtype=torch.int32) % 11
+    ends[5] = starts[5]
+    ends[7] = starts[7] + 1
+    ends[12:15] = starts[12:15] + torch.tensor([511, 512, 513])
+    ref = torch.full((rows, 512), -1, dtype=torch.int32)
+    for i, (lo, hi) in enumerate(zip(starts.tolist(), ends.tolist())):
+        scores = (q[i, 0, 0].float() * k[lo:hi, 0].float()).relu()
+        ids = scores.argsort(descending=True, stable=True)[:512]
+        ref[i, : len(ids)] = ids.to(torch.int32)
+
+    pos = (ends - starts) * 4 + torch.arange(rows, dtype=torch.int32) % 4 - 1
+    seq = torch.zeros_like(pos)
+    length = torch.tensor([keys * 4 + 3], dtype=torch.int32)
+    table = torch.arange(int(length[0]), dtype=torch.int32).view(1, -1)
+    q, k, starts, ends, pos, seq, length, table = [
+        x.npu() for x in (q, k, starts, ends, pos, seq, length, table)
+    ]
+    args = q, k, starts, ends
+    assert torch.equal(_select_packed(*args, fused=False).cpu(), ref)
+    expected = qsa_expand_blocks_to_physical(
+        ref.npu(), pos, length, table, 4, 2048, sequence_ids=seq, page_size=64
+    )
+    for _ in range(2):
+        actual = qsa_mqa_packed_topk(*args, 512)
+        assert actual is not None and torch.equal(actual.cpu(), ref)
+        slots = qsa_mqa_packed_topk_physical(
+            *args, pos, seq, length, table, page_size=64
+        )
+        assert slots is not None and torch.equal(slots.cpu(), expected.cpu())

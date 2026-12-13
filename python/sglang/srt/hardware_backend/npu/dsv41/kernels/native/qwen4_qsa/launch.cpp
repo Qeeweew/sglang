@@ -56,13 +56,15 @@ native_jit::Kernel &mqa_paged_entry(uint32_t Hq, uint32_t D, uint32_t page_size,
 
 // Packed and paged share the 1C2V pipeline. Specialize the address mapping
 // separately, including its thread-local kernel cache, before graph capture.
-template <bool Packed>
+template <bool Packed, bool Physical = false>
 native_jit::Kernel &mqa_topk_entry(uint32_t Hq, uint32_t D, uint32_t page_size, uint32_t topk,
                                          uint32_t cube_cores) {
     static thread_local native_jit::ActualEntries<5> entries;
     const native_jit::ActualEntries<5>::Key key{Hq, D, page_size, topk, cube_cores};
     return entries.get(key, [&] {
         const char *prefix = Packed ? "qwen4_qsa_mqa_packed_topk_" : "qwen4_qsa_mqa_paged_topk_";
+        if constexpr (Physical)
+            prefix = "qwen4_qsa_mqa_packed_topk_physical_";
         std::string tag = prefix + std::to_string(Hq) + "_" +
                           std::to_string(D) + "_" + std::to_string(page_size) + "_" +
                           std::to_string(topk) + "_" + std::to_string(cube_cores);
@@ -74,6 +76,8 @@ native_jit::Kernel &mqa_topk_entry(uint32_t Hq, uint32_t D, uint32_t page_size, 
                                        "-DQWEN4_QSA_WORKERS=" + std::to_string(cube_cores)};
         if constexpr (Packed)
             flags.emplace_back("-DQWEN4_QSA_PACKED_TOPK=1");
+        if constexpr (Physical)
+            flags.emplace_back("-DQWEN4_QSA_PHYSICAL_TOPK=1");
         return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/mqa_paged_topk.asc",
                                                     std::move(flags), cube_cores);
     });
@@ -221,13 +225,13 @@ extern "C" void qwen4_qsa_expand_blocks_launch(void *stream, uint32_t blocks, ui
 extern "C" void qwen4_qsa_mqa_packed_launch(void *stream, uint32_t cube_cores, uint8_t *q,
                                             uint8_t *k, uint8_t *row_starts, uint8_t *row_ends,
                                             uint8_t *out, uint8_t *ws, int64_t M, int64_t N,
-                                            uint32_t Hq, uint32_t D, float inv_sqrt_d) {
+                                            uint32_t Hq, uint32_t D) {
     const uint32_t q_tile = qwen4_qsa::mqa_packed_q_tile(Hq);
     const int64_t q_tiles = (M + int64_t(q_tile) - 1) / int64_t(q_tile);
     const int64_t eff_strips = qwen4_qsa::mqa_packed_eff_strips(M, N, q_tile, cube_cores);
     mqa_packed_entry(Hq, D, cube_cores)
         .launch_persistent(stream, uint64_t(q_tiles * eff_strips), q, k, row_starts, row_ends, out,
-                           ws, M, N, inv_sqrt_d);
+                           ws, M, N);
 }
 
 extern "C" void qwen4_qsa_mqa_paged_launch(void *stream, uint32_t cube_cores, uint8_t *q,
@@ -235,25 +239,35 @@ extern "C" void qwen4_qsa_mqa_paged_launch(void *stream, uint32_t cube_cores, ui
                                            uint8_t *context_lens, uint8_t *out, uint8_t *ws,
                                            int64_t M, int64_t max_pages, int64_t max_model_len,
                                            int64_t total_slots, int64_t rows_per_request,
-                                           uint32_t Hq, uint32_t D, uint32_t page_size,
-                                           float inv_sqrt_d) {
+                                           uint32_t Hq, uint32_t D, uint32_t page_size) {
     // Launch all cube_cores so small-group partitioning covers every core lane.
     const uint64_t task_blocks = std::max<uint64_t>(uint64_t(M), uint64_t(cube_cores));
     mqa_paged_entry(Hq, D, page_size, cube_cores)
         .launch_persistent(stream, task_blocks, q, k_cache, page_table, context_lens, out, ws, M,
-                           max_pages, max_model_len, total_slots, rows_per_request, inv_sqrt_d);
+                           max_pages, max_model_len, total_slots, rows_per_request);
 }
 
 extern "C" void qwen4_qsa_mqa_packed_topk_launch(
     void *stream, uint32_t cube_cores, uint8_t *q, uint8_t *k, uint8_t *row_starts,
-    uint8_t *row_ends, uint8_t *out, uint8_t *ws, int64_t M, int64_t N, float inv_sqrt_d) {
+    uint8_t *row_ends, uint8_t *out, uint8_t *ws, int64_t M, int64_t N) {
     // The packed layout reuses the two metadata pointers for absolute
     // [start, end) ranges. A row has one owner and needs no split reduction.
     constexpr uint32_t hq = 4, depth = 128, page_size = 4, topk = 512;
     const uint64_t tasks = std::max<uint64_t>(uint64_t(M), cube_cores);
     mqa_topk_entry<true>(hq, depth, page_size, topk, cube_cores)
         .launch_persistent(stream, tasks, q, k, row_starts, row_ends, out, ws, M, N, N, N, M,
-                           int64_t(1), inv_sqrt_d);
+                           int64_t(1));
+}
+
+extern "C" void qwen4_qsa_mqa_packed_topk_physical_launch(
+    void *stream, uint32_t cube_cores, uint8_t *q, uint8_t *k, uint8_t *row_starts,
+    uint8_t *row_ends, uint8_t *out, uint8_t *ws, uint8_t *qpos, uint8_t *sids, uint8_t *slens,
+    uint8_t *row_map, uint8_t *table, int64_t M, int64_t N, int64_t B, int64_t R, int64_t W,
+    int64_t page_size) {
+    const uint64_t tasks = std::max<uint64_t>(uint64_t(M), cube_cores);
+    mqa_topk_entry<true, true>(4, 128, 4, 512, cube_cores)
+        .launch_persistent(stream, tasks, q, k, row_starts, row_ends, out, ws, qpos, sids, slens,
+                           row_map, table, B, R, W, page_size, M, N, N, N, M, int64_t(1));
 }
 
 extern "C" void qwen4_qsa_mqa_paged_topk_launch(void *stream, uint32_t cube_cores,
@@ -263,14 +277,13 @@ extern "C" void qwen4_qsa_mqa_paged_topk_launch(void *stream, uint32_t cube_core
                                                 int64_t max_pages, int64_t max_model_len,
                                                 int64_t total_slots, int64_t rows_per_request,
                                                 uint32_t Hq, uint32_t D, uint32_t page_size,
-                                                uint32_t topk, float inv_sqrt_d) {
+                                                uint32_t topk) {
     const int64_t max_splits =
         qwen4_qsa::mqa_paged_topk_max_splits(M, rows_per_request, Hq, cube_cores);
     const uint64_t task_blocks = std::max<uint64_t>(uint64_t(M), uint64_t(cube_cores));
     mqa_topk_entry<false>(Hq, D, page_size, topk, cube_cores)
         .launch_persistent(stream, task_blocks, q, k_cache, page_table, context_lens, out, ws, M,
-                           max_pages, max_model_len, total_slots, rows_per_request, max_splits,
-                           inv_sqrt_d);
+                           max_pages, max_model_len, total_slots, rows_per_request, max_splits);
     if (max_splits > 1) {
         const uint64_t rank_off =
             qwen4_qsa::mqa_paged_topk_rank_offset(cube_cores, Hq, D, page_size);

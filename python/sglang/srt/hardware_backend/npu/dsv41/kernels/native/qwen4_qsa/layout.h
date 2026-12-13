@@ -354,7 +354,8 @@ struct MqaPagedTopkPlan {
     static constexpr uint32_t ub_ids = Packed ? ub_scores_end : ub_sum_end;
     static constexpr uint32_t ub_seq = align_up(ub_ids + kScan * 4u, 256u);
     static constexpr uint32_t ub_mask = align_up(ub_seq + kScan * 4u, 256u);
-    static constexpr uint32_t ub_filt_scores = align_up(ub_mask + 256u, 256u);
+    static constexpr uint32_t kMaskBytes = Packed ? kLocalQ * kScan / 8u : 256u;
+    static constexpr uint32_t ub_filt_scores = align_up(ub_mask + kMaskBytes, 256u);
     static constexpr uint32_t ub_filt_ids = align_up(ub_filt_scores + kScan * 4u, 256u);
     static constexpr uint32_t ub_out_ids = align_up(ub_filt_ids + kScan * 4u, 256u);
     static constexpr uint32_t ub_bank0_end = ub_out_ids + TopK * 4u;
