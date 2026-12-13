@@ -1207,21 +1207,26 @@ def test_qsa_graph_metadata_1m_active_and_skip():
     assert meta.sequence_lengths[:2].cpu().tolist() == [257, W - 3]
 
 
-
-
-
-def _select_packed(q, k, starts, ends, *, fused, defer=True):
+def _select_packed(q, k, starts, ends, *, defer=True):
     from types import SimpleNamespace
 
-    from sglang.srt.environ import envs
     from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 
     indexer = SimpleNamespace(block_topk=512, token_topk=2048, compress_ratio=4)
     lengths = (ends - starts) * 4 + 1
-    with envs.SGLANG_QSA_FUSED_PREFILL.override(fused):
-        return QSAIndexer.select_prefill_tokens(
-            indexer, q, k, starts, ends, lengths - 1, lengths, defer_expansion=defer
-        )
+    return QSAIndexer.select_prefill_tokens(
+        indexer, q, k, starts, ends, lengths - 1, lengths, defer_expansion=defer
+    )
+
+
+def _select_packed_fallback(q, k, starts, ends, *, defer=True):
+    from unittest.mock import patch
+
+    from sglang.srt.hardware_backend.npu.qwen4 import qsa
+
+    # An unavailable packed kernel returns None and must use materialized logits.
+    with patch.object(qsa, "qsa_mqa_packed_topk", return_value=None):
+        return _select_packed(q, k, starts, ends, defer=defer)
 
 
 @pytest.mark.parametrize(
@@ -1251,16 +1256,16 @@ def test_qsa_mqa_packed_topk_order_and_expansion(rows, keys, monkeypatch):
     starts = starts.repeat_interleave(2).npu()[::2]
     ends = ends.repeat_interleave(2).npu()[::2]
     args = q, k, starts, ends
-    expected = _select_packed(*args, fused=False)
-    expanded = _select_packed(*args, fused=False, defer=False)
+    expected = _select_packed_fallback(*args)
+    expanded = _select_packed_fallback(*args, defer=False)
     assert torch.equal(expected.cpu(), ref)
 
     def no_fallback(*args, **kwargs):
         pytest.fail("eligible packed selection fell back to materialized logits")
 
     monkeypatch.setattr(qsa_indexer, "qsa_mqa_prefill", no_fallback)
-    assert torch.equal(_select_packed(*args, fused=True).cpu(), ref)
-    actual = _select_packed(*args, fused=True, defer=False)
+    assert torch.equal(_select_packed(*args).cpu(), ref)
+    actual = _select_packed(*args, defer=False)
     assert torch.equal(actual.cpu(), expanded.cpu())
 
 
@@ -1282,7 +1287,7 @@ def test_qsa_mqa_packed_topk_nonfinite():
     starts = torch.zeros(rows, dtype=torch.int32)
     starts[-1] = 17
     args = q.npu(), k.npu(), starts.npu(), torch.full_like(starts, keys).npu()
-    expected = _select_packed(*args, fused=False).cpu()
+    expected = _select_packed_fallback(*args).cpu()
     actual = qsa_mqa_packed_topk(*args, 512)
     assert actual is not None
     assert expected[0, 0] == -1 and (expected[4, :2] == -1).all()
@@ -1304,7 +1309,7 @@ def test_qsa_mqa_packed_topk_graph_change_inputs():
         assert qsa_mqa_packed_topk(*args, 2048) is None
         eager = qsa_mqa_packed_topk(*args, 512)
         assert eager is not None
-        assert torch.equal(eager.cpu(), _select_packed(*args, fused=False).cpu())
+        assert torch.equal(eager.cpu(), _select_packed_fallback(*args).cpu())
 
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph, stream=stream, auto_dispatch_capture=True):
@@ -1317,7 +1322,7 @@ def test_qsa_mqa_packed_topk_graph_change_inputs():
             starts.copy_(torch.arange(rows, dtype=torch.int32, device="npu"))
             ends.copy_(starts + size)
             graph.replay()
-            expected = _select_packed(*args, fused=False)
+            expected = _select_packed_fallback(*args)
             assert torch.equal(captured.cpu(), expected.cpu())
 
 
@@ -1371,7 +1376,7 @@ def test_qsa_mqa_packed_topk_late_nonfinite():
     starts = torch.arange(rows, dtype=torch.int32)
     ends = torch.full_like(starts, keys)
     args = q.npu(), k.npu(), starts.npu(), ends.npu()
-    expected = _select_packed(*args, fused=False).cpu()
+    expected = _select_packed_fallback(*args).cpu()
     assert (expected[:, :4] == -1).all() and (expected[:, 4] >= 0).all()
     actual = qsa_mqa_packed_topk(*args, 512)
     assert actual is not None
@@ -1542,7 +1547,7 @@ def test_qsa_mqa_packed_topk_staggered_scans(rows, keys):
         x.npu() for x in (q, k, starts, ends, pos, seq, length, table)
     ]
     args = q, k, starts, ends
-    assert torch.equal(_select_packed(*args, fused=False).cpu(), ref)
+    assert torch.equal(_select_packed_fallback(*args).cpu(), ref)
     expected = qsa_expand_blocks_to_physical(
         ref.npu(), pos, length, table, 4, 2048, sequence_ids=seq, page_size=64
     )
