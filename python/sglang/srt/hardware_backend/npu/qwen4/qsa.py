@@ -143,6 +143,62 @@ def qsa_mqa_packed_topk(
     topk: int,
 ) -> Optional[torch.Tensor]:
     """Return sorted row-relative IDs, or None to use the existing packed path."""
+    return _packed_topk(q, k, row_starts, row_ends, topk, None)
+
+
+def qsa_mqa_packed_topk_physical(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_ids: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    table: torch.Tensor,
+    *,
+    page_size: int,
+    row_map: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Packed Top512 directly to 2048 physical KV slots plus a three-token tail."""
+    if not (
+        q.device.type == "npu"
+        and q.ndim == 3
+        and q.shape[0] > 0
+        and k.ndim in (2, 3)
+        and table.ndim == 2
+        and table.is_contiguous()
+        and table.dtype == torch.int32
+        and 4 <= page_size <= 4096
+        and page_size & (page_size - 1) == 0
+        and 0 < table.shape[1] <= page_size * 4096
+        and 0 < k.shape[0] <= 4_000_000
+        and query_positions.shape == sequence_ids.shape == (q.shape[0],)
+        and sequence_lengths.ndim == 1
+        and (row_map is None or row_map.shape == sequence_lengths.shape)
+        and all(
+            t is None or (t.device == q.device and t.dtype in (torch.int32, torch.int64))
+            for t in (query_positions, sequence_ids, sequence_lengths, row_map, table)
+        )
+    ):
+        return None
+    return _packed_topk(
+        q,
+        k,
+        row_starts,
+        row_ends,
+        512,
+        (
+            _as_i32_contig(query_positions),
+            _as_i32_contig(sequence_ids),
+            _as_i32_contig(sequence_lengths),
+            None if row_map is None else _as_i32_contig(row_map),
+            table,
+            page_size,
+        ),
+    )
+
+
+def _packed_topk(q, k, row_starts, row_ends, topk, physical):
     k = k.squeeze(1) if k.ndim == 3 else k
     if not (
         topk == 512
@@ -154,17 +210,20 @@ def qsa_mqa_packed_topk(
         and q.device == k.device == row_starts.device == row_ends.device
     ):
         return None
-    if not q.shape[0] or not k.shape[0]:
+    if physical is None and (not q.shape[0] or not k.shape[0]):
         return q.new_full((q.shape[0], topk), -1, dtype=torch.int32)
 
     # Keep independent scratch on each stream. JIT entries are thread-local.
     stream = torch.npu.current_stream(q.device).npu_stream
-    key = (q.device, stream)
+    key = (q.device, stream, physical is not None)
     warmed = getattr(_selected, "packed", {}).get(key)
     if warmed is None:
         if torch.npu.is_current_stream_capturing():
             return None
-        op = getattr(_native_lib(), "qwen4_qsa_mqa_packed_topk", None)
+        name = "qwen4_qsa_mqa_packed_topk"
+        if physical is not None:
+            name += "_physical"
+        op = getattr(_native_lib(), name, None)
         if op is None:
             return None
         cores = torch.npu.get_device_properties(q.device).cube_core_num
@@ -173,7 +232,8 @@ def qsa_mqa_packed_topk(
         )
     else:
         op, ws = warmed
-    out = q.new_empty((q.shape[0], topk), dtype=torch.int32)
+    width = 4 * topk + 3 if physical is not None else topk
+    out = q.new_empty((q.shape[0], width), dtype=torch.int32)
     op(
         q.contiguous(),
         k.contiguous(),
@@ -181,6 +241,7 @@ def qsa_mqa_packed_topk(
         _as_i32_contig(row_ends),
         out,
         ws,
+        *(physical or ()),
     )
     if warmed is None:
         if not hasattr(_selected, "packed"):

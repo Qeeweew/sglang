@@ -6,7 +6,7 @@ contains only fields and transforms consumed by the indexer.
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import msgspec
 import torch
@@ -44,6 +44,12 @@ def build_qsa_row_ranges(
     max_blocks = compressed_lengths.index_select(0, query_sequence_ids)
     row_ends = row_starts + torch.minimum(visible_blocks, max_blocks)
     return row_starts, row_ends, compressed_cu_seqlens
+
+
+class QSAPhysicalSlots(NamedTuple):
+    """Explicitly distinguish physical slots from equally wide logical indices."""
+
+    slots: torch.Tensor
 
 
 class QSAIndexerMetadata(msgspec.Struct, frozen=True):

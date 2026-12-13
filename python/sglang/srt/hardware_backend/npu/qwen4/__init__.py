@@ -6,7 +6,6 @@ thin dispatch guards for non-NPU / non-BF16 reference fallback.
 
 from __future__ import annotations
 
-import math
 from typing import Optional
 
 import torch
@@ -110,7 +109,7 @@ def qsa_mqa_packed(
         )
 
         return _native_qsa_mqa_packed(q, k_2d, row_starts, row_ends)
-    scores = torch.matmul(q.float(), k_2d.float().t()) * (1.0 / math.sqrt(d))
+    scores = torch.matmul(q.float(), k_2d.float().t())
     logits = F.relu(scores).sum(dim=1)
     cols = torch.arange(n, device=q.device, dtype=torch.int32).unsqueeze(0)
     valid = (cols >= row_starts.to(torch.int32).unsqueeze(1)) & (
@@ -164,7 +163,7 @@ def qsa_mqa_paged(
         0, k_flat.shape[0] - 1
     )
     keys = k_flat.index_select(0, slots.reshape(-1)).view(m, total_cols, d)
-    scores = torch.bmm(q.float(), keys.float().transpose(1, 2)) * (1.0 / math.sqrt(d))
+    scores = torch.bmm(q.float(), keys.float().transpose(1, 2))
     summed = F.relu(scores).sum(dim=1)
     valid = col_idx.unsqueeze(0) < context_lens.to(torch.int64).unsqueeze(1)
     logits[:, :total_cols] = torch.where(

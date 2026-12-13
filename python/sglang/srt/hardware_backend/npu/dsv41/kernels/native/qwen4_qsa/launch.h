@@ -12,25 +12,30 @@ void qwen4_qsa_expand_blocks_launch(void *stream, uint32_t blocks, uint8_t *blk,
 
 void qwen4_qsa_mqa_packed_launch(void *stream, uint32_t cube_cores, uint8_t *q, uint8_t *k,
                                  uint8_t *row_starts, uint8_t *row_ends, uint8_t *out,
-                                 uint8_t *ws, int64_t M, int64_t N, uint32_t Hq, uint32_t D,
-                                 float inv_sqrt_d);
+                                 uint8_t *ws, int64_t M, int64_t N, uint32_t Hq, uint32_t D);
 
 void qwen4_qsa_mqa_paged_launch(void *stream, uint32_t cube_cores, uint8_t *q, uint8_t *k_cache,
                                 uint8_t *page_table, uint8_t *context_lens, uint8_t *out,
                                 uint8_t *ws, int64_t M, int64_t max_pages, int64_t max_model_len,
                                 int64_t total_slots, int64_t rows_per_request, uint32_t Hq,
-                                uint32_t D, uint32_t page_size, float inv_sqrt_d);
+                                uint32_t D, uint32_t page_size);
 
 void qwen4_qsa_mqa_packed_topk_launch(void *stream, uint32_t cube_cores, uint8_t *q, uint8_t *k,
                                       uint8_t *row_starts, uint8_t *row_ends, uint8_t *out,
-                                      uint8_t *ws, int64_t M, int64_t N, float inv_sqrt_d);
+                                      uint8_t *ws, int64_t M, int64_t N);
+
+void qwen4_qsa_mqa_packed_topk_physical_launch(
+    void *stream, uint32_t cube_cores, uint8_t *q, uint8_t *k, uint8_t *row_starts,
+    uint8_t *row_ends, uint8_t *out, uint8_t *ws, uint8_t *qpos, uint8_t *sids, uint8_t *slens,
+    uint8_t *row_map, uint8_t *table, int64_t M, int64_t N, int64_t B, int64_t R, int64_t W,
+    int64_t page_size);
 
 void qwen4_qsa_mqa_paged_topk_launch(void *stream, uint32_t cube_cores, uint32_t vector_cores,
                                      uint8_t *q, uint8_t *k_cache, uint8_t *page_table,
                                      uint8_t *context_lens, uint8_t *out, uint8_t *ws, int64_t M,
                                      int64_t max_pages, int64_t max_model_len, int64_t total_slots,
                                      int64_t rows_per_request, uint32_t Hq, uint32_t D,
-                                     uint32_t page_size, uint32_t topk, float inv_sqrt_d);
+                                     uint32_t page_size, uint32_t topk);
 
 void qwen4_qsa_sparse_attn_launch(void *stream, uint32_t cube_cores, uint32_t vector_cores,
                                   uint8_t *q, uint8_t *k_cache, uint8_t *v_cache,
