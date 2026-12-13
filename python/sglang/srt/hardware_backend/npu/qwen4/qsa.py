@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from threading import local
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -17,6 +18,53 @@ def _native_lib():
     )
 
     return load_library()
+
+
+_selected = local()
+
+
+def _relative_indices(
+    values: torch.Tensor,
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    starts: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """Convert packed TopK output to relative indices with rank/finite masking."""
+    from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+
+    rows, k = values.shape
+    if not (
+        enabled()
+        and 64 <= k <= 4096
+        and k % 64 == 0
+        and values.dtype == torch.float32
+        and indices.dtype == torch.int64
+        and lengths.dtype == starts.dtype == torch.int32
+        and lengths.shape == starts.shape == (rows,)
+        and values.device == indices.device == lengths.device == starts.device
+        and all(t.is_contiguous() for t in (values, indices, lengths, starts))
+    ):
+        return None
+
+    import torch_npu
+
+    if any(torch_npu.get_npu_format(t) not in (0, 2) for t in (values, indices, lengths, starts)):
+        return None
+    warmed = getattr(_selected, "device", None) == values.device
+    if warmed:
+        op = _selected.op
+    elif torch.npu.is_current_stream_capturing():
+        return None
+    else:
+        op = getattr(_native_lib(), "qwen4_qsa_relative_indices", None)
+        if op is None:
+            return None
+    out = torch.empty_like(values, dtype=torch.int32)
+    op(values, indices, lengths, starts, out)
+    if not warmed:
+        _selected.op = op
+        _selected.device = values.device
+    return out
 
 
 def _align_up(nbytes: int, align: int) -> int:
