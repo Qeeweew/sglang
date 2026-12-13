@@ -135,6 +135,60 @@ def qsa_mqa_packed(
     return out
 
 
+def qsa_mqa_packed_topk(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    topk: int,
+) -> Optional[torch.Tensor]:
+    """Return sorted row-relative IDs, or None to use the existing packed path."""
+    k = k.squeeze(1) if k.ndim == 3 else k
+    if not (
+        topk == 512
+        and q.device.type == "npu"
+        and q.shape[1:] == (4, 128)
+        and k.shape[1:] == (128,)
+        and q.dtype == k.dtype == torch.bfloat16
+        and row_starts.shape == row_ends.shape == (q.shape[0],)
+        and q.device == k.device == row_starts.device == row_ends.device
+    ):
+        return None
+    if not q.shape[0] or not k.shape[0]:
+        return q.new_full((q.shape[0], topk), -1, dtype=torch.int32)
+
+    # Keep independent scratch on each stream. JIT entries are thread-local.
+    stream = torch.npu.current_stream(q.device).npu_stream
+    key = (q.device, stream)
+    warmed = getattr(_selected, "packed", {}).get(key)
+    if warmed is None:
+        if torch.npu.is_current_stream_capturing():
+            return None
+        op = getattr(_native_lib(), "qwen4_qsa_mqa_packed_topk", None)
+        if op is None:
+            return None
+        cores = torch.npu.get_device_properties(q.device).cube_core_num
+        ws = _get_workspace(
+            q.device, f"qsa_packed_topk_{stream}", cores * _odd_16k(2 * 64 * 256 * 4)
+        )
+    else:
+        op, ws = warmed
+    out = q.new_empty((q.shape[0], topk), dtype=torch.int32)
+    op(
+        q.contiguous(),
+        k.contiguous(),
+        _as_i32_contig(row_starts),
+        _as_i32_contig(row_ends),
+        out,
+        ws,
+    )
+    if warmed is None:
+        if not hasattr(_selected, "packed"):
+            _selected.packed = {}
+        _selected.packed[key] = (op, ws)
+    return out
+
+
 def qsa_mqa_paged(
     q: torch.Tensor,
     k_cache: torch.Tensor,

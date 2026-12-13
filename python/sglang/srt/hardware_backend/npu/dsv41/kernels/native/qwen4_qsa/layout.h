@@ -295,15 +295,23 @@ QWEN4_QSA_API inline constexpr uint64_t mqa_paged_topk_ws_bytes(uint32_t cube_co
     return score_bytes + rank_bytes;
 }
 
-template <uint32_t Hq, uint32_t Dim, uint32_t PageSize, uint32_t TopK> struct MqaPagedTopkPlan {
+
+// Packed QSA processes 16 queries of four heads each against 256 contiguous keys.
+// Each worker owns two FP32 Cube output tiles and never spills a row of logits.
+QWEN4_QSA_API inline constexpr uint64_t mqa_packed_topk_ws_bytes(uint32_t cube_cores) {
+    return uint64_t(cube_cores) * odd_16k_stride(2u * 64u * 256u * sizeof(float));
+}
+
+template <uint32_t Hq, uint32_t Dim, uint32_t PageSize, uint32_t TopK, bool Packed = false>
+struct MqaPagedTopkPlan {
     static constexpr uint32_t kHq = Hq;
     static constexpr uint32_t kD = Dim;
     static constexpr uint32_t kPageSize = PageSize;
     static constexpr uint32_t kTopK = TopK;
-    static constexpr uint32_t kMaxGroupQ = mqa_paged_max_group_q(Hq);
+    static constexpr uint32_t kMaxGroupQ = Packed ? 16u : mqa_paged_max_group_q(Hq);
     static constexpr uint32_t kLocalQ = (kMaxGroupQ + 1u) / 2u;
     static constexpr uint32_t kMRows = align_up(kMaxGroupQ * Hq, 16u);
-    static constexpr uint32_t kKTile = mqa_paged_k_tile(Dim, PageSize);
+    static constexpr uint32_t kKTile = Packed ? 256u : mqa_paged_k_tile(Dim, PageSize);
     static constexpr uint32_t kDot = (kKTile >= 512u) ? 32u : 64u;
     static constexpr uint32_t kKTileReps = kKTile / kFp32VecElems;
     static constexpr uint32_t kSlots = 2u;
@@ -359,7 +367,8 @@ template <uint32_t Hq, uint32_t Dim, uint32_t PageSize, uint32_t TopK> struct Mq
                l0c_end <= kL0CBytes && ub_bank0_end <= kUbBankBytes &&
                ub_bank1_end <= 2u * kUbBankBytes && ub_bank2_end <= kUbBytes &&
                (kD % kDot) == 0u && (TopK >= 32u) && ((TopK % 64u) == 0u) &&
-               kWsCoreBytes == mqa_paged_ws_core_bytes(Hq, Dim, PageSize);
+               kWsCoreBytes == (Packed ? mqa_packed_topk_ws_bytes(1u)
+                                      : mqa_paged_ws_core_bytes(Hq, Dim, PageSize));
     }
 };
 
