@@ -1,5 +1,7 @@
 #include "torch.h"
 #include "launch.h"
+#include "l2_bypass.h"
+#include "arch2201.h"
 
 namespace native_host {
 namespace {
@@ -64,6 +66,30 @@ void qwen4_sample_from_probs(const at::Tensor &probs, const at::Tensor &uniform,
                                    ptr(out_tok), bs, V);
 }
 
+void qwen4_lm_head(const at::Tensor &x, const at::Tensor &weight, const at::Tensor &out) {
+    check(x, at::kBFloat16, x.device());
+    TORCH_CHECK_VALUE(x.dim() == 2 && weight.dim() == 2, "lm_head expects matrices");
+    const auto m = x.size(0), k = x.size(1), n = weight.size(0);
+    TORCH_CHECK_VALUE(m <= 64 && k > 0 && k <= 2048 && k % 512 == 0 && n > 0 && n <= INT32_MAX &&
+                          n % 16 == 0,
+                      "unsupported lm_head shape");
+    check(weight, at::kBFloat16, x.device(), {n, k});
+    check(out, at::kBFloat16, x.device(), {m, n});
+    disjoint({out}, {x, weight});
+    if (m == 0)
+        return;
+    c10_npu::NPUGuard guard(x.device());
+    const auto dev = x.get_device();
+    auto stream = c10_npu::getCurrentNPUStream(dev);
+    track(x, stream);
+    track(weight, stream);
+    track(out, stream);
+    const uint64_t alias = n * k * 2 >= arch2201::kOutputBypassBytes ? l2_bypass_alias(dev) : 0u;
+    auto w = reinterpret_cast<uint8_t *>(reinterpret_cast<uintptr_t>(ptr(weight)) + alias);
+    qwen4_lm_head_launch(stream.stream(), u32(core_count(dev, true)), ptr(x), w, ptr(out), u32(m),
+                         u32(n), u32(k));
+}
+
 } // namespace
 
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
@@ -72,5 +98,6 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
           &qwen4_top_p_renorm_probs);
     m.def("qwen4_sample_from_probs(Tensor probs, Tensor uniform, Tensor(a!) out_tok) -> ()",
           &qwen4_sample_from_probs);
+    m.def("qwen4_lm_head(Tensor x, Tensor weight, Tensor(a!) out) -> ()", &qwen4_lm_head);
 }
 } // namespace native_host

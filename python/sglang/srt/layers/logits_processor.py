@@ -517,6 +517,11 @@ class LogitsProcessor(nn.Module):
         self.config = config
         self.vocab_size = config.vocab_size
         self.logit_scale = logit_scale
+        self._qwen4_streaming_head = False
+        if _is_npu and getattr(config, "model_type", None) == "qwen4_exp_text":
+            from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+
+            self._qwen4_streaming_head = get_parallel().tp_size == 1 and enabled()
         self.use_attn_tp_group = get_parallel().enable_dp_lm_head
         self.use_tp_lm_head_all_to_all = get_parallel().enable_tp_lm_head_all_to_all
         self.use_fp32_lm_head = get_exec().features.enable_fp32_lm_head or getattr(
@@ -1458,6 +1463,20 @@ class LogitsProcessor(nn.Module):
             elif _aiter_lm_head_ok(hidden_states, lm_head.weight):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
+                if (
+                    _is_npu
+                    and self._qwen4_streaming_head
+                    and embedding_bias is None
+                    and not self.use_fp32_lm_head_output
+                    and (out is None or out.dtype == torch.float32)
+                ):
+                    from sglang.srt.hardware_backend.npu.qwen4.lm_head import (
+                        try_lm_head,
+                    )
+
+                    projected = try_lm_head(hidden_states, lm_head.weight)
+                    if projected is not None:
+                        return projected
                 lhs = hidden_states.to(lm_head.weight.dtype)
                 if out is not None and out.dtype == lm_head.weight.dtype:
                     logits = torch.matmul(lhs, lm_head.weight.T, out=out)
