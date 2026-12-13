@@ -483,6 +483,22 @@ void qwen4_sigmoid_mul(const at::Tensor &attn_output, const at::Tensor &gate, co
                              is_fp16, round_sigmoid, layout_mode);
 }
 
+at::Tensor qwen4_shared_expert_gate(const at::Tensor &x, const at::Tensor &gate) {
+    TORCH_CHECK_VALUE(x.dim() == 2, "shared expert output must be [rows, hidden]");
+    check(x, at::kBFloat16, x.device());
+    check(gate, at::kBFloat16, x.device(), {x.size(0), 1});
+    c10_npu::NPUGuard guard(x.device());
+    auto out = at::empty(x.sizes(), x.options());
+    if (!x.numel()) return out;
+
+    auto stream = c10_npu::getCurrentNPUStream(x.get_device());
+    track(x, stream);
+    track(gate, stream);
+    qwen4_shared_expert_gate_launch(stream.stream(), u32(core_count(x.get_device())),
+                                    ptr(x), ptr(gate), ptr(out), x.size(0), x.size(1));
+    return out;
+}
+
 void qwen4_sigmoid_gate_mul_broadcast(const at::Tensor &x, const at::Tensor &gate,
                                       const at::Tensor &out) {
     TORCH_CHECK_VALUE(x.dim() == 2 && (x.scalar_type() == at::kBFloat16 ||
@@ -562,6 +578,8 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
           "int num_heads, int head_dim, int gate_stride_row, int gate_stride_head, "
           "bool round_sigmoid) -> ()",
           &qwen4_sigmoid_mul);
+    m.def("qwen4_shared_expert_gate(Tensor x, Tensor gate) -> Tensor",
+          &qwen4_shared_expert_gate);
     m.def("qwen4_sigmoid_gate_mul_broadcast(Tensor x, Tensor gate, Tensor(a!) out) -> ()",
           &qwen4_sigmoid_gate_mul_broadcast);
 }

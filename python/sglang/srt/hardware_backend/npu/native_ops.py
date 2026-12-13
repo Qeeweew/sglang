@@ -8,6 +8,7 @@ accelerators registered per model/operator family).
 
 from __future__ import annotations
 
+from threading import local
 from typing import Optional, Sequence, Tuple
 
 import torch
@@ -211,6 +212,10 @@ class norm:
 # ---------------------------------------------------------------------------
 # Activation
 # ---------------------------------------------------------------------------
+# Native JIT handles are specific to the calling thread and device.
+_shared_gate = local()
+
+
 class activation:
     @staticmethod
     def swiglu(x: torch.Tensor) -> torch.Tensor:
@@ -237,8 +242,35 @@ class activation:
 
     @staticmethod
     def fused_sigmoid_mul_broadcast(
-        x: torch.Tensor, gate: torch.Tensor
+        x: torch.Tensor, gate: torch.Tensor, *, qwen4_910b: bool = False
     ) -> torch.Tensor:
+        if (
+            qwen4_910b
+            and x.device.type == "npu"
+            and gate.device == x.device
+            and x.dtype == gate.dtype == torch.bfloat16
+            and x.ndim == 2
+            and gate.shape == (x.size(0), 1)
+            and x.numel()
+            and x.is_contiguous()
+            and gate.is_contiguous()
+            and not (torch.is_grad_enabled() and (x.requires_grad or gate.requires_grad))
+        ):
+            if getattr(_shared_gate, "device", None) == x.device:
+                return _shared_gate.op(x, gate)
+            # The normal warmup prepares a single shape-independent entry.
+            # Never load a library or start a cold JIT during capture.
+            if not torch.npu.is_current_stream_capturing():
+                from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
+                    load_library,
+                )
+
+                op = getattr(load_library(), "qwen4_shared_expert_gate", None)
+                if op is not None:
+                    out = op(x, gate)
+                    _shared_gate.op = op
+                    _shared_gate.device = x.device
+                    return out
         return x * torch.sigmoid(gate)
 
 

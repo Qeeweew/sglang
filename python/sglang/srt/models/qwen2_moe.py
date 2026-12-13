@@ -301,6 +301,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # False when a stage boundary completes this output's sum.
         self.reduce_results = reduce_results
         self.tp_size = get_parallel().tp_size
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+
+            self._qwen4_910b_gate = (
+                config.model_type == "qwen4_exp_text" and self.tp_size == 1 and enabled()
+            )
         self.layer_id = layer_id
         self.alt_stream = alt_stream
         if self.tp_size > config.num_experts:
