@@ -42,9 +42,27 @@ constexpr bool kDeepBridge =
     kSlots * kMemory.local_elements == kUbBankBytes &&
     kPanels >= kDecodeSlots && kPanels <= 2 * kDecodeSlots;
 
+// With multiple N waves, pair full-UB panels on short M tiles. Keep
+// the compact path for larger cube workloads and partial K pairs.
+static_assert(kSlots == 2 && kDecodeSlots == 4);
+constexpr bool kPairBridge =
+    kBf16 && kRows <= 64 && kColumnTiles > kWorkers &&
+    kSlots * kMemory.local_elements == kUbBankBytes &&
+    kPanels >= kDecodeSlots && kPanels % 2 == 0;
+
 __aicore__ inline int bridge_slots(int64_t rows, int64_t capacity) {
-    constexpr int64_t needed = kColumnTiles * kDecodeSlots * kPanelK * kColumns;
-    return kDeepBridge && rows <= kRows && capacity >= needed ? kDecodeSlots : kSlots;
+    constexpr int64_t active = kColumnTiles < kWorkers ? kColumnTiles : kWorkers;
+    constexpr int64_t needed = active * kDecodeSlots * kPanelK * kColumns;
+    return (kDeepBridge || kPairBridge) && rows <= kRows && capacity >= needed
+               ? kDecodeSlots : kSlots;
+}
+
+// Publish panel 0 immediately, then [1,2], [3,4], ... . The last
+// singleton can close [3] before a four-panel producer has ever waited
+// for credit. Reserve its predecessor (panel 0) a distinct flag. All
+// subsequent groups wait for the corresponding credit before reuse.
+__aicore__ inline int pair_flag(int generation) {
+    return generation == 0 ? 2 * kSlots : ((generation + 1) / 2) & 1;
 }
 
 struct Tile { int64_t row; int column, batch, valid, matrix_rows; };
