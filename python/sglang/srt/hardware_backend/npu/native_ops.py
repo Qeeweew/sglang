@@ -214,6 +214,7 @@ class norm:
 # ---------------------------------------------------------------------------
 # Native JIT handles are specific to the calling thread and device.
 _shared_gate = local()
+_shared_projection = local()
 
 
 class activation:
@@ -239,6 +240,54 @@ class activation:
     @staticmethod
     def fused_sigmoid_mul(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         return x * torch.sigmoid(gate)
+
+    @staticmethod
+    def shared_gate_linear(x: torch.Tensor, layer: torch.nn.Linear) -> torch.Tensor:
+        # Keep the entire dot in one Cube row fractal. Multi-fractal
+        # MatMul may split K and round differently on the same inputs.
+        # The two padded operands must fit completely in L0A and L0B.
+        if not (
+            type(layer) is torch.nn.Linear
+            and layer.bias is None
+            and "forward" not in vars(layer)
+            and not layer._forward_hooks
+            and not layer._forward_pre_hooks
+            and not torch.nn.modules.module._global_forward_hooks
+            and not torch.nn.modules.module._global_forward_pre_hooks
+            and x.device.type == "npu"
+            and not torch.is_autocast_enabled("npu")
+            and x.ndim == 2
+            and 0 < x.size(0) <= 16
+            and 0 < x.size(1) <= 2048
+            and x.size(1) % 16 == 0
+            and layer.weight.shape == (1, x.size(1))
+            and x.dtype == layer.weight.dtype == torch.bfloat16
+            and x.device == layer.weight.device
+            and x.is_contiguous()
+            and layer.weight.is_contiguous()
+            and x.storage_offset() % 16 == layer.weight.storage_offset() % 16 == 0
+            and torch_npu.get_npu_format(x) in (0, 2)
+            and torch_npu.get_npu_format(layer.weight) in (0, 2)
+            and not (
+                torch.is_grad_enabled() and (x.requires_grad or layer.weight.requires_grad)
+            )
+        ):
+            return layer(x)
+        if getattr(_shared_projection, "device", None) == x.device:
+            return _shared_projection.op(x, layer.weight)
+        # A cold capture must never trigger library loading or compilation.
+        if not torch.npu.is_current_stream_capturing():
+            from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
+                load_library,
+            )
+
+            op = getattr(load_library(), "qwen4_shared_gate_linear", None)
+            if op is not None:
+                out = op(x, layer.weight)
+                _shared_projection.op = op
+                _shared_projection.device = x.device
+                return out
+        return layer(x)
 
     @staticmethod
     def fused_sigmoid_mul_broadcast(

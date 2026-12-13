@@ -483,6 +483,25 @@ void qwen4_sigmoid_mul(const at::Tensor &attn_output, const at::Tensor &gate, co
                              is_fp16, round_sigmoid, layout_mode);
 }
 
+at::Tensor qwen4_shared_gate_linear(const at::Tensor &input, const at::Tensor &weight) {
+    TORCH_CHECK_VALUE(input.dim() == 2, "shared gate activation must be a matrix");
+    const auto rows = input.size(0), k = input.size(1);
+    TORCH_CHECK_VALUE(rows <= 16 && k > 0 && k <= 2048 && k % 16 == 0,
+                      "unsupported shared gate projection geometry");
+    check(input, at::kBFloat16, input.device());
+    check(weight, at::kBFloat16, input.device(), {1, k});
+    c10_npu::NPUGuard guard(input.device());
+    auto out = at::empty({rows, 1}, input.options());
+    if (rows == 0)
+        return out;
+    auto stream = c10_npu::getCurrentNPUStream(input.get_device());
+    track(input, stream);
+    track(weight, stream);
+    qwen4_shared_gate_linear_launch(stream.stream(), ptr(input), ptr(weight), ptr(out), u32(rows),
+                                    u32(k));
+    return out;
+}
+
 at::Tensor qwen4_shared_expert_gate(const at::Tensor &x, const at::Tensor &gate) {
     TORCH_CHECK_VALUE(x.dim() == 2, "shared expert output must be [rows, hidden]");
     check(x, at::kBFloat16, x.device());
@@ -578,6 +597,8 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
           "int num_heads, int head_dim, int gate_stride_row, int gate_stride_head, "
           "bool round_sigmoid) -> ()",
           &qwen4_sigmoid_mul);
+    m.def("qwen4_shared_gate_linear(Tensor input, Tensor weight) -> Tensor",
+          &qwen4_shared_gate_linear);
     m.def("qwen4_shared_expert_gate(Tensor x, Tensor gate) -> Tensor",
           &qwen4_shared_expert_gate);
     m.def("qwen4_sigmoid_gate_mul_broadcast(Tensor x, Tensor gate, Tensor(a!) out) -> ()",

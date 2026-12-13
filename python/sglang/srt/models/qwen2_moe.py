@@ -555,7 +555,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         )
 
     def _forward_shared_experts(
-        self, hidden_states: torch.Tensor, apply_gate: bool = True
+        self,
+        hidden_states: torch.Tensor,
+        apply_gate: bool = True,
+        *,
+        forward_batch: Optional[ForwardBatch] = None,
     ):
         shared_output = None
         if self.shared_expert is not None:
@@ -888,7 +892,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
         else:
             shared_output = self._forward_shared_experts(
-                hidden_states, apply_gate=not use_fused_gate and not defer_finalize
+                hidden_states,
+                apply_gate=not use_fused_gate and not defer_finalize,
+                forward_batch=forward_batch,
             )
             if defer_finalize and shared_output is not None:
                 shared_output = self._gate_shared_output_out_of_place(

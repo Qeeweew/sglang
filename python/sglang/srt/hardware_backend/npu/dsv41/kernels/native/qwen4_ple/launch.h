@@ -51,6 +51,9 @@ void qwen4_sigmoid_mul_launch(void *stream, uint32_t blocks, uint8_t *attn, uint
                               int64_t gate_stride_row, int64_t gate_stride_head, bool is_fp16,
                               bool round_sigmoid, uint32_t layout_mode);
 
+void qwen4_shared_gate_linear_launch(void *stream, uint8_t *input, uint8_t *weight, uint8_t *out,
+                                     uint32_t rows, uint32_t k);
+
 void qwen4_shared_expert_gate_launch(void *stream, uint32_t workers, uint8_t *x, uint8_t *gate,
                                       uint8_t *out, int64_t rows, int64_t width);
 
