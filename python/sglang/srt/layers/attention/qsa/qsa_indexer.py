@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 import torch
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -474,6 +475,25 @@ class QSAIndexer(MultiPlatformOp):
         top-k reads only each row's own section and returns indices relative to
         the row's start either way."""
         rows = q.shape[0]
+        if _is_npu and envs.SGLANG_QSA_FUSED_PREFILL.get():
+            from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_packed_topk
+
+            # The fused path never materializes [rows, keys] logits, so it
+            # needs neither the logits budget nor the chunk output copies.
+            blocks = qsa_mqa_packed_topk(
+                q, compressed_keys, row_starts, row_ends, self.block_topk
+            )
+            if blocks is not None:
+                if defer_expansion:
+                    return blocks
+                return expand_qsa_block_indices(
+                    blocks,
+                    query_positions,
+                    sequence_lengths_for_rows,
+                    compress_ratio=self.compress_ratio,
+                    token_topk=self.token_topk,
+                )
+
         output = torch.empty(
             (rows, self.token_topk + self.compress_ratio - 1),
             dtype=torch.int32,

@@ -153,6 +153,41 @@ void qwen4_qsa_mqa_paged(const at::Tensor &q, const at::Tensor &k_cache,
                                u32(page_size), inv_sqrt_d);
 }
 
+void qwen4_qsa_mqa_packed_topk(const at::Tensor &q, const at::Tensor &k,
+                               const at::Tensor &row_starts, const at::Tensor &row_ends,
+                               const at::Tensor &out, const at::Tensor &workspace) {
+    const auto dev = q.device();
+    check(q, at::kBFloat16, dev);
+    check(k, at::kBFloat16, dev);
+    TORCH_CHECK_VALUE(q.dim() == 3 && q.size(1) == 4 && q.size(2) == 128,
+                      "packed QSA TopK requires q [M, 4, 128]");
+    TORCH_CHECK_VALUE(k.dim() == 2 && k.size(1) == q.size(2) && k.size(0) <= INT32_MAX,
+                      "packed QSA TopK requires k [N, 128] with int32 row indices");
+    const auto M = q.size(0), N = k.size(0);
+    check(row_starts, at::kInt, dev, {M});
+    check(row_ends, at::kInt, dev, {M});
+    check(out, at::kInt, dev, {M, 512});
+    check(workspace, at::kByte, dev);
+    disjoint({out, workspace}, {q, k, row_starts, row_ends});
+    if (M == 0)
+        return;
+    c10_npu::NPUGuard guard(dev);
+    if (N == 0) {
+        out.fill_(-1);
+        return;
+    }
+    const uint32_t cube_cores = u32(core_count(q.get_device(), true));
+    const uint64_t needed_ws = qwen4_qsa::mqa_packed_topk_ws_bytes(cube_cores);
+    TORCH_CHECK_VALUE(uint64_t(workspace.numel()) >= needed_ws,
+                      "qsa_mqa_packed_topk workspace too small: need ", needed_ws, " bytes");
+    auto stream = c10_npu::getCurrentNPUStream(q.get_device());
+    for (const auto &t : {q, k, row_starts, row_ends, out, workspace})
+        track(t, stream);
+    qwen4_qsa_mqa_packed_topk_launch(stream.stream(), cube_cores, ptr(q), ptr(k), ptr(row_starts),
+                                     ptr(row_ends), ptr(out), ptr(workspace), M, N,
+                                     1.0f / std::sqrt(static_cast<float>(q.size(2))));
+}
+
 void qwen4_qsa_mqa_paged_topk(const at::Tensor &q, const at::Tensor &k_cache,
                               const at::Tensor &page_table, const at::Tensor &context_lens,
                               const at::Tensor &out, const at::Tensor &workspace,
@@ -676,6 +711,9 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("qwen4_qsa_mqa_paged(Tensor q, Tensor k_cache, Tensor page_table, Tensor context_lens, "
           "Tensor(a!) out, Tensor(b!) workspace, int page_size, int rows_per_request=1) -> ()",
           &qwen4_qsa_mqa_paged);
+    m.def("qwen4_qsa_mqa_packed_topk(Tensor q, Tensor k, Tensor row_starts, Tensor row_ends, "
+          "Tensor(a!) out, Tensor(b!) workspace) -> ()",
+          &qwen4_qsa_mqa_packed_topk);
     m.def("qwen4_qsa_mqa_paged_topk(Tensor q, Tensor k_cache, Tensor page_table, "
           "Tensor context_lens, Tensor(a!) out, Tensor(b!) workspace, int max_model_len, "
           "int page_size, int rows_per_request=1) -> ()",

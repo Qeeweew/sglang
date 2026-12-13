@@ -21,6 +21,10 @@ void qwen4_qsa_mqa_paged_launch(void *stream, uint32_t cube_cores, uint8_t *q, u
                                 int64_t total_slots, int64_t rows_per_request, uint32_t Hq,
                                 uint32_t D, uint32_t page_size, float inv_sqrt_d);
 
+void qwen4_qsa_mqa_packed_topk_launch(void *stream, uint32_t cube_cores, uint8_t *q, uint8_t *k,
+                                      uint8_t *row_starts, uint8_t *row_ends, uint8_t *out,
+                                      uint8_t *ws, int64_t M, int64_t N, float inv_sqrt_d);
+
 void qwen4_qsa_mqa_paged_topk_launch(void *stream, uint32_t cube_cores, uint32_t vector_cores,
                                      uint8_t *q, uint8_t *k_cache, uint8_t *page_table,
                                      uint8_t *context_lens, uint8_t *out, uint8_t *ws, int64_t M,

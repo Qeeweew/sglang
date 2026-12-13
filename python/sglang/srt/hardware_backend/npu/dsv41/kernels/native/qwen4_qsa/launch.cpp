@@ -54,12 +54,16 @@ native_jit::Kernel &mqa_paged_entry(uint32_t Hq, uint32_t D, uint32_t page_size,
     });
 }
 
-native_jit::Kernel &mqa_paged_topk_entry(uint32_t Hq, uint32_t D, uint32_t page_size, uint32_t topk,
+// Packed and paged share the 1C2V pipeline. Specialize the address mapping
+// separately, including its thread-local kernel cache, before graph capture.
+template <bool Packed>
+native_jit::Kernel &mqa_topk_entry(uint32_t Hq, uint32_t D, uint32_t page_size, uint32_t topk,
                                          uint32_t cube_cores) {
     static thread_local native_jit::ActualEntries<5> entries;
     const native_jit::ActualEntries<5>::Key key{Hq, D, page_size, topk, cube_cores};
     return entries.get(key, [&] {
-        std::string tag = "qwen4_qsa_mqa_paged_topk_" + std::to_string(Hq) + "_" +
+        const char *prefix = Packed ? "qwen4_qsa_mqa_packed_topk_" : "qwen4_qsa_mqa_paged_topk_";
+        std::string tag = prefix + std::to_string(Hq) + "_" +
                           std::to_string(D) + "_" + std::to_string(page_size) + "_" +
                           std::to_string(topk) + "_" + std::to_string(cube_cores);
         std::vector<std::string> flags{"--cce-auto-sync=off",
@@ -68,6 +72,8 @@ native_jit::Kernel &mqa_paged_topk_entry(uint32_t Hq, uint32_t D, uint32_t page_
                                        "-DQWEN4_QSA_PAGE_SIZE=" + std::to_string(page_size),
                                        "-DQWEN4_QSA_TOPK=" + std::to_string(topk),
                                        "-DQWEN4_QSA_WORKERS=" + std::to_string(cube_cores)};
+        if constexpr (Packed)
+            flags.emplace_back("-DQWEN4_QSA_PACKED_TOPK=1");
         return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/mqa_paged_topk.asc",
                                                     std::move(flags), cube_cores);
     });
@@ -238,6 +244,18 @@ extern "C" void qwen4_qsa_mqa_paged_launch(void *stream, uint32_t cube_cores, ui
                            max_pages, max_model_len, total_slots, rows_per_request, inv_sqrt_d);
 }
 
+extern "C" void qwen4_qsa_mqa_packed_topk_launch(
+    void *stream, uint32_t cube_cores, uint8_t *q, uint8_t *k, uint8_t *row_starts,
+    uint8_t *row_ends, uint8_t *out, uint8_t *ws, int64_t M, int64_t N, float inv_sqrt_d) {
+    // The packed layout reuses the two metadata pointers for absolute
+    // [start, end) ranges. A row has one owner and needs no split reduction.
+    constexpr uint32_t hq = 4, depth = 128, page_size = 4, topk = 512;
+    const uint64_t tasks = std::max<uint64_t>(uint64_t(M), cube_cores);
+    mqa_topk_entry<true>(hq, depth, page_size, topk, cube_cores)
+        .launch_persistent(stream, tasks, q, k, row_starts, row_ends, out, ws, M, N, N, N, M,
+                           int64_t(1), inv_sqrt_d);
+}
+
 extern "C" void qwen4_qsa_mqa_paged_topk_launch(void *stream, uint32_t cube_cores,
                                                 uint32_t vector_cores, uint8_t *q, uint8_t *k_cache,
                                                 uint8_t *page_table, uint8_t *context_lens,
@@ -249,7 +267,7 @@ extern "C" void qwen4_qsa_mqa_paged_topk_launch(void *stream, uint32_t cube_core
     const int64_t max_splits =
         qwen4_qsa::mqa_paged_topk_max_splits(M, rows_per_request, Hq, cube_cores);
     const uint64_t task_blocks = std::max<uint64_t>(uint64_t(M), uint64_t(cube_cores));
-    mqa_paged_topk_entry(Hq, D, page_size, topk, cube_cores)
+    mqa_topk_entry<false>(Hq, D, page_size, topk, cube_cores)
         .launch_persistent(stream, task_blocks, q, k_cache, page_table, context_lens, out, ws, M,
                            max_pages, max_model_len, total_slots, rows_per_request, max_splits,
                            inv_sqrt_d);

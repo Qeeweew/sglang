@@ -1210,3 +1210,114 @@ def test_qsa_graph_metadata_1m_active_and_skip():
 
 
 
+
+
+def _select_packed(q, k, starts, ends, *, fused, defer=True):
+    from types import SimpleNamespace
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
+
+    indexer = SimpleNamespace(block_topk=512, token_topk=2048, compress_ratio=4)
+    lengths = (ends - starts) * 4 + 1
+    with envs.SGLANG_QSA_FUSED_PREFILL.override(fused):
+        return QSAIndexer.select_prefill_tokens(
+            indexer, q, k, starts, ends, lengths - 1, lengths, defer_expansion=defer
+        )
+
+
+@pytest.mark.parametrize(
+    "rows,keys",
+    [(0, 17), (1, 0), (1, 1), (3, 17), (16, 511), (17, 512), (33, 513), (35, 2053)],
+)
+def test_qsa_mqa_packed_topk_order_and_expansion(rows, keys, monkeypatch):
+    from sglang.srt.layers.attention.qsa import qsa_indexer
+
+    # One nonzero channel gives a stable, exact CPU ordering, including ties.
+    q = torch.zeros((rows, 4, 256), dtype=torch.bfloat16)
+    k = torch.zeros((keys, 1, 256), dtype=torch.bfloat16)
+    q[:, :, 0] = ((torch.arange(rows) % 3) - 1).unsqueeze(1)
+    k[:, 0, 0] = torch.arange(keys) % 71 - 35
+    starts = (torch.arange(rows, dtype=torch.int64) * 11) % max(keys // 3, 1)
+    sizes = torch.tensor([keys, 0, 1, 7, 255, 256, 511, 512, 513, 777])
+    ends = (starts + sizes[torch.arange(rows) % len(sizes)]).clamp_max(keys)
+    if rows >= 33:
+        ends[16:32] = starts[16:32]  # A whole group with no active tiles.
+    ref = torch.full((rows, 512), -1, dtype=torch.int32)
+    for row in range(rows):
+        values = k[starts[row] : ends[row], 0, 0].float() * q[row, 0, 0].float()
+        ids = values.relu().argsort(descending=True, stable=True)[:512]
+        ref[row, : len(ids)] = ids.to(torch.int32)
+
+    q, k = q.npu()[..., ::2], k.npu()[..., ::2]
+    starts = starts.repeat_interleave(2).npu()[::2]
+    ends = ends.repeat_interleave(2).npu()[::2]
+    args = q, k, starts, ends
+    expected = _select_packed(*args, fused=False)
+    expanded = _select_packed(*args, fused=False, defer=False)
+    assert torch.equal(expected.cpu(), ref)
+
+    def no_fallback(*args, **kwargs):
+        pytest.fail("eligible packed selection fell back to materialized logits")
+
+    monkeypatch.setattr(qsa_indexer, "qsa_mqa_prefill", no_fallback)
+    assert torch.equal(_select_packed(*args, fused=True).cpu(), ref)
+    actual = _select_packed(*args, fused=True, defer=False)
+    assert torch.equal(actual.cpu(), expanded.cpu())
+
+
+def test_qsa_mqa_packed_topk_nonfinite():
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_packed_topk
+
+    rows, keys = 6, 1031
+    q = torch.ones((rows, 4, 128), dtype=torch.bfloat16)
+    k = torch.ones((keys, 128), dtype=torch.bfloat16)
+    k[:, 1] = torch.arange(keys) % 203
+    q[1, 0, 0] = float("inf")
+    q[2, 0, 0] = float("-inf")
+    q[3, 0, 0] = float("nan")
+    q[4, 0, 0] = 1.0e30
+    k[13, 0] = float("inf")
+    k[239, 0] = float("-inf")
+    k[601, 0] = float("nan")
+    k[1029, 0] = 1.0e30  # Finite BF16 inputs whose FP32 product overflows.
+    starts = torch.zeros(rows, dtype=torch.int32)
+    starts[-1] = 17
+    args = q.npu(), k.npu(), starts.npu(), torch.full_like(starts, keys).npu()
+    expected = _select_packed(*args, fused=False).cpu()
+    actual = qsa_mqa_packed_topk(*args, 512)
+    assert actual is not None
+    assert expected[0, 0] == -1 and (expected[4, :2] == -1).all()
+    assert torch.equal(actual.cpu(), expected)
+
+
+def test_qsa_mqa_packed_topk_graph_change_inputs():
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_packed_topk
+
+    torch.manual_seed(2143)
+    rows, keys = 39, 1539
+    stream = torch.npu.Stream()
+    with torch.npu.stream(stream):
+        q = torch.randn((rows, 4, 128), dtype=torch.bfloat16, device="npu")
+        k = torch.randn((keys, 1, 128), dtype=torch.bfloat16, device="npu")
+        starts = torch.zeros(rows, dtype=torch.int32, device="npu")
+        ends = torch.full_like(starts, keys)
+        args = q, k, starts, ends
+        assert qsa_mqa_packed_topk(*args, 2048) is None
+        eager = qsa_mqa_packed_topk(*args, 512)
+        assert eager is not None
+        assert torch.equal(eager.cpu(), _select_packed(*args, fused=False).cpu())
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream, auto_dispatch_capture=True):
+        captured = qsa_mqa_packed_topk(*args, 512)
+    assert captured is not None
+    with torch.npu.stream(stream):
+        for size in (0, 1, 511, 512, 513, 1441):
+            q.normal_()
+            k.normal_()
+            starts.copy_(torch.arange(rows, dtype=torch.int32, device="npu"))
+            ends.copy_(starts + size)
+            graph.replay()
+            expected = _select_packed(*args, fused=False)
+            assert torch.equal(captured.cpu(), expected.cpu())
