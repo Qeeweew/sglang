@@ -1321,3 +1321,60 @@ def test_qsa_mqa_packed_topk_graph_change_inputs():
             graph.replay()
             expected = _select_packed(*args, fused=False)
             assert torch.equal(captured.cpu(), expected.cpu())
+
+
+def test_qsa_mqa_packed_topk_scan_boundaries():
+    """Cover every merging fan-in and reuse UB across differently sized row groups."""
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_packed_topk
+
+    # The first 1024 scores are zero. Every subsequent positive score beats
+    # the initial threshold, so the first update sees exactly this many hits.
+    hits = [
+        0, 1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129, 255, 256,
+        257, 383, 384, 385, 511, 512, 513, 1023, 1024,
+    ]
+    rows, keys = 337, 5123
+    q = torch.zeros((rows, 4, 128), dtype=torch.bfloat16)
+    q[:, 0, 0] = 1
+    k = torch.zeros((keys, 128), dtype=torch.bfloat16)
+    k[1024:3072, 0] = 1
+    k[3072:4096, 0] = 2
+    k[4096:, 0] = torch.arange(keys - 4096) % 7
+    starts = torch.zeros(rows, dtype=torch.int32)
+    ends = torch.tensor([1024 + hits[i % len(hits)] for i in range(rows)], dtype=torch.int32)
+    tails = torch.tensor([0, 1, 255, 256, 257, 511, 512, 513, 767, 768, 769, 1023, 1024, 1025])
+    offsets = torch.arange(rows - 32)
+    starts[32:] = (offsets * 67) % 1811
+    ends[32:] = (starts[32:] + 2048 + tails[offsets % len(tails)]).clamp_max(keys)
+    ends[48:64] = starts[48:64]
+    ends[-17:] = keys
+    ref = torch.full((rows, 512), -1, dtype=torch.int32)
+    for row, (start, end) in enumerate(zip(starts.tolist(), ends.tolist())):
+        ids = k[start:end, 0].float().argsort(descending=True, stable=True)[:512]
+        ref[row, : len(ids)] = ids.to(torch.int32)
+    args = q.npu(), k.npu(), starts.npu(), ends.npu()
+    for _ in range(3):
+        actual = qsa_mqa_packed_topk(*args, 512)
+        assert actual is not None
+        assert torch.equal(actual.cpu(), ref)
+
+
+def test_qsa_mqa_packed_topk_late_nonfinite():
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_packed_topk
+
+    rows, keys = 19, 4099
+    q = torch.ones((rows, 4, 128), dtype=torch.bfloat16)
+    k = torch.ones((keys, 128), dtype=torch.bfloat16)
+    k[:, 1] = torch.arange(keys) % 41
+    k[1024, 0] = float("nan")
+    k[2047, 0] = float("inf")
+    k[3073, 1] = float("nan")
+    k[-1, 1] = float("inf")
+    starts = torch.arange(rows, dtype=torch.int32)
+    ends = torch.full_like(starts, keys)
+    args = q.npu(), k.npu(), starts.npu(), ends.npu()
+    expected = _select_packed(*args, fused=False).cpu()
+    assert (expected[:, :4] == -1).all() and (expected[:, 4] >= 0).all()
+    actual = qsa_mqa_packed_topk(*args, 512)
+    assert actual is not None
+    assert torch.equal(actual.cpu(), expected)

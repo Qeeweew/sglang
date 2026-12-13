@@ -340,33 +340,44 @@ struct MqaPagedTopkPlan {
     static constexpr uint32_t kWsCoreBytes = odd_16k_stride(kSlots * kSlotFloats * 4u);
     static constexpr uint32_t kWsCoreFloats = kWsCoreBytes / 4u;
 
-    // UB per AIV (3-Bank isolated; sub 0 owns rows [0, kLocalQ), sub 1 owns [kLocalQ, eff_q)):
-    // Bank 0: MTE2 scores, reduced row sums, tile IDs, threshold filter scratch, final IDs output
+    // Each packed AIV stores four consecutive Cube tiles per row, then
+    // filters and merges the contiguous scores once. Paged splits are strided.
+    static constexpr uint32_t kStageTiles = Packed ? 4u : 1u;
+    static constexpr uint32_t kScan = kStageTiles * kKTile;
+
+    // Bank 0: MTE2 scores, IDs, threshold filter scratch, final output.
+    // Move packed row sums to bank 1 so staging needs no extra GM space.
     static constexpr uint32_t ub_scores = 0u;
-    static constexpr uint32_t ub_sum = align_up(ub_scores + kLocalQ * kHq * kKTile * 4u, 512u);
-    static constexpr uint32_t ub_ids = align_up(ub_sum + kLocalQ * kKTile * 4u, 256u);
-    static constexpr uint32_t ub_seq = align_up(ub_ids + kKTile * 4u, 256u);
-    static constexpr uint32_t ub_mask = align_up(ub_seq + kKTile * 4u, 256u);
+    static constexpr uint32_t ub_scores_end = align_up(kLocalQ * kHq * kKTile * 4u, 512u);
+    static constexpr uint32_t ub_sum = Packed ? kUbBankBytes : ub_scores_end;
+    static constexpr uint32_t ub_sum_end = align_up(ub_sum + kLocalQ * kScan * 4u, 256u);
+    static constexpr uint32_t ub_ids = Packed ? ub_scores_end : ub_sum_end;
+    static constexpr uint32_t ub_seq = align_up(ub_ids + kScan * 4u, 256u);
+    static constexpr uint32_t ub_mask = align_up(ub_seq + kScan * 4u, 256u);
     static constexpr uint32_t ub_filt_scores = align_up(ub_mask + 256u, 256u);
-    static constexpr uint32_t ub_filt_ids = align_up(ub_filt_scores + kKTile * 4u, 256u);
-    static constexpr uint32_t ub_out_ids = align_up(ub_filt_ids + kKTile * 4u, 256u);
+    static constexpr uint32_t ub_filt_ids = align_up(ub_filt_scores + kScan * 4u, 256u);
+    static constexpr uint32_t ub_out_ids = align_up(ub_filt_ids + kScan * 4u, 256u);
     static constexpr uint32_t ub_bank0_end = ub_out_ids + TopK * 4u;
 
-    // Bank 1: vbitsort / vmrgsort4 scratch + 2-way merge staging
-    static constexpr uint32_t ub_sort0 = kUbBankBytes;
-    static constexpr uint32_t ub_sort1 = align_up(ub_sort0 + 2u * kKTile * 4u, 256u);
-    static constexpr uint32_t ub_merge = align_up(ub_sort1 + 2u * kKTile * 4u, 256u);
-    static constexpr uint32_t ub_bank1_end = ub_merge + 2u * (TopK + kKTile) * 4u;
+    // Bank 1: packed row sums, sort scratch and merge staging.
+    static constexpr uint32_t ub_sort0 = Packed ? ub_sum_end : kUbBankBytes;
+    static constexpr uint32_t ub_sort1 = align_up(ub_sort0 + 2u * kScan * 4u, 256u);
+    static constexpr uint32_t ub_merge = align_up(ub_sort1 + 2u * kScan * 4u, 256u);
+    // Packed merges write up to 2*TopK pairs into a spare slot. Swap
+    // ownership with the updated row instead of copying the top half back.
+    static constexpr uint32_t kRankStride = Packed ? 2u * kPairFloats : kPairFloats;
+    static constexpr uint32_t ub_bank1_end =
+        ub_merge + 2u * (TopK + (Packed ? TopK : kKTile)) * 4u;
 
-    // Bank 2: persistent per-local-row top-K sorted (score, id) accumulators
-    static constexpr uint32_t ub_acc = 2u * kUbBankBytes;
-    static constexpr uint32_t ub_bank2_end = ub_acc + kLocalQ * kPairFloats * 4u;
+    // Packed places its first rank slot at the end of bank 1, the rest in bank 2.
+    static constexpr uint32_t ub_acc = 2u * kUbBankBytes - (Packed ? 4u * kRankStride : 0u);
+    static constexpr uint32_t ub_bank2_end = ub_acc + kLocalQ * kRankStride * 4u;
 
     static constexpr bool fits() {
         return l1_end <= kL1UsableBytes && l0a_bytes <= kL0ABytes && l0b_end <= kL0BBytes &&
                l0c_end <= kL0CBytes && ub_bank0_end <= kUbBankBytes &&
-               ub_bank1_end <= 2u * kUbBankBytes && ub_bank2_end <= kUbBytes &&
-               (kD % kDot) == 0u && (TopK >= 32u) && ((TopK % 64u) == 0u) &&
+               ub_bank1_end <= ub_acc && ub_bank2_end <= kUbBytes &&
+               kScan <= 2048u && (kD % kDot) == 0u && (TopK >= 32u) && ((TopK % 64u) == 0u) &&
                kWsCoreBytes == (Packed ? mqa_packed_topk_ws_bytes(1u)
                                       : mqa_paged_ws_core_bytes(Hq, Dim, PageSize));
     }
