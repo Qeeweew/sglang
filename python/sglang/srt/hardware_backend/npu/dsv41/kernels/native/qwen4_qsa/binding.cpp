@@ -5,6 +5,30 @@
 namespace native_host {
 namespace {
 
+void qwen4_qsa_relative_indices(const at::Tensor &values, const at::Tensor &indices,
+                                const at::Tensor &lengths, const at::Tensor &starts,
+                                const at::Tensor &out) {
+    const auto dev = values.device();
+    check(values, at::kFloat, dev);
+    TORCH_CHECK_VALUE(values.dim() == 2, "topk values must be a matrix");
+    const auto m = values.size(0), k = values.size(1);
+    TORCH_CHECK_VALUE(k >= 64 && k <= 4096 && k % 64 == 0, "unsupported selected width");
+    check(indices, at::kLong, dev, {m, k});
+    check(lengths, at::kInt, dev, {m});
+    check(starts, at::kInt, dev, {m});
+    check(out, at::kInt, dev, {m, k});
+    disjoint({out}, {values, indices, lengths, starts});
+    if (!m)
+        return;
+    c10_npu::NPUGuard guard(dev);
+    auto stream = c10_npu::getCurrentNPUStream(values.get_device());
+    for (const auto &t : {values, indices, lengths, starts, out})
+        track(t, stream);
+    qwen4_qsa_relative_indices_launch(stream.stream(), u32(core_count(values.get_device())),
+                                      ptr(values), ptr(indices), ptr(lengths), ptr(starts),
+                                      ptr(out), m, u32(k));
+}
+
 void qwen4_qsa_expand_blocks(const at::Tensor &block_indices, const at::Tensor &query_positions,
                              const at::Tensor &sequence_lengths, const at::Tensor &out,
                              int64_t compress_ratio, int64_t token_topk) {
@@ -641,6 +665,8 @@ void qwen4_qsa_index_k_compress_store(const at::Tensor &key_state_buffer,
 } // namespace
 
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
+    m.def("qwen4_qsa_relative_indices(Tensor values, Tensor indices, Tensor lengths, Tensor starts, "
+          "Tensor(a!) out) -> ()", &qwen4_qsa_relative_indices);
     m.def("qwen4_qsa_expand_blocks(Tensor block_indices, Tensor query_positions, Tensor "
           "sequence_lengths, Tensor(a!) out, int compress_ratio, int token_topk) -> ()",
           &qwen4_qsa_expand_blocks);

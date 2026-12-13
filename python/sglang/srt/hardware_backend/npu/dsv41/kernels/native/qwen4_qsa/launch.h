@@ -2,6 +2,10 @@
 #include <cstdint>
 
 extern "C" {
+void qwen4_qsa_relative_indices_launch(void *stream, uint32_t workers, uint8_t *values,
+                                       uint8_t *indices, uint8_t *lengths, uint8_t *starts,
+                                       uint8_t *out, int64_t rows, uint32_t k);
+
 void qwen4_qsa_expand_blocks_launch(void *stream, uint32_t blocks, uint8_t *blk, uint8_t *qpos,
                                     uint8_t *seqlens, uint8_t *out, int64_t rows, uint32_t ratio,
                                     uint32_t token_topk, uint32_t block_topk);

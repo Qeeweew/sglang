@@ -386,3 +386,19 @@ extern "C" void qwen4_qsa_index_k_compress_store_launch(
                            compressed_k_buffer, num_groups, compress_ratio, rotary_dim, cap_pos,
                            num_src_slots, num_dst_slots, cs_is_bf16, eps);
 }
+
+extern "C" void qwen4_qsa_relative_indices_launch(void *stream, uint32_t workers, uint8_t *values,
+                                                  uint8_t *indices, uint8_t *lengths,
+                                                  uint8_t *starts, uint8_t *out, int64_t rows,
+                                                  uint32_t k) {
+    static thread_local native_jit::ActualEntries<1> entries;
+    const native_jit::ActualEntries<1>::Key key{workers};
+    auto &op = entries.get(key, [&] {
+        std::string tag = "qwen4_qsa_relative_indices_" + std::to_string(workers);
+        std::vector<std::string> flags{"--cce-auto-sync=off",
+                                       "-DQWEN4_QSA_WORKERS=" + std::to_string(workers)};
+        return std::make_unique<native_jit::Kernel>(
+            tag.c_str(), "qwen4_qsa/relative_indices.asc", std::move(flags), workers);
+    });
+    op.launch_persistent(stream, rows, values, indices, lengths, starts, out, rows, k);
+}

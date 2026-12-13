@@ -32,6 +32,7 @@ from sglang.srt.hardware_backend.npu.qwen4.hc import (
     hc_mix,
 )
 from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+    _relative_indices,
     qsa_expand_blocks_to_physical,
     qsa_fp4_fake_quant_kv,
     qsa_gather_compressed_keys,
@@ -240,6 +241,16 @@ def qsa_topk(
     if premasked:
         scores = logits if logits.dtype == torch.float32 else logits.float()
         vals, abs_idx = torch.topk(scores, k_eff, dim=-1, largest=True, sorted=True)
+        if (
+            starts is not None
+            and k_eff == topk
+            and logits.device.type == "npu"
+            and logits.dtype == torch.float32
+            and logits.is_contiguous()
+        ):
+            relative = _relative_indices(vals, abs_idx, lengths, starts)
+            if relative is not None:
+                return relative
         lengths_i32 = lengths if lengths.dtype == torch.int32 else lengths.to(torch.int32)
         if starts is None:
             rel_idx = abs_idx.to(torch.int32)
