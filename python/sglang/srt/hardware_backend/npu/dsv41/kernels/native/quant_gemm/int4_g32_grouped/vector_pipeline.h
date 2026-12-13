@@ -27,7 +27,9 @@ __aicore__ inline void load(const Inputs &args, const Tile &tile, int step, int 
     asc_copy_gm2ub(factors, source, uint32_t(count / 32));
     set_flag(PIPE_MTE2, PIPE_V, ::event_t(slot));
 }
-__aicore__ inline void decode(int step, int serial, int known) {
+// Keep one copy of the unrolled atom loop across the steady state and
+// the pipeline drains. Gate/up and down alternate on the same vector cores.
+__aicore__ __attribute__((noinline)) void decode(int step, int serial, int known) {
     const int slot = serial & 1, count = valid_elements(step);
     auto raw = ub_ptr<uint8_t>(raw_base + slot * elements / 2);
     auto factors = ub_ptr<uint8_t>(factor_base + slot * scale_slot);
@@ -90,9 +92,12 @@ __aicore__ inline void publish(int &batch, int &in_batch, int &inner, int serial
     }
 }
 
-template <bool row_split, bool deferred = false>
-__aicore__ inline void finish_tile(const Inputs &args, const Tile &tile, int job, int lane,
-                                   __gm__ int8_t *bridge, const Tile *ahead) {
+// Both FIX schedules use the same epilogue. Only the generation of the
+// optional lookahead load depends on whether this result was deferred.
+template <bool row_split>
+__aicore__ __attribute__((noinline)) void finish_tile(const Inputs &args, const Tile &tile, int job,
+                                                      int lane, __gm__ int8_t *bridge,
+                                                      const Tile *ahead, bool deferred) {
     constexpr int channels = row_split ? columns : half_n;
     const int split = (tile.valid + 1) / 2;
     const int offset = row_split ? lane * split : 0;
@@ -199,10 +204,10 @@ __aicore__ inline void finish(const Inputs &args, const Tile &tile, int job, int
                               __gm__ int8_t *bridge, const Tile *ahead = nullptr) {
     if constexpr (rows > fractal_rows) {
         if (tile.valid > (defer_short_results ? 1 : fractal_rows)) {
-            finish_tile<true, deferred>(args, tile, job, lane, bridge, ahead);
+            finish_tile<true>(args, tile, job, lane, bridge, ahead, deferred);
             return;
         }
     }
-    finish_tile<false, deferred>(args, tile, job, lane, bridge, ahead);
+    finish_tile<false>(args, tile, job, lane, bridge, ahead, deferred);
 }
 } // namespace int4_g32_a8
