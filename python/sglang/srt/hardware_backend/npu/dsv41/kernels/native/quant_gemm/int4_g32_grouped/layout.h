@@ -25,6 +25,19 @@ constexpr int scale_bytes = elements / 32, scale_slot = (scale_bytes + 31) / 32 
 constexpr int sync_batch_cap = max_sync_batch(depth, width);
 constexpr int prefill_sync_batch = panels % 2 == 0 && sync_batch_cap >= 2 ? 2 : 1;
 constexpr int result_offset = slots * sync_batch_cap * weight_bytes, result_bytes = rows * columns * 4;
+// A one-panel projection spends much of its time waiting for the previous
+// FIX. For short results partition each ping-pong GM result slot in two,
+// so a second panel can be consumed before the first result is needed.
+constexpr bool defer_short_results = panels == 1 && rows >= 2 * fractal_rows && carry_weights;
+constexpr int fix_flag_mask = defer_short_results ? 3 : 1;
+__aicore__ inline int result_position(int valid, int job) {
+    int offset = result_offset + (job & 1) * result_bytes;
+    if constexpr (defer_short_results) {
+        if (valid <= fractal_rows && (job & 2))
+            offset += result_bytes / 2;
+    }
+    return offset;
+}
 constexpr int worker_bytes = result_offset + slots * result_bytes + grouped_gemm::kBridgeCorePadBytes;
 constexpr int final_elements = rows * half_n;
 constexpr int kUbBank = arch2201::kUbBankBytes;
@@ -40,6 +53,10 @@ constexpr int output_base = 0;
 constexpr int final_out_base = align_bg0(output_base + slots * elements);
 constexpr int final_dot_base = kUbBank;
 constexpr int rank_base = kUbBank;
+// A single fractal needs only a fraction of the dot buffer. Keep these
+// short results disjoint from the decoder to overlap V and MTE2.
+constexpr int short_dot_base = rank_base + elements * 2;
+static_assert(short_dot_base + fractal_rows * half_n * 4 <= 2 * kUbBank);
 constexpr int raw_base = 2 * kUbBank;
 constexpr int expanded_base = align_bg0(raw_base + elements);
 constexpr int factor_base = align_bg0(expanded_base + elements / 2) + kBg;

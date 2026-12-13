@@ -85,11 +85,11 @@ __aicore__ inline void cube(const Inputs &args, const Tile &tile, int part, int 
     }
     if (part + 1 == panels) {
         auto result =
-            reinterpret_cast<__gm__ int32_t *>(bridge + result_offset + (job & 1) * result_bytes);
+            reinterpret_cast<__gm__ int32_t *>(bridge + result_position(tile.valid, job));
         const int fix_rows = keep_activation && tile.valid > rows / 2 ? live_rows : tile.valid;
         asc_copy_l0c2gm(result, acc, uint16_t(columns), uint16_t(fix_rows), columns, live_rows, 3,
                         uint64_t(QuantMode_t::NoQuant), 0, false, true);
-        CrossCoreSetFlag<2, PIPE_FIX>(4 + (job & 1));
+        CrossCoreSetFlag<2, PIPE_FIX>(4 + (job & fix_flag_mask));
     }
 }
 } // namespace int4_g32_a8
