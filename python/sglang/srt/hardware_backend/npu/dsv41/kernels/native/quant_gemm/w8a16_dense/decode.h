@@ -5,7 +5,11 @@
 
 namespace w8a16 {
 using native_device::ub_ptr;
-class DecodePipeline {
+template <bool Tail> class DecodePipeline {
+    using Pass = ColumnPass<Tail>;
+    static constexpr int kColumns = Pass::width;
+    static constexpr Storage kMemory = Pass::memory;
+    static constexpr int kLocalBlocks = kColumns / (kVectorActors * kC0);
     __gm__ int8_t *weight_;
     __gm__ half *scales_;
     __gm__ Element *workspace_;
@@ -49,8 +53,8 @@ class DecodePipeline {
             if (!inner && generation >= bridge_slots_)
                 CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE3>(slot + bridge_slots_);
         } else if (!inner && generation >= kSlots) {
-            if (slot == 0) CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE3>(kPanel0Free);
-            else CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE3>(kPanel1Free);
+            if (slot == 0) CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE3>(Pass::kPanel0Free);
+            else CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE3>(Pass::kPanel1Free);
         }
         wait_flag(PIPE_V, PIPE_MTE3, ::event_t(output_slot));
         const int64_t destination = (int64_t(core) * bridge_slots_ + slot) * kPanelK * kColumns +
@@ -63,20 +67,23 @@ class DecodePipeline {
                 if (!(generation & 1) || generation + 1 == count)
                     CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(pair_flag(generation));
             } else if constexpr (kDeepBridge) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(slot);
-            else if (slot == 0) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(kPanel0Ready);
-            else CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(kPanel1Ready);
+            else if (slot == 0) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(Pass::kPanel0Ready);
+            else CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(Pass::kPanel1Ready);
         }
         if (block + kSlots < count * kSlots) set_flag(PIPE_MTE3, PIPE_V, ::event_t(output_slot));
     }
   public:
     __aicore__ inline void run(GM_ADDR weight, GM_ADDR scales, GM_ADDR workspace,
-                               int64_t rows, int slots) {
+                               int64_t rows, int slots, bool split) {
         bridge_slots_ = slots;
         weight_ = reinterpret_cast<__gm__ int8_t *>(weight);
         scales_ = reinterpret_cast<__gm__ half *>(scales);
         workspace_ = reinterpret_cast<__gm__ Element *>(workspace);
         const int core = GetBlockIdx() / kVectorActors, lane = GetSubBlockIdx();
-        const int64_t jobs = (rows + kRows - 1) / kRows * (kLogicalN / kColumns) * kBatches;
+        int64_t jobs = (rows + kRows - 1) / kRows * (kLogicalN / kColumns) * kBatches;
+        if constexpr (kSplitWave) {
+            if (split) jobs = Tail ? 2 * kTailTiles : kWholeTiles;
+        }
         const int count = int((jobs - core + kWorkers - 1) / kWorkers) * kPanels;
         asc_set_mask_norm();
         asc_set_vector_mask(UINT64_MAX, UINT64_MAX);
@@ -102,8 +109,10 @@ class DecodePipeline {
         }
         for (int step = 0; step < count * kSlots + kSlots; ++step) {
             const int generation = step / kSlots;
-            if (step % kSlots == 0 && generation < count)
-                load_panel(coordinates(core + int64_t(generation / kPanels) * kWorkers, rows), generation, lane);
+            if (step % kSlots == 0 && generation < count) {
+                if constexpr (Tail) load_panel(Pass::half_tile(core, rows), generation, lane);
+                else load_panel(coordinates(core + int64_t(generation / kPanels) * kWorkers, rows), generation, lane);
+            }
             const bool gm_reuse_wait = step >= (bridge_slots_ + 1) * kSlots &&
                                        (step - kSlots) % kSlots == 0;
             if (step >= kSlots && !gm_reuse_wait) store_chunk(step - kSlots, count, core, lane);

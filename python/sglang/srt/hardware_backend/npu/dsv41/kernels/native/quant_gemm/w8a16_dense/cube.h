@@ -4,7 +4,10 @@
 #include <quant_gemm/w8a16_dense/layout.h>
 
 namespace w8a16 {
-class CubePipeline {
+template <bool Tail> class CubePipeline {
+    using Pass = ColumnPass<Tail>;
+    static constexpr int kColumns = Pass::width;
+    static constexpr Storage kMemory = Pass::memory;
     __gm__ Element *input_, *workspace_;
     int bridge_slots_;
 #if W8A16_OUTPUT_BF16
@@ -72,14 +75,14 @@ class CubePipeline {
             if (generation + bridge_slots_ < count)
                 CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(bridge + bridge_slots_);
         } else {
-            if (slot == 0) CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(kPanel0Ready);
-            else CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(kPanel1Ready);
+            if (slot == 0) CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(Pass::kPanel0Ready);
+            else CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(Pass::kPanel1Ready);
             asc_copy_gm2l1(weight_l1(slot), workspace_ + (int64_t(core) * kSlots + slot) * kPanelK * kColumns,
                            uint32_t(kMemory.b1_bytes));
             set_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot + kWeightPanelEventBase));
             if (generation + kSlots < count) {
-                if (slot == 0) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(kPanel0Free);
-                else CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(kPanel1Free);
+                if (slot == 0) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(Pass::kPanel0Free);
+                else CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(Pass::kPanel1Free);
             }
         }
     }
@@ -98,7 +101,7 @@ class CubePipeline {
         if (!keep_activation_ || generation < (kPairBridge ? 1 : kPanels))
             wait_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot));
         auto a_src = activation_l1(slot, panel);
-        constexpr int chunks = kPanelK / kMemory.dot_k;
+        constexpr int chunks = kPanelK / kDotK;
         for (int chunk = 0; chunk < chunks; ++chunk) {
             const int dot = generation * chunks + chunk, operand_slot = dot % kSlots;
             auto left = reinterpret_cast<__ca__ Element *>(uint64_t(operand_slot * kMemory.a0_bytes));
@@ -106,23 +109,23 @@ class CubePipeline {
             auto accumulator = reinterpret_cast<__cc__ float *>(uint64_t(0));
             if (dot >= kSlots) wait_flag(PIPE_M, PIPE_MTE1, ::event_t(kOperandReuseEventBase + operand_slot));
             if (rows == kC0)
-                asc_copy_l12l0a(left, a_src + chunk * kMemory.dot_k * rows,
-                                0, uint8_t(kMemory.dot_k / kC0), 1, 0);
+                asc_copy_l12l0a(left, a_src + chunk * kDotK * rows,
+                                0, uint8_t(kDotK / kC0), 1, 0);
             else
-                native_device::load_a16_3d(left, a_src + chunk * kMemory.dot_k * rows,
-                                           rows, kMemory.dot_k);
+                native_device::load_a16_3d(left, a_src + chunk * kDotK * rows,
+                                           rows, kDotK);
             if (!keep_activation_ && chunk + 1 == chunks && generation + kSlots < count)
                 set_flag(PIPE_MTE1, PIPE_MTE2, ::event_t(slot));
             if (!chunk)
                 wait_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot + kWeightPanelEventBase));
-            native_device::load_b16_transposed(right, weight_l1(slot) + chunk * kMemory.dot_k * kC0,
-                                               kColumns, kMemory.dot_k);
+            native_device::load_b16_transposed(right, weight_l1(slot) + chunk * kDotK * kC0,
+                                               kColumns, kDotK);
             if (chunk + 1 == chunks && generation + kSlots < count)
                 set_flag(PIPE_MTE1, PIPE_MTE2, ::event_t(slot + kWeightPanelEventBase));
             native_device::pipe_fence<PIPE_MTE1, PIPE_M>(operand_slot);
             const uint8_t unit_flag = panel + 1 == kPanels && chunk + 1 == chunks
                                           ? kAccumulatorPublish : kAccumulatorContinue;
-            native_device::mmad(accumulator, left, right, rows, kMemory.dot_k, kColumns, unit_flag,
+            native_device::mmad(accumulator, left, right, rows, kDotK, kColumns, unit_flag,
                                 panel == 0 && chunk == 0);
             set_flag(PIPE_M, PIPE_MTE1, ::event_t(kOperandReuseEventBase + operand_slot));
         }
@@ -135,7 +138,7 @@ class CubePipeline {
     }
   public:
     __aicore__ inline void run(GM_ADDR input, GM_ADDR output, GM_ADDR workspace,
-                               int64_t rows, int slots) {
+                               int64_t rows, int slots, bool split) {
         bridge_slots_ = slots;
         input_ = reinterpret_cast<__gm__ Element *>(input);
         output_ = reinterpret_cast<__gm__ Output *>(output);
@@ -147,7 +150,10 @@ class CubePipeline {
         set_fmatrix_b(uint64_t(kPanelK) | (uint64_t(1) << 16));
         native_device::pipe_fence<PIPE_S, PIPE_MTE1, kStateEvent>();
         const int core = GetBlockIdx();
-        const int64_t jobs = (rows + kRows - 1) / kRows * (kLogicalN / kColumns) * kBatches;
+        int64_t jobs = (rows + kRows - 1) / kRows * (kLogicalN / kColumns) * kBatches;
+        if constexpr (kSplitWave) {
+            if (split) jobs = Tail ? 2 * kTailTiles : kWholeTiles;
+        }
         const int64_t core_jobs = jobs > core ? (jobs - core + kWorkers - 1) / kWorkers : 0;
         const int count = int(core_jobs) * kPanels;
         const int m_padded = rows > 0 && rows <= kRows ? int((rows + kC0 - 1) / kC0 * kC0) : kRows;
@@ -161,11 +167,12 @@ class CubePipeline {
         for (int step = 0; step <= count; ++step) {
             if (step) compute_panel(current, step - 1, count);
             if (step < count) {
-                current = coordinates(core + int64_t(step / kPanels) * kWorkers, rows);
+                if constexpr (Tail) current = Pass::half_tile(core, rows);
+                else current = coordinates(core + int64_t(step / kPanels) * kWorkers, rows);
                 load_panel(current, step, count, core);
             }
         }
-        constexpr int chunks = kPanelK / kMemory.dot_k;
+        constexpr int chunks = kPanelK / kDotK;
         for (int slot = 0; slot < kSlots; ++slot)
             if (count * chunks > slot)
                 wait_flag(PIPE_M, PIPE_MTE1, ::event_t(kOperandReuseEventBase + slot));
