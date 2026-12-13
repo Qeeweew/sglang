@@ -28,6 +28,25 @@ constexpr int kWeightPanelEventBase = kSlots;
 constexpr int kAccumulatorEvent = 0, kFootprintRetiredEvent = 5, kGroupFlagMode = 2;
 constexpr int kAccumulatorContinue = 2, kAccumulatorPublish = 3;
 enum PanelFlag : uint16_t { kPanel0Ready = 0, kPanel1Ready = 1, kPanel0Free = 2, kPanel1Free = 3 };
+// Each GM slot has one ready and one free flag (mode 2, IDs 0..15).
+// AIV UB and AIC L1 stay double-buffered. Short, low-M dots benefit from
+// letting the producer run ahead while AIC is still importing earlier panels.
+constexpr int kDecodeSlots = 4;
+static_assert(2 * kDecodeSlots <= 16 && (kDecodeSlots & (kDecodeSlots - 1)) == 0);
+// A single wave of one-fractal row tiles can hide the credit wait on
+// full UB panels. Keep the shorter panels on the compact pipeline and
+// bound code size to two turns of the expanded ring.
+constexpr int64_t kColumnTiles = int64_t(kLogicalN / kColumns) * kBatches;
+constexpr bool kDeepBridge =
+    kBf16 && kRows == kC0 && kColumnTiles <= kWorkers &&
+    kSlots * kMemory.local_elements == kUbBankBytes &&
+    kPanels >= kDecodeSlots && kPanels <= 2 * kDecodeSlots;
+
+__aicore__ inline int bridge_slots(int64_t rows, int64_t capacity) {
+    constexpr int64_t needed = kColumnTiles * kDecodeSlots * kPanelK * kColumns;
+    return kDeepBridge && rows <= kRows && capacity >= needed ? kDecodeSlots : kSlots;
+}
+
 struct Tile { int64_t row; int column, batch, valid, matrix_rows; };
 __aicore__ inline Tile coordinates(int64_t job, int64_t rows) {
     Tile tile{};

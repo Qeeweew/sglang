@@ -118,7 +118,7 @@ native_jit::Kernel &int4_g32_entry(int depth, int width, int workers, bool bf16)
 void w8a16_dense_launch(void *stream, const w8a16::Arguments &a) {
     const uint64_t jobs = w8a16::jobs(a.rows, a.n, a.batches, a.bm, a.bn);
     w8a16_dense_entry(a).launch_persistent(stream, jobs, a.input, a.weight, a.scales, a.output,
-                                           a.workspace, a.rows);
+                                           a.workspace, a.rows, a.workspace_elements);
 }
 
 void w8a16_quantize_launch(void *stream, const w8a16::QuantizeSources &sources,

@@ -6,6 +6,7 @@
 namespace w8a16 {
 class CubePipeline {
     __gm__ Element *input_, *workspace_;
+    int bridge_slots_;
 #if W8A16_OUTPUT_BF16
     using Output = bfloat16_t;
 #else
@@ -49,14 +50,24 @@ class CubePipeline {
         }
         if (generation >= kSlots)
             wait_flag(PIPE_MTE1, PIPE_MTE2, ::event_t(slot + kWeightPanelEventBase));
-        if (slot == 0) CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(kPanel0Ready);
-        else CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(kPanel1Ready);
-        asc_copy_gm2l1(weight_l1(slot), workspace_ + (int64_t(core) * kSlots + slot) * kPanelK * kColumns,
-                       uint32_t(kMemory.b1_bytes));
-        set_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot + kWeightPanelEventBase));
-        if (generation + kSlots < count) {
-            if (slot == 0) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(kPanel0Free);
-            else CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(kPanel1Free);
+        if constexpr (kDeepBridge) {
+            const int bridge = generation & (bridge_slots_ - 1);
+            CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(bridge);
+            const int64_t source = (int64_t(core) * bridge_slots_ + bridge) * kPanelK * kColumns;
+            asc_copy_gm2l1(weight_l1(slot), workspace_ + source, uint32_t(kMemory.b1_bytes));
+            set_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot + kWeightPanelEventBase));
+            if (generation + bridge_slots_ < count)
+                CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(bridge + bridge_slots_);
+        } else {
+            if (slot == 0) CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(kPanel0Ready);
+            else CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(kPanel1Ready);
+            asc_copy_gm2l1(weight_l1(slot), workspace_ + (int64_t(core) * kSlots + slot) * kPanelK * kColumns,
+                           uint32_t(kMemory.b1_bytes));
+            set_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot + kWeightPanelEventBase));
+            if (generation + kSlots < count) {
+                if (slot == 0) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(kPanel0Free);
+                else CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(kPanel1Free);
+            }
         }
     }
     __aicore__ inline void compute_panel(const Tile &tile, int generation, int count) {
@@ -110,7 +121,9 @@ class CubePipeline {
         }
     }
   public:
-    __aicore__ inline void run(GM_ADDR input, GM_ADDR output, GM_ADDR workspace, int64_t rows) {
+    __aicore__ inline void run(GM_ADDR input, GM_ADDR output, GM_ADDR workspace,
+                               int64_t rows, int slots) {
+        bridge_slots_ = slots;
         input_ = reinterpret_cast<__gm__ Element *>(input);
         output_ = reinterpret_cast<__gm__ Output *>(output);
         workspace_ = reinterpret_cast<__gm__ Element *>(workspace);
