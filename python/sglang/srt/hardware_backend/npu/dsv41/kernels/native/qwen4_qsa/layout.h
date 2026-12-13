@@ -470,18 +470,18 @@ template <uint32_t GroupHeads, uint32_t Dim> struct SparseAttnPlan {
     static constexpr uint32_t kTileS = sparse_tile_s(Dim);
     static constexpr uint32_t kDot = 64u;
     static constexpr uint32_t kSReps = kTileS / kFp32VecElems;
-    static constexpr uint32_t kGatherRows = (Dim <= 256u) ? 64u : 16u;
+    static constexpr uint32_t kBatch = 16u;
+    static constexpr uint32_t kSlotBytes = kBatch * kTileS * 4u;
+    static constexpr uint32_t kGatherRows = kTileS / 4u;
     static constexpr uint32_t kGatherBytes = kGatherRows * Dim * 2u;
     static constexpr uint32_t kHalf0 = (GroupHeads + 1u) / 2u;
     static constexpr uint32_t kHalf1 = GroupHeads - kHalf0;
     static constexpr uint32_t kMaxLocalH = kHalf0;
 
-    // L1: Q [kMRows, kD] + double-buffered K[2][kTileS, kD] + V[kTileS, kD] + P [kMRows, kTileS]
-    // For D=256, kTileS=256: 8 + 256 + 128 + 8 = 400 KiB <= 511.75 KiB!
+    // Cube input panels, each reusable after the last L1-to-L0 transfer.
     static constexpr uint32_t l1_q = 0u;
-    static constexpr uint32_t l1_k_0 = align_up(kMRows * kD * 2u, 512u);
-    static constexpr uint32_t l1_k_1 = align_up(l1_k_0 + kTileS * kD * 2u, 512u);
-    static constexpr uint32_t l1_v = align_up(l1_k_1 + kTileS * kD * 2u, 512u);
+    static constexpr uint32_t l1_k = align_up(kMRows * kD * 2u, 512u);
+    static constexpr uint32_t l1_v = align_up(l1_k + kTileS * kD * 2u, 512u);
     static constexpr uint32_t l1_p = align_up(l1_v + kTileS * kD * 2u, 512u);
     static constexpr uint32_t l1_end = l1_p + kMRows * kTileS * 2u;
 
@@ -501,11 +501,11 @@ template <uint32_t GroupHeads, uint32_t Dim> struct SparseAttnPlan {
     static constexpr uint32_t l0c_pv = align_up(kMRows * kTileS * 4u, 512u);
     static constexpr uint32_t l0c_end = l0c_pv + kMRows * kD * 4u;
 
-    // Workspace per AIC core (L2-hot, odd 16 KiB stride)
-    static constexpr uint32_t ws_scores_off = 0u;
-    static constexpr uint32_t ws_probs_off = align_up(kMRows * kTileS * 4u, 512u);
-    static constexpr uint32_t ws_pv_off = align_up(ws_probs_off + kMRows * kTileS * 2u, 512u);
-    static constexpr uint32_t ws_k0_off = align_up(ws_pv_off + kMRows * kD * 4u, 512u);
+    // Preserve the host's per-core allocation and the offsets of both K/V pairs.
+    static constexpr uint32_t kScoreBytes = align_up(kMRows * kTileS * 4u, 512u);
+    static constexpr uint32_t kProbBytes = align_up(kMRows * kTileS * 2u, 512u);
+    static constexpr uint32_t kPvBytes = align_up(kMRows * kD * 4u, 512u);
+    static constexpr uint32_t ws_k0_off = kScoreBytes + kProbBytes + kPvBytes;
     static constexpr uint32_t ws_k1_off = align_up(ws_k0_off + kTileS * kD * 2u, 512u);
     static constexpr uint32_t ws_v0_off = align_up(ws_k1_off + kTileS * kD * 2u, 512u);
     static constexpr uint32_t ws_v1_off = align_up(ws_v0_off + kTileS * kD * 2u, 512u);
@@ -513,23 +513,40 @@ template <uint32_t GroupHeads, uint32_t Dim> struct SparseAttnPlan {
     static constexpr uint32_t ws_raw_bytes = ws_ctrl_off + 512u;
     static constexpr uint32_t kWsCoreBytes = odd_16k_stride(ws_raw_bytes);
 
-    // UB per AIV (3-Bank isolated):
-    // Bank 0: scores, p_f32, p_bf16, o_bf16, gate_bf16, slots, slots_f, mask, stat, ones, ctrl, gather_0
+    // For small groups both generations fit in the original padded buffers.
+    // For wider groups FIX returns scores in the consumed K panel and PV in V.
+    // Place the boundary between the two AIVs' heads exactly at the middle
+    // of each panel, so neither AIV can overwrite a result owned by its peer.
+    // Probabilities use the original score space. Strides count tensor elements.
+    static constexpr bool kWideGroup = 2u * kG > kMRows;
+    static constexpr uint32_t kHalfPanelBytes = kTileS * kD;
+    static constexpr uint32_t ws_scores_off =
+        kWideGroup ? ws_k0_off + kHalfPanelBytes - kHalf0 * kTileS * 4u : 0u;
+    static constexpr uint32_t ws_probs_off = kWideGroup ? 0u : kScoreBytes;
+    static constexpr uint32_t ws_pv_off =
+        kWideGroup ? ws_v0_off + kHalfPanelBytes - kHalf0 * kD * 4u : kScoreBytes + kProbBytes;
+    static constexpr uint32_t kScoreStride = kWideGroup ? kHalfPanelBytes / 2u : kG * kTileS;
+    static constexpr uint32_t kProbStride = kG * kTileS;
+    static constexpr uint32_t kPvStride = kWideGroup ? kHalfPanelBytes / 2u : kG * kD;
+    static constexpr uint32_t kVStride = kTileS * kD;
+    static_assert(!kWideGroup || (kMaxLocalH * kTileS * 4u <= kHalfPanelBytes &&
+                                  kMaxLocalH * kD * 4u <= kHalfPanelBytes &&
+                                  2u * kProbStride * 2u <= kScoreBytes));
+    // Rounding up the base can consume at most 511 bytes of stride padding.
+    // Even the last core ends before the unshifted Split-S output region.
+    static_assert(ws_raw_bytes + 511u <= kWsCoreBytes);
+
+    // UB bank 0 holds scores, probabilities, packed validity, control and one gather buffer.
     static constexpr uint32_t ub_scores = 0u;
     static constexpr uint32_t ub_p_f32 = align_up(ub_scores + kMaxLocalH * kTileS * 4u, 256u);
     static constexpr uint32_t ub_p_bf16 = align_up(ub_p_f32 + kMaxLocalH * kTileS * 4u, 256u);
     static constexpr uint32_t ub_o_bf16 = align_up(ub_p_bf16 + kMaxLocalH * kTileS * 2u, 256u);
     static constexpr uint32_t ub_gate_bf16 = align_up(ub_o_bf16 + kMaxLocalH * kD * 2u, 256u);
-    static constexpr uint32_t ub_slots = align_up(ub_gate_bf16 + kMaxLocalH * kD * 2u, 256u);
-    static constexpr uint32_t ub_slots_f =
-        align_up(ub_slots + align_up(kTileS * 4u, 256u), 256u);
-    static constexpr uint32_t ub_mask =
-        align_up(ub_slots_f + align_up(kTileS * 4u, 256u), 256u);
-    static constexpr uint32_t ub_stat = ub_mask + 256u;
+    static constexpr uint32_t ub_mask = align_up(ub_gate_bf16 + kMaxLocalH * kD * 2u, 256u);
+    static constexpr uint32_t ub_stat = align_up(ub_mask + kBatch * kTileS / 8u, 256u);
     static constexpr uint32_t ub_ones = ub_stat + 256u;
-    static constexpr uint32_t ub_ctrl_zero = ub_ones + 256u;
-    static constexpr uint32_t ub_ctrl_one = ub_ctrl_zero + 256u;
-    static constexpr uint32_t ub_gather_0 = align_up(ub_ctrl_one + 256u, 512u);
+    static constexpr uint32_t ub_ctrl = ub_ones + 256u;
+    static constexpr uint32_t ub_gather_0 = align_up(ub_ctrl + 256u, 512u);
     static constexpr uint32_t ub_bank0_end = ub_gather_0 + kGatherBytes;
 
     // Bank 1 (BG0): o_acc [kMaxLocalH, kD] FP32, ml_out, gate_f32, gather_1 (disjoint bank from gather_0!)
@@ -539,17 +556,18 @@ template <uint32_t GroupHeads, uint32_t Dim> struct SparseAttnPlan {
     static constexpr uint32_t ub_gather_1 = align_up(ub_gate_f32 + kMaxLocalH * kD * 4u, 512u);
     static constexpr uint32_t ub_bank1_end = ub_gather_1 + kGatherBytes;
 
-    // Bank 2 (BG1): o_tile [kMaxLocalH, kD] FP32, gate_tmp (BG1), zero_kv
+    // Bank 2 holds PV, the gate and a batch of slot indices with conversion scratch.
     static constexpr uint32_t ub_o_tile = 2u * kUbBankBytes + 256u;
     static constexpr uint32_t ub_gate_tmp = align_up(ub_o_tile + kMaxLocalH * kD * 4u, 512u) + 256u;
-    static constexpr uint32_t ub_zero_kv = align_up(ub_gate_tmp + kMaxLocalH * kD * 4u, 512u);
-    static constexpr uint32_t ub_bank2_end = ub_zero_kv + kGatherBytes;
+    static constexpr uint32_t ub_slots = align_up(ub_gate_tmp + kMaxLocalH * kD * 4u, 512u);
+    static constexpr uint32_t ub_slots_f = ub_slots + kSlotBytes;
+    static constexpr uint32_t ub_bank2_end = ub_slots_f + kSlotBytes;
 
     static constexpr bool fits() {
         return l1_end <= kL1UsableBytes && l0a_end <= kL0ABytes && l0b_end <= kL0BBytes &&
                l0c_end <= kL0CBytes && ub_bank0_end <= kUbBankBytes &&
                ub_bank1_end <= 2u * kUbBankBytes && ub_bank2_end <= kUbBytes &&
-               (kTileS % kGatherRows) == 0u && kWsCoreBytes == sparse_ws_core_bytes(GroupHeads, Dim);
+               kWsCoreBytes == sparse_ws_core_bytes(kG, kD);
     }
 };
 
