@@ -235,6 +235,9 @@ def run(args):
         (273, 2, 256, 512, 256, 256, 64),
         (11, 1, 2304, 1024, None, None, None),
         (79, 3, 1536, 768, None, None, None),
+        # One full wave and five remaining tiles on 20 cores. Exercise
+        # split and unsplit workspaces with an odd K depth and row tail.
+        (113, 1, 6400, 1280, 256, 128, 256),
     ]
     records = [workspace_reuse(torch)]
     stream = torch.npu.Stream()
@@ -261,6 +264,9 @@ def run(args):
                 assert allocated.workspace is None
             else:
                 capacity = workspace_elements(workers, bn, bk)
+            check_tail = bm == 128 and bn == 256
+            if check_tail:
+                capacity *= 2
             out_storage = torch.full((m * b * n + 32,), -77, device="npu", dtype=dtype)
             workspace_storage = torch.full(
                 (capacity + 32,),
@@ -282,6 +288,16 @@ def run(args):
                 block_k=bk,
             )
             prepare_seconds = time.monotonic() - started
+            if check_tail:
+                compact = W8A16().bind(
+                    x,
+                    p,
+                    s,
+                    workspace=workspace[: capacity // 2],
+                    block_m=bm,
+                    block_n=bn,
+                    block_k=bk,
+                )
             assert call.output.data_ptr() == out.data_ptr()
             assert call.workspace.data_ptr() == workspace.data_ptr()
             pointers = [t.data_ptr() for t in (x, p, s, out, workspace)]
@@ -292,6 +308,14 @@ def run(args):
 
             def check():
                 expected = reference(xc, wc, sc)
+                if check_tail:
+                    with torch.npu.stream(stream):
+                        compact()
+                    stream.synchronize()
+                    assert torch.equal(
+                        out.cpu().view(torch.int16),
+                        compact.output.cpu().view(torch.int16),
+                    )
                 torch.testing.assert_close(
                     out.cpu().float(), expected.float(), rtol=0.008, atol=0.002
                 )
