@@ -37,9 +37,15 @@ class DecodePipeline {
     }
     __aicore__ inline void store_chunk(int block, int count, int core, int lane) {
         const int generation = block / kSlots, inner = block % kSlots;
-        const int slot = kDeepBridge ? (generation & (bridge_slots_ - 1)) : generation % kSlots;
+        const int slot = (kDeepBridge || kPairBridge)
+                             ? (generation & (bridge_slots_ - 1)) : generation % kSlots;
         const int output_slot = block % kSlots;
-        if constexpr (kDeepBridge) {
+        if (kPairBridge && bridge_slots_ == kDecodeSlots) {
+            if (!inner && generation >= kDecodeSlots &&
+                (generation == kDecodeSlots || (generation & 1)))
+                CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE3>(
+                    kSlots + pair_flag(generation - kDecodeSlots));
+        } else if constexpr (kDeepBridge) {
             if (!inner && generation >= bridge_slots_)
                 CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE3>(slot + bridge_slots_);
         } else if (!inner && generation >= kSlots) {
@@ -53,7 +59,10 @@ class DecodePipeline {
             ub_ptr<Element>(kMemory.decoded_offset + output_slot * kMemory.chunk_elements * 2),
             uint32_t(kMemory.chunk_elements * 2));
         if (inner + 1 == kSlots) {
-            if constexpr (kDeepBridge) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(slot);
+            if (kPairBridge && bridge_slots_ == kDecodeSlots) {
+                if (!(generation & 1) || generation + 1 == count)
+                    CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(pair_flag(generation));
+            } else if constexpr (kDeepBridge) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(slot);
             else if (slot == 0) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(kPanel0Ready);
             else CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(kPanel1Ready);
         }

@@ -27,30 +27,43 @@ class CubePipeline {
     }
     __aicore__ inline void load_panel(const Tile &tile, int generation, int count, int core) {
         const int slot = generation % kSlots, panel = generation % kPanels;
-        if (!keep_activation_ || generation < kPanels) {
+        if (!keep_activation_ || generation < (kPairBridge ? 1 : kPanels)) {
             if (!keep_activation_ && generation >= kSlots)
                 wait_flag(PIPE_MTE1, PIPE_MTE2, ::event_t(slot));
             auto a_dst = activation_l1(slot, panel);
+            // Resident panels are consecutive in L1. Import the entire
+            // activation once, retaining the same panel-relative offsets.
+            const int depth = kPairBridge && keep_activation_ ? kLogicalK : kPanelK;
             if (tile.valid != tile.matrix_rows &&
                 (keep_activation_ || initialized_valid_[slot] != tile.valid)) {
                 // Only tail rows read by MMAD need a defined zero value. ND2NZ's
                 // valid row copy leaves them unchanged; initialize the compact span.
                 asc_fill_value_config fill{};
                 fill.repeat = 1;
-                fill.blk_num = tile.matrix_rows * kPanelK * 2 / 32;
+                fill.blk_num = tile.matrix_rows * depth * 2 / 32;
                 asc_fill_l1(reinterpret_cast<__cbuf__ uint32_t *>(a_dst), uint32_t(0), fill);
                 pipe_barrier(PIPE_MTE2);
             }
             if (!keep_activation_) initialized_valid_[slot] = tile.valid;
             asc_copy_gm2l1_nd2nz(a_dst,
                 input_ + (tile.row * kBatches + tile.batch) * kLogicalK + panel * kPanelK,
-                1, uint16_t(tile.valid), uint16_t(kPanelK), 0, uint16_t(kBatches * kLogicalK),
+                1, uint16_t(tile.valid), uint16_t(depth), 0, uint16_t(kBatches * kLogicalK),
                 uint16_t(tile.matrix_rows), 1, 0);
             set_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot));
         }
         if (generation >= kSlots)
             wait_flag(PIPE_MTE1, PIPE_MTE2, ::event_t(slot + kWeightPanelEventBase));
-        if constexpr (kDeepBridge) {
+        if (kPairBridge && bridge_slots_ == kDecodeSlots) {
+            if (generation == 0 || (generation & 1))
+                CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(pair_flag(generation));
+            const int page = generation & (kDecodeSlots - 1);
+            const int64_t source = (int64_t(core) * kDecodeSlots + page) * kPanelK * kColumns;
+            asc_copy_gm2l1(weight_l1(slot), workspace_ + source, uint32_t(kMemory.b1_bytes));
+            set_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot + kWeightPanelEventBase));
+            const int first = generation > 0 ? generation - 1 : 0;
+            if (!(generation & 1) && first + kDecodeSlots < count)
+                CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE2>(kSlots + pair_flag(generation));
+        } else if constexpr (kDeepBridge) {
             const int bridge = generation & (bridge_slots_ - 1);
             CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE2>(bridge);
             const int64_t source = (int64_t(core) * bridge_slots_ + bridge) * kPanelK * kColumns;
@@ -82,7 +95,7 @@ class CubePipeline {
             native_device::pipe_fence<PIPE_S, PIPE_MTE1, kStateEvent>();
             previous_rows_ = rows;
         }
-        if (!keep_activation_ || generation < kPanels)
+        if (!keep_activation_ || generation < (kPairBridge ? 1 : kPanels))
             wait_flag(PIPE_MTE2, PIPE_MTE1, ::event_t(slot));
         auto a_src = activation_l1(slot, panel);
         constexpr int chunks = kPanelK / kMemory.dot_k;
