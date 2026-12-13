@@ -15,6 +15,7 @@ struct Arguments {
     int64_t rows;
     int k, n, batches, bm, bn, bk, workers;
     bool bf16, output_bf16;
+    int64_t workspace_elements;
 };
 
 inline int64_t jobs(int64_t rows, int64_t n, int64_t batches, int64_t bm, int64_t bn) {

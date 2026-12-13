@@ -157,7 +157,7 @@ void launch_gemm(const at::Tensor &x, const at::Tensor &w, const at::Tensor &s,
     w8a16::Arguments a{uintptr_t(ptr(x)), uintptr_t(ptr(w)) + weight_alias, uintptr_t(ptr(s)),
                        uintptr_t(ptr(out)) + output_alias, uintptr_t(scratch.data()), m,
                        int(k), int(n), int(batches), int(bm), int(bn), int(bk), int(workers), bf16,
-                       out.scalar_type() == at::kBFloat16};
+                       out.scalar_type() == at::kBFloat16, workspace ? workspace->numel() : count};
     w8a16_dense_launch(acl_stream, a);
 }
 

@@ -9,6 +9,7 @@ class DecodePipeline {
     __gm__ int8_t *weight_;
     __gm__ half *scales_;
     __gm__ Element *workspace_;
+    int bridge_slots_;
     __aicore__ inline void load_panel(const Tile &tile, int generation, int lane) {
         const int slot = generation % kSlots, start = generation % kPanels * kPanelK;
         const int column = tile.batch * kLogicalN + tile.column + lane * kColumns / kVectorActors;
@@ -36,25 +37,32 @@ class DecodePipeline {
     }
     __aicore__ inline void store_chunk(int block, int count, int core, int lane) {
         const int generation = block / kSlots, inner = block % kSlots;
-        const int slot = generation % kSlots, output_slot = block % kSlots;
-        if (!inner && generation >= kSlots) {
+        const int slot = kDeepBridge ? (generation & (bridge_slots_ - 1)) : generation % kSlots;
+        const int output_slot = block % kSlots;
+        if constexpr (kDeepBridge) {
+            if (!inner && generation >= bridge_slots_)
+                CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE3>(slot + bridge_slots_);
+        } else if (!inner && generation >= kSlots) {
             if (slot == 0) CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE3>(kPanel0Free);
             else CrossCoreWaitFlag<kGroupFlagMode, PIPE_MTE3>(kPanel1Free);
         }
         wait_flag(PIPE_V, PIPE_MTE3, ::event_t(output_slot));
-        const int64_t destination = (int64_t(core) * kSlots + slot) * kPanelK * kColumns +
-                                     lane * kMemory.local_elements + inner * kMemory.chunk_elements;
+        const int64_t destination = (int64_t(core) * bridge_slots_ + slot) * kPanelK * kColumns +
+                                    lane * kMemory.local_elements + inner * kMemory.chunk_elements;
         asc_copy_ub2gm(workspace_ + destination,
             ub_ptr<Element>(kMemory.decoded_offset + output_slot * kMemory.chunk_elements * 2),
             uint32_t(kMemory.chunk_elements * 2));
         if (inner + 1 == kSlots) {
-            if (slot == 0) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(kPanel0Ready);
+            if constexpr (kDeepBridge) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(slot);
+            else if (slot == 0) CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(kPanel0Ready);
             else CrossCoreSetFlag<kGroupFlagMode, PIPE_MTE3>(kPanel1Ready);
         }
         if (block + kSlots < count * kSlots) set_flag(PIPE_MTE3, PIPE_V, ::event_t(output_slot));
     }
   public:
-    __aicore__ inline void run(GM_ADDR weight, GM_ADDR scales, GM_ADDR workspace, int64_t rows) {
+    __aicore__ inline void run(GM_ADDR weight, GM_ADDR scales, GM_ADDR workspace,
+                               int64_t rows, int slots) {
+        bridge_slots_ = slots;
         weight_ = reinterpret_cast<__gm__ int8_t *>(weight);
         scales_ = reinterpret_cast<__gm__ half *>(scales);
         workspace_ = reinterpret_cast<__gm__ Element *>(workspace);
@@ -63,11 +71,31 @@ class DecodePipeline {
         const int count = int((jobs - core + kWorkers - 1) / kWorkers) * kPanels;
         asc_set_mask_norm();
         asc_set_vector_mask(UINT64_MAX, UINT64_MAX);
+        // Keep unrolled code small: at most eight panel loads and sixteen
+        // vector chunks. One wave has a single, constant N tile per worker.
+        if constexpr (kDeepBridge) {
+            if (slots == kDecodeSlots) {
+                const Tile tile = coordinates(core, rows);
+                load_panel(tile, 0, lane);
+#pragma unroll
+                for (int panel = 0; panel < kPanels; ++panel) {
+                    if (panel + 1 < kPanels) load_panel(tile, panel + 1, lane);
+                    const int block = panel * kSlots;
+                    decode_chunk(block, kPanels);
+                    if (panel < kDecodeSlots) store_chunk(block, kPanels, core, lane);
+                    decode_chunk(block + 1, kPanels);
+                    if (panel >= kDecodeSlots) store_chunk(block, kPanels, core, lane);
+                    store_chunk(block + 1, kPanels, core, lane);
+                }
+                native_device::pipe_fence<PIPE_MTE3, PIPE_S, kDrainEvent>();
+                return;
+            }
+        }
         for (int step = 0; step < count * kSlots + kSlots; ++step) {
             const int generation = step / kSlots;
             if (step % kSlots == 0 && generation < count)
                 load_panel(coordinates(core + int64_t(generation / kPanels) * kWorkers, rows), generation, lane);
-            const bool gm_reuse_wait = step >= (kSlots + 1) * kSlots &&
+            const bool gm_reuse_wait = step >= (bridge_slots_ + 1) * kSlots &&
                                        (step - kSlots) % kSlots == 0;
             if (step >= kSlots && !gm_reuse_wait) store_chunk(step - kSlots, count, core, lane);
             if (step >= 1 && step - 1 < count * kSlots) decode_chunk(step - 1, count);

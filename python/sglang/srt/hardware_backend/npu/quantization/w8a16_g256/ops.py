@@ -323,7 +323,9 @@ class W8A16DenseOp:
         workers = self._get_workers(x.device)
         jobs = ((rows + bm - 1) // bm) * (n // bn)
         active = min(workers, jobs)
-        ws = _get_shared_workspace(x.device, flat.dtype, active * 2 * bn * bk)
+        # Expose up to 10 MiB of the existing stream allocation. The kernel
+        # also accepts the original compact two-slot scratch from other callers.
+        ws = _get_shared_workspace(x.device, flat.dtype, active * 4 * bn * bk)
         native.w8a16(flat, weight, scales, out_view, ws, bm, bn, bk)
         return result
 
