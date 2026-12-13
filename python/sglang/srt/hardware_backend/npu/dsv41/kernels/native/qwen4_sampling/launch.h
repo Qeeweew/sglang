@@ -2,6 +2,9 @@
 #include <cstdint>
 
 extern "C" {
+void qwen4_renorm_topk_launch(void *stream, uint32_t workers, uint8_t *weights, uint8_t *out,
+                               int64_t rows);
+
 void qwen4_top_p_renorm_probs_launch(void *stream, uint32_t vector_cores, uint8_t *probs,
                                      uint8_t *top_p, uint8_t *out, int64_t M, int64_t V);
 

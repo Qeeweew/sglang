@@ -1,3 +1,4 @@
+from threading import local
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -14,6 +15,41 @@ from sglang.srt.layers.moe.topk import (
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
+
+
+_renorm = local()
+
+
+def _renormalize_softmax(weights: torch.Tensor, topk_config: "TopKConfig") -> torch.Tensor:
+    # An FP32 block holds exactly eight weights. Preserve the general path
+    # for other layouts and for a caller that captures without warmup.
+    if (
+        getattr(topk_config, "npu_qwen4_renorm", False)
+        and weights.device.type == "npu"
+        and weights.dtype == torch.bfloat16
+        and weights.ndim == 2
+        and weights.shape[1] == 8
+        and weights.numel()
+        and weights.is_contiguous()
+        and not (torch.is_grad_enabled() and weights.requires_grad)
+    ):
+        if getattr(_renorm, "device", None) == weights.device:
+            return _renorm.op(weights)
+        if not torch.npu.is_current_stream_capturing():
+            from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
+                load_library,
+            )
+
+            op = getattr(load_library(), "qwen4_renorm_topk", None)
+            if op is not None:
+                result = op(weights)
+                _renorm.device = weights.device
+                _renorm.op = op
+                return result
+
+    from sglang.srt.hardware_backend.npu.native_ops import norm as npu_norm_ops
+
+    return npu_norm_ops.l1_norm(weights).to(torch.float32)
 
 
 def _gating_top_k(**kwargs):

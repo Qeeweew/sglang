@@ -283,6 +283,8 @@ class TopKConfig:
     allow_routed_experts_capture: bool = True
     # Lazy materialization still needs the producer's solver and capture slot.
     layer_id: Optional[int] = None
+    # Set only by the Qwen4 text layer on the opt-in TP1 910B path.
+    npu_qwen4_renorm: bool = field(default=False, init=False, repr=False, compare=False)
     _correction_bias_dtype_cache: Optional[torch.Tensor] = field(
         default=None, init=False, repr=False, compare=False
     )

@@ -45,3 +45,17 @@ extern "C" void qwen4_sample_from_probs_launch(void *stream, uint32_t vector_cor
     sample_from_probs_entry(vector_cores)
         .launch_persistent(stream, uint64_t(bs), probs, uniform, out_tok, bs, V);
 }
+
+extern "C" void qwen4_renorm_topk_launch(void *stream, uint32_t workers, uint8_t *weights,
+                                         uint8_t *out, int64_t rows) {
+    constexpr int tile_rows = 256;
+    static thread_local native_jit::ActualEntries<1> entries;
+    auto &kernel = entries.get({workers}, [&] {
+        return std::make_unique<native_jit::Kernel>(
+            "qwen4_renorm_topk", "qwen4_sampling/renorm_topk.asc",
+            std::vector<std::string>{"--cce-auto-sync=off",
+                                     "-DQWEN4_RENORM_ROWS=" + std::to_string(tile_rows)},
+            workers);
+    });
+    kernel.launch_persistent(stream, (rows + tile_rows - 1) / tile_rows, weights, out, rows);
+}
