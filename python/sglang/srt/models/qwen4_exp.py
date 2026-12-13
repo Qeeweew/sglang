@@ -2020,6 +2020,10 @@ class Qwen4ExpLayerExtensionMixin:
             linear_attention=linear_attention,
         )
 
+        if _is_npu and isinstance(self.mlp, Qwen2MoeSparseMoeBlock) and self.mlp.tp_size == 1:
+            from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+
+            self.mlp.topk.topk_config.npu_qwen4_renorm = enabled()
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
 
     @contextmanager

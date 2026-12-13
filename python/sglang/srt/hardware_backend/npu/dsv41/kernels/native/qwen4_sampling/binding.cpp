@@ -4,6 +4,20 @@
 namespace native_host {
 namespace {
 
+at::Tensor qwen4_renorm_topk(const at::Tensor &weights) {
+    TORCH_CHECK_VALUE(weights.dim() == 2 && weights.size(1) == 8,
+                      "expected one FP32 block per TopK row");
+    check(weights, at::kBFloat16, weights.device());
+    c10_npu::NPUGuard guard(weights.device());
+    auto out = at::empty(weights.sizes(), weights.options().dtype(at::kFloat));
+    if (!weights.numel()) return out;
+    auto stream = c10_npu::getCurrentNPUStream(weights.get_device());
+    track(weights, stream);
+    qwen4_renorm_topk_launch(stream.stream(), u32(core_count(weights.get_device())),
+                             ptr(weights), ptr(out), weights.size(0));
+    return out;
+}
+
 void qwen4_top_p_renorm_probs(const at::Tensor &probs, const at::Tensor &top_p,
                               const at::Tensor &out) {
     check(probs, at::kFloat, probs.device());
@@ -53,6 +67,7 @@ void qwen4_sample_from_probs(const at::Tensor &probs, const at::Tensor &uniform,
 } // namespace
 
 TORCH_LIBRARY_FRAGMENT(dsv41, m) {
+    m.def("qwen4_renorm_topk(Tensor weights) -> Tensor", &qwen4_renorm_topk);
     m.def("qwen4_top_p_renorm_probs(Tensor probs, Tensor top_p, Tensor(a!) out) -> ()",
           &qwen4_top_p_renorm_probs);
     m.def("qwen4_sample_from_probs(Tensor probs, Tensor uniform, Tensor(a!) out_tok) -> ()",
