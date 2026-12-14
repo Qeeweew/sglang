@@ -1,7 +1,7 @@
 """Clean Ascend NPU GDN attention backend backed by bare Ascend C kernels.
 
 Implements ``AscendGDNKernel(LinearAttnKernelBase)`` with unified decode, MTP
-target_verify, and 3-stage Option-2 chunk prefill (fused gating + in-place pool
+target_verify, and chunked prefill (fused gating + in-place pool
 updates; zero ``sgl_kernel_npu`` legacy glue).
 """
 
@@ -172,6 +172,7 @@ class AscendGDNKernel(LinearAttnKernelBase):
         dt_bias: Optional[torch.Tensor] = None,
         has_initial_states: Optional[torch.Tensor] = None,
         track_chunk_states: bool = False,
+        chunk_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         del kwargs
@@ -179,15 +180,16 @@ class AscendGDNKernel(LinearAttnKernelBase):
         bb = b if (A_log is not None and b is not None) else beta
         assert ga is not None and bb is not None
         qsl_i32 = query_start_loc.to(torch.int32)
-        cidx = gdn_prepare_chunk_indices(qsl_i32, 64)
+        if chunk_indices is None:
+            chunk_indices = gdn_prepare_chunk_indices(qsl_i32)
         hv, dk, dv = v.shape[-2], k.shape[-1], v.shape[-1]
         chunk_state = (
             torch.empty(
-                (cidx.shape[0], hv, dv, dk),
+                (chunk_indices.shape[0], hv, dv, dk),
                 dtype=torch.bfloat16,
                 device=q.device,
             )
-            if track_chunk_states and cidx.shape[0] > 0
+            if track_chunk_states and chunk_indices.shape[0] > 0
             else None
         )
         # In-place pool update via state_indices (zero gather/scatter, zero CPU sync!).
@@ -205,7 +207,7 @@ class AscendGDNKernel(LinearAttnKernelBase):
             final_state=ssm_states,
             state_indices=cache_indices,
             chunk_state=chunk_state,
-            chunk_indices=cidx,
+            chunk_indices=chunk_indices,
             use_qk_l2norm=True,
         )
         return out, None, h
@@ -250,6 +252,28 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         super().init_forward_metadata(forward_batch)
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = False
+        if forward_batch.logical_forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            self.forward_metadata.gdn_chunk_indices = self._prefill_chunk_indices(
+                forward_batch
+            )
+
+    def _prefill_chunk_indices(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        # Match the base backend's host-length guard. A TBO slice may still
+        # carry its parent's lengths, and token buffers may contain padding.
+        lengths = forward_batch.extend_seq_lens_cpu
+        if (
+            lengths is None
+            or len(lengths) != forward_batch.batch_size
+            or forward_batch.tbo_parent_token_range is not None
+        ):
+            return gdn_prepare_chunk_indices(self.forward_metadata.query_start_loc)
+
+        pairs = [
+            (seq, chunk)
+            for seq, length in enumerate(lengths)
+            for chunk in range((length + 63) // 64)
+        ]
+        return self._track_indices_to_device(pairs, torch.int32).view(-1, 2)
 
     @staticmethod
     def _get_conv_weights_t(layer: RadixLinearAttention) -> torch.Tensor:
@@ -556,9 +580,9 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         query, key, value = torch.split(
             mixed_qkv, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
         )
-        query = query.view(actual_seq_len, layer.num_q_heads, layer.head_q_dim).contiguous()
-        key = key.view(actual_seq_len, layer.num_k_heads, layer.head_k_dim).contiguous()
-        value = value.view(actual_seq_len, layer.num_v_heads, layer.head_v_dim).contiguous()
+        query = query.view(actual_seq_len, layer.num_q_heads, layer.head_q_dim)
+        key = key.view(actual_seq_len, layer.num_k_heads, layer.head_k_dim)
+        value = value.view(actual_seq_len, layer.num_v_heads, layer.head_v_dim)
 
         core_attn_out, _, h = self.kernel.extend(
             q=query,
@@ -575,6 +599,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             query_start_loc=query_start_loc,
             has_initial_states=has_initial_states,
             track_chunk_states=bool(forward_metadata.has_mamba_track_mask),
+            chunk_indices=forward_metadata.gdn_chunk_indices,
         )
         if h is not None:
             self._track_mamba_state_extend(

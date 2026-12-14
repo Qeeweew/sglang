@@ -77,15 +77,15 @@ native_jit::Kernel &recurrent_entry(uint32_t hk, uint32_t hv, uint32_t dk, uint3
     });
 }
 
-native_jit::Kernel &chunk_intra_entry(uint32_t hk, uint32_t hv, uint32_t fused_gate,
-                                      uint32_t dt_bf16, uint32_t ab_bf16, uint32_t do_l2norm,
-                                      uint32_t cube_cores) {
+native_jit::Kernel &prepare_entry(uint32_t hk, uint32_t hv, uint32_t fused_gate, uint32_t dt_bf16,
+                                  uint32_t ab_bf16, uint32_t do_l2norm, uint32_t packed_ba,
+                                  uint32_t cube_cores) {
     static thread_local native_jit::ActualEntries<4> entries;
     const uint32_t pack = (fused_gate & 1u) | ((dt_bf16 & 1u) << 1) | ((ab_bf16 & 1u) << 2) |
-                          ((do_l2norm & 1u) << 3);
+                          ((do_l2norm & 1u) << 3) | (packed_ba << 4);
     const native_jit::ActualEntries<4>::Key key{hk, hv, pack, cube_cores};
     return entries.get(key, [&] {
-        std::string tag = "qwen4_gdn_cintra_" + std::to_string(hk) + "_" + std::to_string(hv) +
+        std::string tag = "qwen4_gdn_prepare_" + std::to_string(hk) + "_" + std::to_string(hv) +
                           "_" + std::to_string(pack) + "_" + std::to_string(cube_cores);
         std::vector<std::string> flags{"--cce-auto-sync=off",
                                        "-DQWEN4_GDN_HK=" + std::to_string(hk),
@@ -94,45 +94,28 @@ native_jit::Kernel &chunk_intra_entry(uint32_t hk, uint32_t hv, uint32_t fused_g
                                        "-DQWEN4_GDN_DT_BF16=" + std::to_string(dt_bf16),
                                        "-DQWEN4_GDN_AB_BF16=" + std::to_string(ab_bf16),
                                        "-DQWEN4_GDN_DO_L2NORM=" + std::to_string(do_l2norm),
+                                       "-DQWEN4_GDN_PACKED_BA=" + std::to_string(packed_ba),
                                        "-DQWEN4_GDN_WORKERS=" + std::to_string(cube_cores)};
-        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_gdn/chunk_intra.asc",
+        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_gdn/chunk_prepare.asc",
                                                     std::move(flags), cube_cores);
     });
 }
 
-native_jit::Kernel &chunk_h_entry(uint32_t hv, uint32_t state_bf16, uint32_t has_init,
-                                  uint32_t use_state_idx, uint32_t cube_cores) {
+native_jit::Kernel &scan_out_entry(uint32_t hv, uint32_t state_bf16, uint32_t has_init,
+                                   uint32_t use_state_idx, uint32_t cube_cores) {
     static thread_local native_jit::ActualEntries<3> entries;
-    const uint32_t pack =
-        (state_bf16 & 1u) | ((has_init & 1u) << 1) | ((use_state_idx & 1u) << 2);
+    const uint32_t pack = (state_bf16 & 1u) | ((has_init & 1u) << 1) | ((use_state_idx & 1u) << 2);
     const native_jit::ActualEntries<3>::Key key{hv, pack, cube_cores};
     return entries.get(key, [&] {
-        std::string tag = "qwen4_gdn_ch_" + std::to_string(hv) + "_" + std::to_string(pack) + "_" +
-                          std::to_string(cube_cores);
+        std::string tag = "qwen4_gdn_scan_out_" + std::to_string(hv) + "_" + std::to_string(pack) +
+                          "_" + std::to_string(cube_cores);
         std::vector<std::string> flags{"--cce-auto-sync=off",
                                        "-DQWEN4_GDN_HV=" + std::to_string(hv),
                                        "-DQWEN4_GDN_STATE_BF16=" + std::to_string(state_bf16),
                                        "-DQWEN4_GDN_HAS_INIT=" + std::to_string(has_init),
                                        "-DQWEN4_GDN_USE_STATE_IDX=" + std::to_string(use_state_idx),
                                        "-DQWEN4_GDN_WORKERS=" + std::to_string(cube_cores)};
-        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_gdn/chunk_h.asc",
-                                                    std::move(flags), cube_cores);
-    });
-}
-
-native_jit::Kernel &chunk_o_entry(uint32_t hk, uint32_t hv, uint32_t do_l2norm,
-                                  uint32_t cube_cores) {
-    static thread_local native_jit::ActualEntries<4> entries;
-    const native_jit::ActualEntries<4>::Key key{hk, hv, do_l2norm, cube_cores};
-    return entries.get(key, [&] {
-        std::string tag = "qwen4_gdn_co_" + std::to_string(hk) + "_" + std::to_string(hv) + "_" +
-                          std::to_string(do_l2norm) + "_" + std::to_string(cube_cores);
-        std::vector<std::string> flags{"--cce-auto-sync=off",
-                                       "-DQWEN4_GDN_HK=" + std::to_string(hk),
-                                       "-DQWEN4_GDN_HV=" + std::to_string(hv),
-                                       "-DQWEN4_GDN_DO_L2NORM=" + std::to_string(do_l2norm),
-                                       "-DQWEN4_GDN_WORKERS=" + std::to_string(cube_cores)};
-        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_gdn/chunk_o.asc",
+        return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_gdn/chunk_scan_out.asc",
                                                     std::move(flags), cube_cores);
     });
 }
@@ -248,29 +231,24 @@ extern "C" void qwen4_gdn_recurrent_launch(void *stream, uint32_t blocks, uint8_
 extern "C" void qwen4_gdn_chunk_prefill_launch(
     void *stream, uint32_t cube_cores, uint8_t *q, uint8_t *k, uint8_t *v, uint8_t *g_or_a,
     uint8_t *beta_or_b, uint8_t *a_log, uint8_t *dt_bias, uint8_t *init_s, uint8_t *final_s,
-    uint8_t *state_idx, uint8_t *h_buf, uint8_t *cu_seqlens, uint8_t *chunk_indices,
-    uint8_t *chunk_offsets, uint8_t *out, uint8_t *w_buf, uint8_t *u_buf, uint8_t *ke_buf,
-    uint8_t *vnew_buf, uint8_t *gcum_buf, uint8_t *glast_buf, uint8_t *ws_core, int64_t bs,
-    int64_t total_chunks, int64_t slot_stride_elems, int64_t a_row_stride, int64_t b_row_stride,
-    float scale, uint32_t hk, uint32_t hv, uint32_t fused_gate, uint32_t dt_bf16, uint32_t ab_bf16,
+    uint8_t *state_idx, uint8_t *snapshots, uint8_t *cu_seqlens, uint8_t *chunk_indices,
+    uint8_t *out, uint8_t *w, uint8_t *u, uint8_t *ke, uint8_t *qd, uint8_t *p, uint8_t *decay,
+    uint8_t *scratch, int64_t bs, int64_t chunks, int64_t slot_stride, int64_t q_stride,
+    int64_t k_stride, int64_t v_stride, int64_t a_stride, int64_t b_stride, float scale,
+    uint32_t hk, uint32_t hv, uint32_t fused_gate, uint32_t dt_bf16, uint32_t ab_bf16,
     uint32_t state_bf16, uint32_t has_init, uint32_t use_state_idx, uint32_t do_l2norm) {
-    const uint64_t chunk_pairs = (uint64_t(total_chunks) * uint64_t(hv) + 1u) / 2u;
-    const uint64_t seq_heads = uint64_t(bs) * uint64_t(hv);
-
-    // Stage 1: Intra-chunk WY prep (NT x HV parallel)
-    chunk_intra_entry(hk, hv, fused_gate, dt_bf16, ab_bf16, do_l2norm, cube_cores)
-        .launch_persistent(stream, chunk_pairs, k, v, g_or_a, beta_or_b, a_log, dt_bias, cu_seqlens,
-                           chunk_indices, w_buf, u_buf, ke_buf, gcum_buf, glast_buf, ws_core,
-                           total_chunks, a_row_stride, b_row_stride);
-    // Stage 2: Inter-chunk state recurrence (B x HV; reads g_last from gcum_buf[cid, 63] via MTE2)
-    chunk_h_entry(hv, state_bf16, has_init, use_state_idx, cube_cores)
-        .launch_persistent(stream, seq_heads, w_buf, u_buf, ke_buf, gcum_buf, init_s, final_s,
-                           state_idx, h_buf, vnew_buf, cu_seqlens, chunk_offsets, ws_core, bs,
-                           slot_stride_elems);
-    // Stage 3: Output accumulation (NT x HV parallel)
-    chunk_o_entry(hk, hv, do_l2norm, cube_cores)
-        .launch_persistent(stream, chunk_pairs, q, k, vnew_buf, h_buf, gcum_buf, cu_seqlens,
-                           chunk_indices, out, ws_core, total_chunks, scale);
+    const uint64_t tiles = uint64_t(chunks) * hv / qwen4_gdn::prepare_heads(hk, hv);
+    const uint64_t scans = uint64_t(bs) * hv / qwen4_gdn::scan_heads(hv, cube_cores);
+    const bool packed_ba = ab_bf16 && hv <= 64 && a_stride == 2 * hv && b_stride == a_stride &&
+                           g_or_a == beta_or_b + hv * sizeof(uint16_t);
+    auto &prepare =
+        prepare_entry(hk, hv, fused_gate, dt_bf16, ab_bf16, do_l2norm, packed_ba, cube_cores);
+    auto &scan = scan_out_entry(hv, state_bf16, has_init, use_state_idx, cube_cores);
+    prepare.launch_persistent(stream, tiles, q, k, v, g_or_a, beta_or_b, a_log, dt_bias, cu_seqlens,
+                              chunk_indices, w, u, ke, decay, qd, p, scratch, chunks, q_stride,
+                              k_stride, v_stride, a_stride, b_stride, scale);
+    scan.launch_persistent(stream, scans, w, u, ke, decay, qd, p, init_s, final_s, state_idx,
+                           cu_seqlens, snapshots, scratch, out, bs, slot_stride);
 }
 
 extern "C" void qwen4_gdn_move_inter_launch(

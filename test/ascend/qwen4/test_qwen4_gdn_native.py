@@ -4,7 +4,7 @@ Covers:
 - gdn_gated_rmsnorm (sigmoid & swish, norm_before_gate True/False)
 - gdn_causal_conv1d (decode, verify, varlen prefill with L-split, has_initial_state, zero-copy strided input)
 - gdn_recurrent (unified decode W=1 + MTP verify W=4, packed & unpacked QKV, FP32/BF16 states, pad_slot=-1)
-- gdn_chunk_prefill (Option-2 3-stage chunk_intra -> chunk_h -> chunk_o, fused gating & precomputed g/beta,
+- gdn_chunk_prefill (prepare + scan/output, fused gating & precomputed g/beta,
   in-place pool update & dense state, varlen multi-seq, chunk_state snapshots, FP64 reference)
 - gdn_move_intermediate_cache & gdn_conv_state_rollback (MTP commit/rollback)
 - AscendGDNKernel & AscendGDNAttnBackend contract checks
@@ -289,7 +289,7 @@ def test_gdn_recurrent_unified(bs, seq_w, packed, state_dtype):
     ([17, 130, 64, 7], True, True, True),
     ([256, 128], False, False, False),
 ])
-def test_gdn_chunk_prefill_option2(seq_lens, fused_gate, inplace_pool, track_h):
+def test_gdn_chunk_prefill(seq_lens, fused_gate, inplace_pool, track_h):
     from sglang.srt.hardware_backend.npu.qwen4 import (
         gdn_chunk_prefill,
         gdn_fused_gating,
@@ -367,6 +367,134 @@ def test_gdn_chunk_prefill_option2(seq_lens, fused_gate, inplace_pool, track_h):
             h_err = (h_got - h_ref.float()).abs().max().item()
             assert h_err < 0.05, f"seq {bi} chunk_state max_err={h_err}"
         chunk_cursor += nt
+
+
+@pytest.mark.parametrize(
+    "hk,hv,fused,normalize,padding",
+    [(1, 1, False, False, 0), (3, 9, True, True, 0), (4, 16, True, False, 3)],
+)
+def test_gdn_prefill_snapshots_without_initial_state(hk, hv, fused, normalize, padding):
+    """Check both sharing modes and a non-DMA-compatible row pitch against FP64."""
+    from sglang.srt.hardware_backend.npu.qwen4 import gdn_chunk_prefill
+
+    torch.manual_seed(119)
+    t = 65
+    x = torch.randn(t, (2 * hk + hv) * 128 + padding, device="npu", dtype=torch.bfloat16) * 0.1
+    q, k, v = (
+        part.view(t, -1, 128)
+        for part in x[:, : (2 * hk + hv) * 128].split([hk * 128, hk * 128, hv * 128], dim=1)
+    )
+    ab = torch.randn(t, 2 * hv + 3, device="npu", dtype=torch.float32) * 0.25
+    a, b = ab[:, :hv], ab[:, hv : 2 * hv]
+    kwargs = {}
+    if fused:
+        log_a = torch.randn(hv, device="npu", dtype=torch.float32) * 0.1
+        dt = torch.randn(hv, device="npu", dtype=torch.float32) * 0.1
+        kwargs.update(A_log=log_a, dt_bias=dt)
+        g = -log_a.cpu().double().exp() * F.softplus(a.cpu().double() + dt.cpu().double())
+        beta = b.cpu().double().sigmoid()
+    else:
+        a, b = -a.abs(), b.sigmoid()
+        g, beta = a, b
+
+    state = torch.empty(1, hv, 128, 128, device="npu", dtype=torch.bfloat16)
+    snapshots = torch.empty(2, hv, 128, 128, device="npu", dtype=torch.bfloat16)
+    y, _, _ = gdn_chunk_prefill(
+        q, k, v, a, b, torch.tensor([0, t], device="npu", dtype=torch.int32),
+        final_state=state, chunk_state=snapshots, use_qk_l2norm=normalize, **kwargs,
+    )
+    ref = _ref_delta_rule_fp64(
+        q, k, v, g, beta, torch.zeros(hv, 128, 128), 128**-0.5, normalize
+    )
+    for actual, expected in zip((y, state[0], snapshots), ref):
+        torch.testing.assert_close(actual.cpu().double(), expected, atol=0.05, rtol=0)
+    assert torch.count_nonzero(snapshots[0]).item() == 0
+
+
+@pytest.mark.parametrize("hv", [32, 48, 64])
+def test_gdn_paired_prefill_replay(hv):
+    """Compare the rolling handoffs with a full H table, including changed graph inputs."""
+    from itertools import accumulate
+
+    from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_chunk_prefill
+
+    torch.manual_seed(378)
+    device = torch.device("npu:0")
+    stream = torch.npu.Stream()
+
+    def random(*shape, dtype=torch.bfloat16):
+        return torch.randn(shape, dtype=dtype, device=device) * 0.25
+
+    def int_tensor(values):
+        return torch.tensor(values, dtype=torch.int32, device=device)
+
+    def metadata(lengths):
+        starts = int_tensor([0, *accumulate(lengths)])
+        chunks = int_tensor(
+            [(i, t // 64) for i, n in enumerate(lengths) for t in range(0, n, 64)]
+        )
+        return starts, chunks
+
+    with torch.npu.stream(stream):
+        # Both partitions have 257 tokens and five chunks. Empty requests
+        # move, and the number of full blocks per sequence changes on replay.
+        starts, chunks = metadata([129, 0, 128])
+        slots = int_tensor([3, 0, 1])
+        packed = random(257, 2 * hv, 128)
+        q, k, v = packed.split([hv // 2, hv // 2, hv], dim=1)
+        assert q.stride(0) == k.stride(0) == v.stride(0) == 2 * hv * 128
+        ba = random(257, 2 * hv)
+        log_a = random(hv, dtype=torch.float32)
+        dt = random(hv)
+        # Pitched slots include guard heads, also compared after the update.
+        initial = random(5, hv + 1, 128, 128, dtype=torch.float32)
+        pool = initial.clone()
+        state = pool[:, :hv]
+        snapshots = torch.empty(
+            (len(chunks), hv, 128, 128), dtype=torch.bfloat16, device=device
+        )
+
+        def run(track=None):
+            inputs = (q, k, v)
+            if track is not None:
+                inputs = tuple(x.contiguous() for x in inputs)
+            return gdn_chunk_prefill(
+                *inputs, ba[:, hv:], ba[:, :hv], starts,
+                A_log=log_a, dt_bias=dt, initial_state=state, final_state=state,
+                state_indices=slots, chunk_indices=chunks, chunk_state=track,
+            )[0]
+
+        def check(output):
+            got_state = pool.clone()
+            pool.copy_(initial)
+            ref = run(snapshots)
+            assert torch.equal(output.view(torch.int16), ref.view(torch.int16))
+            assert torch.equal(got_state.view(torch.int32), pool.view(torch.int32))
+            assert torch.equal(pool[:, hv], initial[:, hv])
+
+        check(run())
+        pool.copy_(initial)
+        stream.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            out = run()
+        for lengths, indices in [
+            ([0, 64, 193], [1, 2, 3]),
+            ([128, 1, 128], [2, -1, 0]),
+            ([257, 0, 0], [1, 0, 2]),
+        ]:
+            qs, pairs = metadata(lengths)
+            starts.copy_(qs)
+            chunks.copy_(pairs)
+            slots.copy_(int_tensor(indices))
+            ba.neg_()
+            q.neg_()
+            v.neg_()
+            initial.neg_()
+            pool.copy_(initial)
+            graph.replay()
+            check(out)
+        stream.synchronize()
 
 
 def test_gdn_move_inter_and_conv_rollback():
@@ -900,6 +1028,79 @@ def test_qwen35_fused_in_proj_npu(monkeypatch):
             assert not got_qkvz.is_contiguous() and not got_ba.is_contiguous()
         assert (got_qkvz.float() - ref_qkvz.float()).abs().max().item() < 0.05
         assert (got_ba.float() - ref_ba.float()).abs().max().item() < 0.05
+
+
+@pytest.mark.parametrize("lengths", [[], [0, 0], [0, 1, 63, 64, 0, 65, 128], [8192]])
+def test_gdn_chunk_indices(lengths):
+    from itertools import accumulate
+
+    from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_prepare_chunk_indices
+
+    starts = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32, device="npu")
+    for size in (32, 64):
+        indices = gdn_prepare_chunk_indices(starts, size)
+        expected = [
+            (seq, pos // size)
+            for seq, length in enumerate(lengths)
+            for pos in range(0, length, size)
+        ]
+        assert indices.device == starts.device and indices.is_contiguous()
+        assert indices.dtype == torch.int32
+        ref = torch.tensor(expected, dtype=torch.int32).view(-1, 2)
+        assert torch.equal(indices.cpu(), ref)
+
+
+def test_ascend_gdn_prefill_indices_per_forward(monkeypatch):
+    from types import SimpleNamespace
+
+    from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as backend
+    from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    be = object.__new__(backend.AscendGDNAttnBackend)
+    be.device = torch.device("npu:0")
+    starts = torch.tensor([0, 65, 65, 128], dtype=torch.int32, device=be.device)
+    slots = torch.arange(3, dtype=torch.int32, device=be.device)
+    batch = SimpleNamespace(
+        batch_size=3,
+        forward_mode=ForwardMode.EXTEND,
+        logical_forward_mode=ForwardMode.EXTEND,
+        extend_seq_lens_cpu=[65, 0, 63],
+        tbo_parent_token_range=None,
+    )
+    monkeypatch.setattr(
+        be,
+        "_forward_metadata",
+        lambda _: ForwardMetadata(query_start_loc=starts, mamba_cache_indices=slots),
+    )
+
+    # A valid CPU mirror must not consult device lengths. Even the same total
+    # token count can require a different table on the next forward.
+    with monkeypatch.context() as m:
+        m.setattr(
+            backend, "gdn_prepare_chunk_indices", lambda *_: pytest.fail("unexpected fallback")
+        )
+        be.init_forward_metadata(batch)
+        first = be.forward_metadata.gdn_chunk_indices
+        assert torch.equal(first.cpu(), torch.tensor([[0, 0], [0, 1], [2, 0]]))
+        batch.forward_mode = batch.logical_forward_mode = ForwardMode.MIXED
+        batch.extend_seq_lens_cpu[:] = [64, 64, 0]
+        starts.copy_(torch.tensor([0, 64, 128, 128], dtype=torch.int32))
+        be.init_forward_metadata(batch)
+        second = be.forward_metadata.gdn_chunk_indices
+        assert torch.equal(second.cpu(), torch.tensor([[0, 0], [1, 0]]))
+
+    # A child slice may retain its parent's lengths even with a matching batch size.
+    for lengths, parent in (([1, 1, 1], (0, 128)), (None, None), ([128], None)):
+        batch.extend_seq_lens_cpu = lengths
+        batch.tbo_parent_token_range = parent
+        be.init_forward_metadata(batch)
+        assert torch.equal(be.forward_metadata.gdn_chunk_indices, second)
+
+    for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY, ForwardMode.IDLE):
+        batch.forward_mode = batch.logical_forward_mode = mode
+        be.init_forward_metadata(batch)
+        assert be.forward_metadata.gdn_chunk_indices is None
 
 
 def test_ascend_gdn_backend_contract():

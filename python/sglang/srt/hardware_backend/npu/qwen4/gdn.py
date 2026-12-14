@@ -4,7 +4,7 @@ Unified operator surface (zero sgl_kernel_npu / Triton dependency):
 - gdn_gated_rmsnorm: fused RMSNorm + sigmoid/swish gate
 - gdn_causal_conv1d: decode/verify + varlen prefill (native strided mixed_qkvz read)
 - gdn_recurrent: unified decode (W=1) & MTP verify (W=draft_len), always fused gating + L2Norm
-- gdn_chunk_prefill: 3-stage 1C2V WY prefill (chunk_intra -> chunk_h -> chunk_o), fused gating + in-place pool
+- gdn_chunk_prefill: 1C2V WY prefill with fused gating and in-place state updates
 - gdn_move_intermediate_cache / gdn_conv_state_rollback: MTP state commit & rollback
 """
 
@@ -16,7 +16,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-_CHUNK_WS_CORE_BYTES = 208 * 1024  # odd_16k_stride(192 KiB) per AIC core
+_CHUNK_WS_CORE_BYTES = 304 * 1024  # ScanOutPlan, including the H/R handoff
 _CHUNK_WS_CACHE: dict[int, torch.Tensor] = {}
 
 
@@ -36,16 +36,14 @@ def _get_chunk_workspace(
     device: torch.device,
     total_chunks: int,
     hv: int,
-    need_h_buf: bool,
     cube_cores: int = 32,
 ) -> torch.Tensor:
     nt_hv = total_chunks * hv
     sz_core = cube_cores * _CHUNK_WS_CORE_BYTES
     sz_mat = _align_up(nt_hv * 64 * 128 * 2, 512)
-    sz_gcum = _align_up(nt_hv * 64 * 4, 512)
-    sz_glast = _align_up(nt_hv * 4, 512)
-    sz_h = _align_up(nt_hv * 128 * 128 * 2, 512) if need_h_buf else 0
-    needed = _align_up(sz_core, 512) + 4 * sz_mat + sz_gcum + sz_glast + sz_h
+    sz_decay = _align_up(nt_hv * 8 * 4, 512)  # last FP32 block of each head
+    sz_p = nt_hv * 64 * 64 * 2
+    needed = sz_core + 4 * sz_mat + sz_p + sz_decay
     dev_idx = device.index if device.index is not None else 0
     buf = _CHUNK_WS_CACHE.get(dev_idx)
     if buf is None or buf.device != device or buf.numel() < needed:
@@ -59,15 +57,15 @@ def gdn_prepare_chunk_indices(
     cu_seqlens: torch.Tensor, chunk_size: int = 64
 ) -> torch.Tensor:
     """Build [NT, 2] int32 (seq_id, local_chunk_id) table for varlen chunk prefill."""
-    lens = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
-    pairs = []
-    for seq_id, seq_len in enumerate(lens):
-        n_chunks = (int(seq_len) + chunk_size - 1) // chunk_size
-        for c in range(n_chunks):
-            pairs.append((seq_id, c))
-    if not pairs:
-        return torch.empty((0, 2), dtype=torch.int32, device=cu_seqlens.device)
-    return torch.tensor(pairs, dtype=torch.int32, device=cu_seqlens.device)
+    lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+    counts = ((lengths + chunk_size - 1) // chunk_size).clamp_min(0).int()
+    # The repeats-only overload falls back to CPU on Ascend. Explicit IDs
+    # also preserve sequence numbers across zero-length requests.
+    seq_ids = torch.arange(counts.numel(), device=counts.device, dtype=torch.int32)
+    seq = torch.repeat_interleave(seq_ids, counts, dim=0)
+    starts = counts.cumsum(0, dtype=torch.int32) - counts
+    rows = torch.arange(seq.numel(), device=seq.device, dtype=torch.int32)
+    return torch.stack((seq, rows - starts.index_select(0, seq)), dim=1)
 
 
 def gdn_fused_gating(
@@ -366,6 +364,20 @@ def gdn_recurrent(
     return out_buf
 
 
+def _chunk_heads(x: torch.Tensor) -> torch.Tensor:
+    """Keep convolution views when the row gap fits the DMA descriptor."""
+    if (
+        x.stride(2) == 1
+        and x.stride(1) == 128
+        and x.stride(0) >= x.shape[1] * 128
+        and x.stride(0) % 16 == 0
+        and x.stride(0) // 16 - 8 <= 65535
+    ):
+        return x
+    # contiguous() may keep an arbitrary pitch for a size-one dimension.
+    return x.clone(memory_format=torch.contiguous_format)
+
+
 def gdn_chunk_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -385,18 +397,20 @@ def gdn_chunk_prefill(
     scale: Optional[float] = None,
     use_qk_l2norm: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """3-stage Option-2 1C2V GDN chunk prefill (chunk_intra -> chunk_h -> chunk_o).
+    """1C2V GDN prefill with a per-forward chunk table.
 
+    Prepare and scan/output share a workspace. Optional snapshots are written
+    directly to the caller's H table, including the initial state of each chunk.
     Supports both fused gating (A_log + dt_bias provided) and precomputed (g, beta),
     as well as in-place state pool updates (initial_state is final_state + state_indices).
     """
     squeeze_batch = q.dim() == 4
-    q_3d = q[0].contiguous() if squeeze_batch else q.contiguous()
-    k_3d = k[0].contiguous() if squeeze_batch else k.contiguous()
-    v_3d = v[0].contiguous() if squeeze_batch else v.contiguous()
+    q_3d = _chunk_heads(q[0] if squeeze_batch else q)
+    k_3d = _chunk_heads(k[0] if squeeze_batch else k)
+    v_3d = _chunk_heads(v[0] if squeeze_batch else v)
     T, hk, dk = q_3d.shape
     hv, dv = v_3d.shape[1], v_3d.shape[2]
-    assert dk == 128 and dv == 128, f"Option-2 chunk prefill requires dk=dv=128, got {dk}/{dv}"
+    assert dk == 128 and dv == 128, f"GDN chunk prefill requires dk=dv=128, got {dk}/{dv}"
     if scale is None:
         scale = 1.0 / math.sqrt(dk)
 
@@ -425,7 +439,7 @@ def gdn_chunk_prefill(
         else gdn_prepare_chunk_indices(qsl_i32, 64)
     )
     total_chunks = int(cidx_i32.shape[0])
-    # chunk_h computes per-seq chunk offsets directly from cu_seqlens (avoids 135us AICPU cumsum!).
+    # Preserve the optional offsets argument. The scan derives offsets from qsl.
     coff_i32 = (
         chunk_offsets.to(torch.int32).contiguous()
         if chunk_offsets is not None
@@ -446,7 +460,7 @@ def gdn_chunk_prefill(
 
     out_3d = torch.empty((T, hv, dv), dtype=torch.bfloat16, device=q_3d.device)
     if T > 0 and total_chunks > 0:
-        ws = _get_chunk_workspace(q_3d.device, total_chunks, hv, chunk_state is None)
+        ws = _get_chunk_workspace(q_3d.device, total_chunks, hv)
         _native_lib().qwen4_gdn_chunk_prefill(
             q_3d,
             k_3d,

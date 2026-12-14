@@ -169,12 +169,10 @@ template <uint32_t kDk, uint32_t kVBlock> struct RecurrentPlan {
 };
 
 // ---------------------------------------------------------------------------
-// 4. Option 2 — 3-Stage 1C2V Chunk Prefill Plans (BT=64, D=128)
-//    All three stages reuse the original 208 KiB per core.
+// 4. 1C2V chunk prefill plans (BT=64, D=128)
+//    Prepare and scan run in stream order and alias per-group GM scratch.
 // ---------------------------------------------------------------------------
-struct ChunkIntraPlan {
-    static constexpr uint32_t kC = 64u;
-    static constexpr uint32_t kD = 128u;
+struct PreparePlan {
     // Per-core GM workspace (2 slots: sub=0 owns slot 0, sub=1 owns slot 1)
     static constexpr uint32_t ws_k_norm = 0u;                         // 2 x 64x128 BF16 = 32 KiB
     static constexpr uint32_t ws_k_w_in = ws_k_norm + 32768u;         // 2 x 64x128 BF16 = 32 KiB
@@ -182,9 +180,7 @@ struct ChunkIntraPlan {
     static constexpr uint32_t ws_kkt = ws_v_u_in + 32768u;            // 2 x 64x64  FP32 = 32 KiB
     static constexpr uint32_t ws_ainv = ws_kkt + 32768u;              // 2 x 64x64  BF16 = 16 KiB (D)
     static constexpr uint32_t ws_aoff = ws_ainv + 16384u;             // 2 x 64x64  BF16 = 16 KiB (-A_off)
-    // Preserve the original workspace partition, including the former
-    // 32 KiB Schur temporary, so every downstream offset stays unchanged.
-    static constexpr uint32_t kWsCoreBytes = odd_16k_stride(ws_aoff + 16384u + 32768u);
+    static constexpr uint32_t kWsCoreBytes = odd_16k_stride(ws_aoff + 16384u);
 
     // L1 holds both heads. The RHS panels alternate W and U per head.
     static constexpr uint32_t l1_k = 0u;
@@ -196,133 +192,113 @@ struct ChunkIntraPlan {
     static constexpr uint32_t l1_b4 = l1_b2 + 16384u;
     static constexpr uint32_t l1_tmp = l1_b4 + 16384u;
     static constexpr uint32_t l1_end = l1_tmp + 65536u;
-    static constexpr uint32_t l0c_0 = 0u;
-    static constexpr uint32_t l0c_1 = 32768u;
 
-    // AIV UB (each AIV handles 1 full 64x128 chunk independently)
+    // Each AIV handles one head or one side of an unshared Q/K pair.
     // Bank 0 holds BF16 I/O, masks, gate parameters and gather indices.
-    static constexpr uint32_t ub_in_bf = 0u;                 // 64x128 BF16 = 16 KiB
+    static constexpr uint32_t ub_in_bf = 0u;                 // Second output slot after conversion
     static constexpr uint32_t ub_out_bf = 16384u;            // 64x128 BF16 = 16 KiB
-    static constexpr uint32_t ub_tri_mask = 32768u;          // 64x64  FP32 = 16 KiB (prologue init)
-    static constexpr uint32_t ub_g_f = 49152u;               // 64 FP32 = 256 B
-    static constexpr uint32_t ub_beta_f = 49408u;            // 64 FP32 = 256 B
-    static constexpr uint32_t ub_gcum_f = 49664u;            // 64 FP32 = 256 B
-    static constexpr uint32_t ub_neg_gcum_f = 49920u;        // 64 FP32 = 256 B
-    static constexpr uint32_t ub_scale_f = 50176u;           // 64 FP32 = 256 B
-    static constexpr uint32_t ub_ones_f = 50432u;            // 64 FP32 = 256 B
-    static constexpr uint32_t ub_stat_f = 50688u;            // 192 FP32 = 768 B (128 sums + 64 rsqrt)
-    static constexpr uint32_t ub_ab_bf = 51456u;             // 256 BF16 = 512 B
-    static constexpr uint32_t ub_neg_exp_a = 51968u;         // 64 FP32 = 256 B
-    static constexpr uint32_t ub_dt_bias = 52224u;           // 64 FP32 = 256 B
-    static constexpr uint32_t ub_expanded = 53248u;
-    static constexpr uint32_t ub_diag_idx = 55808u;
+    static constexpr uint32_t ub_tri_mask = 32768u;          // 65x64 FP32 for both causal masks
+    static constexpr uint32_t ub_g_f = 49664u;               // 64 FP32 = 256 B
+    static constexpr uint32_t ub_beta_f = 49920u;            // 64 FP32 = 256 B
+    static constexpr uint32_t ub_gcum_f = 50176u;            // 64 FP32 = 256 B
+    static constexpr uint32_t ub_neg_gcum_f = 50432u;        // 64 FP32 = 256 B
+    static constexpr uint32_t ub_scale_f = 50688u;           // 64 FP32 = 256 B
+    static constexpr uint32_t ub_ones_f = 50944u;            // 64 FP32 = 256 B
+    static constexpr uint32_t ub_stat_f = 51200u;            // 192 FP32 = 768 B (128 sums + 64 rsqrt)
+    static constexpr uint32_t ub_ab_bf = 51968u;             // 256 BF16 = 512 B
+    static constexpr uint32_t ub_neg_exp_a = 52480u;         // 64 FP32 = 256 B
+    static constexpr uint32_t ub_dt_bias = 52736u;           // 64 FP32 = 256 B
+    static constexpr uint32_t ub_expanded = 53248u; // Row broadcasts or 128x8 reduction partials
+    static constexpr uint32_t ub_diag_idx = ub_expanded + 4096u;
     static constexpr uint32_t ub_diag = ub_diag_idx + 2048u;
     static constexpr uint32_t ub_strides = ub_diag + 2048u;
     static constexpr uint32_t ub_indices = ub_strides + 512u;
     static constexpr uint32_t ub_threshold = ub_indices + 512u;
-    static constexpr uint32_t bank0_end = ub_threshold + 256u;
+    static constexpr uint32_t ub_keep = ub_threshold + 256u;
+    static constexpr uint32_t bank0_end = ub_keep + 8 * 8 * sizeof(uint32_t);
 
     // K/V preparation uses the entire first 32 KiB of each bank. The
     // diagonal solve only uses 16 KiB, leaving room for the next A/B.
     static constexpr uint32_t ub_mat_a = kUbBankBytes;
-    static constexpr uint32_t ub_coeff = ub_mat_a;
     static constexpr uint32_t ub_gate_a = ub_mat_a + 16384u;
     static constexpr uint32_t ub_a_f = ub_mat_a + 32768u;
-    static constexpr uint32_t ub_v = ub_mat_a + 49152u;
-    static constexpr uint32_t ub_mat_b = 2u * kUbBankBytes;
-    static constexpr uint32_t ub_l_f = ub_mat_b;
+    static constexpr uint32_t ub_v = ub_a_f + 16384u;
+    // Both score matrices advance 256 B per repeat. Keep the decay
+    // operand in the opposite phase for each elementwise multiply.
+    static constexpr uint32_t ub_mat_b = 2u * kUbBankBytes + kVecBlockBytes;
     static constexpr uint32_t ub_gate_b = ub_mat_b + 16384u;
-    static constexpr uint32_t ub_ke = ub_mat_b + 32768u;
+    static constexpr uint32_t ub_identity = align_up(ub_mat_b + 32768u, 512u);
 
     static constexpr bool fits() {
-        return bank0_end <= kUbBankBytes && ub_v + 16384u <= ub_mat_b &&
-               ub_ke + 16384u <= kUbBytes && l1_end <= kL1Bytes &&
+        return bank0_end <= kUbBankBytes && ub_v + 16384u <= 2u * kUbBankBytes &&
+               ub_in_bf + 16384u <= ub_out_bf && ub_out_bf + 16384u <= ub_tri_mask &&
+               ub_expanded + 1024u * sizeof(float) <= ub_diag_idx &&
+               is_bg(ub_a_f, 0u) && is_bg(ub_v, 0u) && is_bg(ub_mat_b, 1u) &&
+               ub_tri_mask + 65 * 64 * 4 <= ub_g_f && ub_beta_f == ub_g_f + 256u &&
+               ub_gate_b + 16384u <= ub_identity && ub_identity + 16384u <= kUbBytes &&
+               l1_end <= kL1Bytes - 256 &&
                4u * 64 * 128 * 4 <= kL0CBytes && 4u * 64 * 128 * 2 <= kL0BBytes &&
                8u * 64 * 64 * 2 <= kL0ABytes;
     }
 };
 
-struct ChunkHPlan {
-    // H and V_new are the actual AIV -> AIC handoffs. Only the FP32
-    // products require private scratch (two independent heads per core).
+struct ScanOutPlan {
+    // WH and delta S are FP32. H and R are BF16, one slot per resident pair.
+    static constexpr uint32_t kScoreBytes = 64 * 64 * 2;
+    static constexpr uint32_t kHeadBytes = 128 * 128 * 2;
     static constexpr uint32_t ws_ws = 0u;
-    static constexpr uint32_t ws_ds = 65536u;
-    static constexpr uint32_t kWsCoreBytes = odd_16k_stride(ws_ds + 131072u);
+    static constexpr uint32_t ws_ds = ws_ws + 2 * 64 * 128 * 4;
+    static constexpr uint32_t ws_h = ws_ds + 2 * 128 * 128 * 4;
+    static constexpr uint32_t ws_r = ws_h + 2 * kHeadBytes;
+    static constexpr uint32_t kWsCoreBytes = odd_16k_stride(ws_r + 2 * 64 * 128 * 2);
 
-    static constexpr uint32_t l1_s = 0u;
-    static constexpr uint32_t l1_w = 65536u;
-    static constexpr uint32_t l1_ke = 98304u;
-    static constexpr uint32_t l1_v = 131072u;
-
-    static constexpr uint32_t ub_u_bf = 0u;
-    static constexpr uint32_t ub_unew_bf = 16384u;
-    static constexpr uint32_t ub_s_bf = 32768u;
-    static constexpr uint32_t ub_s_f = kUbBankBytes;
-    static constexpr uint32_t ub_ds_f = 2u * kUbBankBytes + 256u;
-    static constexpr uint32_t ub_u_f = ub_ds_f + 32768u + 256u;
-    static constexpr uint32_t ub_ws_f = ub_ds_f + 16384u;
+    // The two lanes own 32 rows of R and 64 rows of H apiece. Each of
+    // eight 16-column blocks gets one extra 32-byte block in UB only.
+    static constexpr uint32_t kRRows = 32;
+    static constexpr uint32_t kHRows = 64;
+    static constexpr uint32_t kRElems = (kRRows + 1) * 128;
+    static constexpr uint32_t kHElems = (kHRows + 1) * 128;
+    // Isolate the in-place FP32 state in bank 0. WH and dS share bank 2
+    // while the FP32 residual in bank 1 is updated from WH. Only the first
+    // 1 KiB of the BF16 U prefetch crosses back into bank 1.
+    static constexpr uint32_t ub_s_f = 0u;
+    static constexpr uint32_t ub_s_bf = kUbBankBytes;
+    static constexpr uint32_t ub_u_f = ub_s_bf + 2 * kHElems * 2;
     static constexpr uint32_t ub_glast = ub_u_f + 16384u;
+    static constexpr uint32_t ub_ds_f = kUbBytes - 32768u;
+    static constexpr uint32_t ub_unew_bf = ub_ds_f - kVecBlockBytes - 2 * kRElems * 2;
+    static constexpr uint32_t ub_u_bf = ub_unew_bf - 16384u;
 
+    // W, K_end, Q_decay and P have two generations. R and tracked H use
+    // one L1 slot each. Untracked H goes directly to L0B. Offsets are bytes.
+    static constexpr uint32_t kPanelBytes = 2 * 64 * 128 * 2;
+    static constexpr uint32_t kSlotBytes = kPanelBytes * 3 + 2 * kScoreBytes;
+    static constexpr uint32_t l1_h_pair = 2 * kSlotBytes;
+    static constexpr uint32_t l1_r_pair = l1_h_pair + 2 * kHeadBytes;
+    static constexpr uint32_t l0c_output = 128 * 128 * 4;
     static constexpr bool fits() {
-        return kWsCoreBytes <= ChunkIntraPlan::kWsCoreBytes &&
-               ub_glast + 1024u <= kUbBytes && l1_v + 32768u <= kL1Bytes;
+        return ub_glast + 1024u <= ub_u_bf && in_bank(ub_s_f, kUbBankBytes, 0) &&
+               in_bank(ub_u_f, 16384u, 1) && in_bank(ub_ds_f, 32768u, 2) &&
+               in_bank(ub_unew_bf, 2 * kRElems * 2, 2) && is_bg(ub_ds_f, 1) &&
+               is_bg(ub_u_f, 0) && l1_r_pair + kPanelBytes <= kL1Bytes - 256 &&
+               2 * kPanelBytes <= kL0ABytes && 2 * kHeadBytes <= kL0BBytes &&
+               l0c_output + 2 * 64 * 128 * 4 <= kL0CBytes;
     }
 };
 
-struct ChunkOPlan {
-    static constexpr uint32_t kC = 64u;
-    static constexpr uint32_t kD = 128u;
-    // Per-core GM workspace for two heads.
-    static constexpr uint32_t ws_q_norm = 0u;                // 2 x 64x128 BF16 = 32 KiB
-    static constexpr uint32_t ws_k_norm = 32768u;            // 2 x 64x128 BF16 = 32 KiB
-    static constexpr uint32_t ws_q_decay = 65536u;           // 2 x 64x128 BF16 = 32 KiB
-    static constexpr uint32_t ws_qkt = 98304u;               // 2 x 64x64  FP32 = 32 KiB
-    static constexpr uint32_t ws_p = 131072u;                // 2 x 64x64  BF16 = 16 KiB
-    static constexpr uint32_t kWsCoreBytes = odd_16k_stride(ws_p + 16384u);
+constexpr uint32_t kChunkWsCoreBytes = ScanOutPlan::kWsCoreBytes;
+static_assert(PreparePlan::kWsCoreBytes <= kChunkWsCoreBytes && kChunkWsCoreBytes == 304 * 1024,
+              "Keep the prefill allocation in qwen4/gdn.py in sync");
 
-    // AIC L1 (208 KiB of 512 KiB) & L0C (96 KiB of 128 KiB)
-    static constexpr uint32_t l1_q = 0u;                     // 2 x 16 KiB = 32 KiB
-    static constexpr uint32_t l1_k = 32768u;                 // 2 x 16 KiB = 32 KiB
-    static constexpr uint32_t l1_qd = 65536u;                // 2 x 16 KiB = 32 KiB
-    static constexpr uint32_t l1_h = 98304u;                 // 2 x 32 KiB = 64 KiB
-    static constexpr uint32_t l1_p = 163840u;                // 2 x  8 KiB = 16 KiB
-    static constexpr uint32_t l1_vnew = 180224u;             // 2 x 16 KiB = 32 KiB
-    static constexpr uint32_t l0c_o0 = 0u;                   // 32 KiB (O_inter[0] + O_intra[0])
-    static constexpr uint32_t l0c_o1 = 32768u;               // 32 KiB (O_inter[1] + O_intra[1])
-    static constexpr uint32_t l0c_tmp = 65536u;              // 32 KiB (QKT)
-
-    // AIV UB (each AIV handles 1 full 64x128 chunk independently)
-    static constexpr uint32_t ub_in_bf = 0u;                 // 64x128 BF16 = 16 KiB
-    static constexpr uint32_t ub_out_bf = 16384u;            // 64x128 BF16 = 16 KiB
-    static constexpr uint32_t ub_causal_mask = 32768u;       // 64x64  FP32 = 16 KiB (prologue init)
-    static constexpr uint32_t ub_gcum_f = 49152u;            // 64 FP32 = 256 B
-    static constexpr uint32_t ub_neg_gcum_f = 49408u;        // 64 FP32 = 256 B
-    static constexpr uint32_t ub_ones_f = 49664u;            // 64 FP32 = 256 B
-    static constexpr uint32_t ub_stat_f = 49920u;            // 192 FP32 = 768 B (128 sums + 64 rsqrt)
-    static constexpr uint32_t ub_expanded = 53248u;
-    static constexpr uint32_t bank0_end = ub_expanded + 2048u;
-
-    static constexpr uint32_t ub_mat_a = kUbBankBytes;       // 32 KiB
-    static constexpr uint32_t ub_mat_b = 2u * kUbBankBytes;  // 32 KiB
-
-    static constexpr uint32_t ub_q = ub_mat_a + 32768u;
-    static constexpr uint32_t ub_qd = ub_q + 16384u;
-    static constexpr uint32_t ub_scores = ub_mat_b + 33024u;
-
-    static constexpr bool fits() {
-        return bank0_end <= kUbBankBytes && ub_qd + 16384u <= ub_mat_b &&
-               ub_scores + 16384u <= kUbBytes && (l1_vnew + 32768u) <= kL1Bytes &&
-               (l0c_tmp + 32768u) <= kL0CBytes;
-    }
-};
-
-constexpr uint32_t kChunkWsCoreBytes = ChunkIntraPlan::kWsCoreBytes;
-
+constexpr uint32_t prepare_heads(uint32_t hk, uint32_t hv) {
+    return (hv / hk) % 2 == 0 ? 2 : 1;
+}
+constexpr uint32_t scan_heads(uint32_t hv, uint32_t workers) {
+    return hv > workers && hv % 2 == 0 ? 2 : 1;
+}
 
 #ifdef QWEN4_GDN_DO_L2NORM
-// Device-only helpers shared by intra and output. x is a zero-padded
-// [64,128] matrix. Broadcast one FP32 scalar to each 32-byte block, then
-// reuse the block for all eight lanes of each vector repeat.
+// Broadcast one FP32 scale per row of the zero-padded [64,128] input.
 __aicore__ inline void broadcast_rows(__ubuf__ float *dst, __ubuf__ float *scales) {
     asc_brcb(reinterpret_cast<__ubuf__ uint32_t *>(dst),
              reinterpret_cast<__ubuf__ uint32_t *>(scales), 1, 8, 8);
@@ -331,18 +307,28 @@ __aicore__ inline void broadcast_rows(__ubuf__ float *dst, __ubuf__ float *scale
 
 __aicore__ inline void scale_rows(__ubuf__ float *dst, __ubuf__ float *x,
                                   __ubuf__ float *scales, __ubuf__ float *expanded) {
-    broadcast_rows(expanded, scales);
-    asc_mul(dst, x, expanded, 64, 1, 1, 0, 16, 16, 1);
-    asc_mul(dst + 64, x + 64, expanded, 64, 1, 1, 0, 16, 16, 1);
+    // Each 128-element row spans two FP32 repeats. Interleave two copies
+    // of its scale so one contiguous multiply covers both halves.
+    auto blocks = reinterpret_cast<__ubuf__ uint32_t *>(expanded);
+    auto src = reinterpret_cast<__ubuf__ uint32_t *>(scales);
+    asc_brcb(blocks, src, 2, 16, 8);
+    asc_brcb(blocks + 8, src, 2, 16, 8);
+    pipe_barrier(PIPE_V);
+    asc_mul(dst, x, expanded, 128, 1, 1, 0, 8, 8, 1);
     pipe_barrier(PIPE_V);
 }
 
 __aicore__ inline void normalize_rows(__ubuf__ float *x, __ubuf__ float *tmp,
-                                      __ubuf__ float *stat, __ubuf__ float *ones, float scale) {
+                                      __ubuf__ float *stat, __ubuf__ float *ones,
+                                      __ubuf__ float *partial, float scale) {
     // Preserve the two independent 64-lane sums and their final pairwise addition.
     asc_mul(tmp, x, x, 128, 1, 1, 1, 8, 8, 8);
     pipe_barrier(PIPE_V);
-    asc_repeat_reduce_sum(stat, tmp, 128, 1, 1, 8);
+    // On 910B the FP32 64-lane sum is an 8 x 8 tree. Reduce 128 x 64
+    // squares into 128 x 8 partials in bank 0, then 128 sums in row order.
+    asc_datablock_reduce_sum(partial, tmp, 128, 1, 1, 8);
+    pipe_barrier(PIPE_V);
+    asc_datablock_reduce_sum(stat, partial, 16, 1, 1, 8);
     pipe_barrier(PIPE_V);
     auto inv = stat + 128;
     asc_pair_reduce_sum(inv, stat, 2, 1, 1, 8);
@@ -358,17 +344,15 @@ __aicore__ inline void normalize_rows(__ubuf__ float *x, __ubuf__ float *tmp,
     scale_rows(x, x, inv, tmp);
 }
 
-template <bool Strict>
-__aicore__ inline void causal_mask(__ubuf__ float *mask) {
-    asc_duplicate(mask, -1e9f, 4096);
+// Row i has i visible columns. Rows [0,64) and [1,65) are the strict
+// and inclusive masks. The extra row costs 256 bytes per AIV.
+__aicore__ inline void causal_masks(__ubuf__ float *mask) {
+    asc_duplicate(mask, -1e9f, 65u * 64u);
     qwen4_common::reset_mask_full();
     pipe_barrier(PIPE_V);
-    for (uint32_t i = 0; i < 64; ++i) {
-        const uint32_t count = Strict ? i : i + 1;
-        if (count) {
-            asc_set_vector_mask(0, ~uint64_t(0) >> (64 - count));
-            asc_duplicate(mask + i * 64, 0.0f, 1, 1, 8);
-        }
+    for (uint32_t i = 1; i <= 64; ++i) {
+        asc_set_vector_mask(0, ~uint64_t(0) >> (64 - i));
+        asc_duplicate(mask + i * 64, 0.0f, 1, 1, 8);
     }
     qwen4_common::reset_mask_full();
     pipe_barrier(PIPE_V);

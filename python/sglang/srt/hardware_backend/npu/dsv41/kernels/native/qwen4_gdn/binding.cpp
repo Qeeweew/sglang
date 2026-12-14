@@ -277,15 +277,21 @@ void qwen4_gdn_chunk_prefill(
     const c10::optional<at::Tensor> &chunk_state, const at::Tensor &cu_seqlens,
     const at::Tensor &chunk_indices, const at::Tensor &chunk_offsets, const at::Tensor &out,
     const at::Tensor &workspace, double scale, bool do_qk_l2norm) {
-    check(q, at::kBFloat16, q.device());
-    TORCH_CHECK_VALUE(q.dim() == 3 && q.size(2) == 128, "q must be [T, hk, 128]");
-    const int64_t T = q.size(0);
-    const int64_t hk = q.size(1);
-    check(k, at::kBFloat16, q.device(), {T, hk, 128});
-    check(v, at::kBFloat16, q.device());
-    TORCH_CHECK_VALUE(v.dim() == 3 && v.size(0) == T && v.size(2) == 128, "v must be [T, hv, 128]");
-    const int64_t hv = v.size(1);
-    TORCH_CHECK_VALUE(hv > 0 && hk > 0 && (hv % hk) == 0, "hv must be multiple of hk");
+    // The Q/K/V slices of a packed convolution have contiguous heads but a
+    // larger token pitch. GM-to-UB encodes the source gap in 32-byte blocks.
+    auto check_heads = [&](const at::Tensor &x) {
+        TORCH_CHECK_VALUE(x.device().is_privateuseone() && x.device() == q.device() &&
+                              x.scalar_type() == at::kBFloat16 && x.dim() == 3 &&
+                              x.size(0) == q.size(0) && x.size(1) > 0 && x.size(2) == 128 &&
+                              entry_is_contiguous(x, 1) && x.stride(0) >= x.size(1) * 128 &&
+                              x.stride(0) % 16 == 0 && x.stride(0) / 16 - 8 <= 65535,
+                          "expected BF16 [T, heads, 128] with a DMA-compatible row stride");
+    };
+    check_heads(q);
+    check_heads(k);
+    check_heads(v);
+    const int64_t T = q.size(0), hk = q.size(1), hv = v.size(1);
+    TORCH_CHECK_VALUE(k.size(1) == hk && hv % hk == 0, "expected matching Q/K heads dividing hv");
 
     const uint32_t fused_gate = a_log.has_value() ? 1u : 0u;
     uint32_t dt_bf16 = 0u;
@@ -351,23 +357,16 @@ void qwen4_gdn_chunk_prefill(
     if (T == 0 || bs == 0 || total_chunks == 0)
         return;
 
-    // Carve intermediate buffers & per-core scratch from single reusable workspace tensor!
     const uint32_t cube_cores = u32(core_count(q.get_device(), true));
     const uint64_t nt_hv = uint64_t(total_chunks) * uint64_t(hv);
-    const uint64_t sz_core = uint64_t(cube_cores) * uint64_t(qwen4_gdn::kChunkWsCoreBytes);
-    const uint64_t sz_mat = align_up_u64(nt_hv * 64u * 128u * 2u, 512u); // w, u, k_end, v_new
-    const uint64_t sz_gcum = align_up_u64(nt_hv * 64u * 4u, 512u);
-    const uint64_t sz_glast = align_up_u64(nt_hv * 4u, 512u);
-    const uint64_t sz_h = chunk_state.has_value() ? 0u : align_up_u64(nt_hv * 128u * 128u * 2u, 512u);
-
-    const uint64_t off_w = align_up_u64(sz_core, 512u);
+    const uint64_t sz_mat = nt_hv * 64u * 128u * 2u;
+    const uint64_t off_w = uint64_t(cube_cores) * qwen4_gdn::kChunkWsCoreBytes;
     const uint64_t off_u = off_w + sz_mat;
     const uint64_t off_ke = off_u + sz_mat;
-    const uint64_t off_vnew = off_ke + sz_mat;
-    const uint64_t off_gcum = off_vnew + sz_mat;
-    const uint64_t off_glast = off_gcum + sz_gcum;
-    const uint64_t off_h = off_glast + sz_glast;
-    const uint64_t needed_ws = off_h + sz_h;
+    const uint64_t off_qd = off_ke + sz_mat;
+    const uint64_t off_p = off_qd + sz_mat;
+    const uint64_t off_decay = off_p + nt_hv * qwen4_gdn::ScanOutPlan::kScoreBytes;
+    const uint64_t needed_ws = off_decay + align_up_u64(nt_hv * 8u * 4u, 512u);
 
     check(workspace, at::kByte, q.device());
     TORCH_CHECK_VALUE(uint64_t(workspace.numel()) >= needed_ws,
@@ -378,8 +377,6 @@ void qwen4_gdn_chunk_prefill(
     if (chunk_state.has_value()) {
         check(*chunk_state, at::kBFloat16, q.device(), {total_chunks, hv, 128, 128});
         h_ptr = ptr(*chunk_state);
-    } else {
-        h_ptr = ws_base + off_h;
     }
 
     c10_npu::NPUGuard guard(q.device());
@@ -409,11 +406,11 @@ void qwen4_gdn_chunk_prefill(
     qwen4_gdn_chunk_prefill_launch(
         stream.stream(), cube_cores, ptr(q), ptr(k), ptr(v), ptr(g_or_a), ptr(beta_or_b),
         a_log.has_value() ? ptr(*a_log) : nullptr, dt_bias.has_value() ? ptr(*dt_bias) : nullptr,
-        init_ptr, ptr(final_state), sidx_ptr, h_ptr, ptr(cu_seqlens), ptr(chunk_indices),
-        ptr(chunk_offsets), ptr(out), ws_base + off_w, ws_base + off_u, ws_base + off_ke,
-        ws_base + off_vnew, ws_base + off_gcum, ws_base + off_glast, ws_base, bs, total_chunks,
-        slot_stride_elems, a_row_stride, b_row_stride, f32(scale), u32(hk), u32(hv), fused_gate,
-        dt_bf16, ab_bf16, state_bf16, has_init, use_state_idx, do_qk_l2norm ? 1u : 0u);
+        init_ptr, ptr(final_state), sidx_ptr, h_ptr, ptr(cu_seqlens), ptr(chunk_indices), ptr(out),
+        ws_base + off_w, ws_base + off_u, ws_base + off_ke, ws_base + off_qd, ws_base + off_p,
+        ws_base + off_decay, ws_base, bs, total_chunks, slot_stride_elems, q.stride(0), k.stride(0),
+        v.stride(0), a_row_stride, b_row_stride, f32(scale), u32(hk), u32(hv), fused_gate, dt_bf16,
+        ab_bf16, state_bf16, has_init, use_state_idx, do_qk_l2norm ? 1u : 0u);
 }
 
 void qwen4_gdn_move_intermediate_cache(const at::Tensor &ssm_states,

@@ -29,11 +29,11 @@ void qwen4_gdn_recurrent_launch(void *stream, uint32_t blocks, uint8_t *q_or_mix
 void qwen4_gdn_chunk_prefill_launch(
     void *stream, uint32_t cube_cores, uint8_t *q, uint8_t *k, uint8_t *v, uint8_t *g_or_a,
     uint8_t *beta_or_b, uint8_t *a_log, uint8_t *dt_bias, uint8_t *init_s, uint8_t *final_s,
-    uint8_t *state_idx, uint8_t *h_buf, uint8_t *cu_seqlens, uint8_t *chunk_indices,
-    uint8_t *chunk_offsets, uint8_t *out, uint8_t *w_buf, uint8_t *u_buf, uint8_t *ke_buf,
-    uint8_t *vnew_buf, uint8_t *gcum_buf, uint8_t *glast_buf, uint8_t *ws_core, int64_t bs,
-    int64_t total_chunks, int64_t slot_stride_elems, int64_t a_row_stride, int64_t b_row_stride,
-    float scale, uint32_t hk, uint32_t hv, uint32_t fused_gate, uint32_t dt_bf16, uint32_t ab_bf16,
+    uint8_t *state_idx, uint8_t *snapshots, uint8_t *cu_seqlens, uint8_t *chunk_indices,
+    uint8_t *out, uint8_t *w, uint8_t *u, uint8_t *ke, uint8_t *qd, uint8_t *p, uint8_t *decay,
+    uint8_t *scratch, int64_t bs, int64_t chunks, int64_t slot_stride, int64_t q_stride,
+    int64_t k_stride, int64_t v_stride, int64_t a_stride, int64_t b_stride, float scale,
+    uint32_t hk, uint32_t hv, uint32_t fused_gate, uint32_t dt_bf16, uint32_t ab_bf16,
     uint32_t state_bf16, uint32_t has_init, uint32_t use_state_idx, uint32_t do_l2norm);
 
 void qwen4_gdn_move_inter_launch(void *stream, uint32_t blocks, uint8_t *ssm, uint8_t *inter,
