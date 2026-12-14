@@ -1682,3 +1682,62 @@ def test_qsa_physical_blocks_attention_and_replay(rows, page_size):
             row_map.copy_(row_map.flip(0))
             graph.replay()
             check(*captured)
+
+
+@pytest.mark.parametrize("h_kv,gated", [(2, True), (3, False)])
+def test_qsa_physical_blocks_query_pipeline(h_kv, gated):
+    """A worker may cross a narrow tail, change KV head or drain before a short row."""
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+        qsa_sparse_attention,
+        qsa_sparse_attention_blocks,
+    )
+
+    torch.manual_seed(914)
+    rows, heads, dim = 137, 8 * h_kv, 256
+    stream = torch.npu.Stream()
+    with torch.npu.stream(stream):
+        q = torch.randn(rows, heads, dim, dtype=torch.bfloat16).npu()
+        k, v = torch.randn(2, 4160, h_kv, dim, dtype=torch.bfloat16).npu().unbind()
+        k[:64].fill_(float("nan"))
+        v[:64].fill_(float("nan"))
+        gate = None
+        if gated:
+            gate = torch.randn(rows, heads, 2, dim, dtype=torch.bfloat16).npu()[:, :, 1]
+        blocks = torch.empty(rows, 520, dtype=torch.int32, device="npu")
+
+        def prepare(pattern):
+            lengths = torch.tensor(pattern, dtype=torch.int32)[torch.arange(rows) % len(pattern)]
+            bases = torch.randint(16, 1040, (rows, 513), dtype=torch.int32) * 4
+            indices = (bases[:, :, None] + torch.arange(4)).reshape(rows, -1)[:, :2051]
+            indices[torch.arange(2051) >= lengths[:, None]] = -1
+            bases[torch.arange(513) * 4 >= lengths[:, None]] = -1
+            packed = torch.full((rows, 520), -1, dtype=torch.int32)
+            packed[:, :513] = bases
+            packed[:, -1] = lengths
+            blocks.copy_(packed)
+            q.neg_()
+            if gate is not None:
+                gate.neg_()
+            return qsa_sparse_attention(q, k, v, indices.int().npu(), 1 / 16, gate).cpu()
+
+        def run():
+            return qsa_sparse_attention_blocks(q, k, v, blocks, 1 / 16, gate)
+
+        expected = prepare([2049, 2050, 2051, 2048])
+        assert torch.equal(run().cpu(), expected)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream, auto_dispatch_capture=True):
+        result = run()
+    with torch.npu.stream(stream):
+        for pattern in (
+            [2051],
+            [0, 257, 513, 2048, 320, 1025, 1, 2050, 511, 256, 2049, 321, 1500],
+            [257, 512, 768, 1024, 1280, 1536, 1792, 2048, 2049],
+            [2048],
+        ):
+            expected = prepare(pattern)
+            graph.replay()
+            actual = result.cpu()
+            assert torch.isfinite(actual).all()
+            assert torch.equal(actual, expected)
