@@ -127,7 +127,7 @@ _is_npu = is_npu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 
 if _is_npu:
-    from sglang.srt.layers.attention.qsa.metadata import QSAPhysicalSlots
+    from sglang.srt.layers.attention.qsa.metadata import QSAPhysicalBlocks
 
     def ple_short_conv(
         conv_input: torch.Tensor,
@@ -2289,7 +2289,7 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
-    ) -> Union[torch.Tensor, "QSAPhysicalSlots"]:
+    ) -> Union[torch.Tensor, "QSAPhysicalBlocks"]:
         if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
             rows = hidden_states.shape[0]
             bridges = self._qsa_prefill_topk_bridges
@@ -2321,7 +2321,7 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
-    ) -> Union[torch.Tensor, "QSAPhysicalSlots"]:
+    ) -> Union[torch.Tensor, "QSAPhysicalBlocks"]:
         from sglang.srt.layers.attention.qsa.glue import (
             get_qsa_indexer_metadata,
             resolve_qsa_sparse_backend,
@@ -2417,10 +2417,10 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states, positions, forward_batch
             )
 
-        if _is_npu and isinstance(attention_kwargs.get("topk_indices"), QSAPhysicalSlots):
+        if _is_npu and isinstance(attention_kwargs.get("topk_indices"), QSAPhysicalBlocks):
             # Keep RadixAttention's tensor slicing and stream accounting intact.
-            attention_kwargs["topk_indices"] = attention_kwargs["topk_indices"].slots
-            attention_kwargs["qsa_indices_are_physical"] = True
+            attention_kwargs["topk_indices"] = attention_kwargs["topk_indices"].blocks
+            attention_kwargs["qsa_indices_are_physical_blocks"] = True
         if overlap_indexer:
             # The allocator must track the tensor consumed on the main stream.
             attention_kwargs["topk_indices"].record_stream(current_stream)

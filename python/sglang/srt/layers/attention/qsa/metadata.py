@@ -46,10 +46,10 @@ def build_qsa_row_ranges(
     return row_starts, row_ends, compressed_cu_seqlens
 
 
-class QSAPhysicalSlots(NamedTuple):
-    """Explicitly distinguish physical slots from equally wide logical indices."""
+class QSAPhysicalBlocks(NamedTuple):
+    """Packed physical KV block bases and length, distinct from logical IDs."""
 
-    slots: torch.Tensor
+    blocks: torch.Tensor
 
 
 class QSAIndexerMetadata(msgspec.Struct, frozen=True):

@@ -159,7 +159,36 @@ def qsa_mqa_packed_topk_physical(
     page_size: int,
     row_map: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
-    """Packed Top512 directly to 2048 physical KV slots plus a three-token tail."""
+    """Compatibility API for callers requesting general, per-token physical slots."""
+    if not (4 <= page_size <= 4096 and page_size & (page_size - 1) == 0):
+        return None
+    ids = qsa_mqa_packed_topk(q, k, row_starts, row_ends, 512)
+    if ids is None:
+        return None
+    return qsa_expand_blocks_to_physical(
+        ids, query_positions, sequence_lengths, table, 4, 2048,
+        sequence_ids=sequence_ids, row_map=row_map, page_size=page_size,
+    )
+
+
+# 512 block bases, an optional tail base and a token count, padded to 32 bytes.
+PHYSICAL_BLOCK_STRIDE = 520
+
+
+def qsa_mqa_packed_topk_physical_blocks(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_ids: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    table: torch.Tensor,
+    *,
+    page_size: int,
+    row_map: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Ordered four-token block bases, optional tail base, -1 pad, live length."""
     if not (
         q.device.type == "npu"
         and q.ndim == 3
@@ -222,7 +251,7 @@ def _packed_topk(q, k, row_starts, row_ends, topk, physical):
             return None
         name = "qwen4_qsa_mqa_packed_topk"
         if physical is not None:
-            name += "_physical"
+            name += "_physical_blocks"
         op = getattr(_native_lib(), name, None)
         if op is None:
             return None
@@ -233,7 +262,7 @@ def _packed_topk(q, k, row_starts, row_ends, topk, physical):
         )
     else:
         op, ws = warmed
-    width = 4 * topk + 3 if physical is not None else topk
+    width = PHYSICAL_BLOCK_STRIDE if physical is not None else topk
     out = q.new_empty((q.shape[0], width), dtype=torch.int32)
     op(
         q.contiguous(),
@@ -335,6 +364,25 @@ def qsa_sparse_attention(
     softmax_scale: Optional[float] = None,
     output_gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    """Arbitrary physical token slots, including duplicates and masked holes."""
+    return _sparse_attention(q, k_cache, v_cache, token_slots, softmax_scale, output_gate, False)
+
+
+def qsa_sparse_attention_blocks(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    blocks: torch.Tensor,
+    softmax_scale: Optional[float] = None,
+    output_gate: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Gather K/V using one physical base per four-token block on the AIV."""
+    if blocks.shape != (q.shape[0], PHYSICAL_BLOCK_STRIDE) or blocks.dtype != torch.int32:
+        raise ValueError("Expected int32 packed QSA block rows with an aligned length trailer")
+    return _sparse_attention(q, k_cache, v_cache, blocks, softmax_scale, output_gate, True)
+
+
+def _sparse_attention(q, k_cache, v_cache, token_slots, softmax_scale, output_gate, block_rows):
     """Bare Ascend C 1C2V Flash-Sparse online-softmax GQA with Split-S & fused gate (Graph-safe)."""
     q_c = q.contiguous()
     k_c = k_cache.contiguous()
@@ -367,8 +415,11 @@ def qsa_sparse_attention(
     # Upper bound covering up to 64 AIC cores plus Split-S partial (O_part, m/l_part) buffers.
     # Split-S only activates when M * H_kv < cube_cores, so total_splits <= cube_cores <= 64.
     split_bytes = 64 * (g * d * 4 + 32 * 4) + 1024
-    ws = _get_workspace(q_c.device, "qsa_sparse_attn", 64 * ws_per_core + split_bytes)
-    _native_lib().qwen4_qsa_sparse_attn(q_c, k_c, v_c, slots, out, ws, scale, gate_arg)
+    name = "qsa_sparse_attn_blocks" if block_rows else "qsa_sparse_attn"
+    stream = torch.npu.current_stream(q_c.device).npu_stream
+    ws = _get_workspace(q_c.device, f"{name}_{stream}", 64 * ws_per_core + split_bytes)
+    op = getattr(_native_lib(), f"qwen4_{name}")
+    op(q_c, k_c, v_c, slots, out, ws, scale, gate_arg)
     return out
 
 

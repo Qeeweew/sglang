@@ -1600,3 +1600,85 @@ def test_qsa_mqa_packed_topk_staggered_scans(rows, keys):
             *args, pos, seq, length, table, page_size=64
         )
         assert slots is not None and torch.equal(slots.cpu(), expected.cpu())
+
+
+@pytest.mark.parametrize("rows,page_size", [(1, 4), (4, 64), (83, 64)])
+def test_qsa_physical_blocks_attention_and_replay(rows, page_size):
+    """Check AIV gathers and AIC ND2NZ against independent token addressing."""
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+        qsa_mqa_packed_topk,
+        qsa_mqa_packed_topk_physical_blocks,
+        qsa_sparse_attention,
+        qsa_sparse_attention_blocks,
+    )
+
+    torch.manual_seed(712)
+    n = 4160
+    visible = torch.tensor(
+        [2051, 2048, 1, 0, 2, 3, 4, 5, 7, 8, 15, 16, 17, 60, 63, 64, 65, 67,
+         68, 127, 128, 129, 255, 256, 257, 258, 259, 260, 511, 512, 513, 2046,
+         2047, 2049, 2050, 2052, 4095, 4096, 4097, 4098, 4099, 4160],
+        dtype=torch.int32,
+    ).repeat(2)[:rows]
+    sid = torch.arange(rows, dtype=torch.int32) % 2
+    starts = sid * (n // 4)
+    pages = torch.stack([torch.randperm(n // page_size) + 1 for _ in range(2)])
+    table = (pages[:, :, None] * page_size + torch.arange(page_size)).reshape(2, n).int()
+    row_map = torch.tensor([1, 0], dtype=torch.int32)
+    lens = torch.tensor([n, n], dtype=torch.int32)
+    q0 = torch.randn(rows, 4, 128, dtype=torch.bfloat16)
+    k0 = torch.randn(2 * (n // 4), 1, 128, dtype=torch.bfloat16)
+    k0[32].fill_(float("nan"))
+    q = torch.randn(rows, 16, 256, dtype=torch.bfloat16)
+    k, v = torch.randn(2, n + page_size, 2, 256, dtype=torch.bfloat16).unbind()
+    k[:page_size].fill_(float("nan"))
+    v[:page_size].fill_(float("nan"))
+    packed = torch.randn(rows, 9216, dtype=torch.bfloat16)
+    stream = torch.npu.Stream()
+    with torch.npu.stream(stream):
+        q0, k0, starts, visible, sid, lens, table, row_map, q, k, v, packed = [
+            x.npu() for x in (q0, k0, starts, visible, sid, lens, table, row_map, q, k, v, packed)
+        ]
+        gate = packed[:, :8192].view(rows, 16, 2, 256)[:, :, 1] if rows != 4 else None
+
+        def call():
+            blocks = qsa_mqa_packed_topk_physical_blocks(
+                q0, k0, starts, starts + visible // 4, visible - 1, sid, lens,
+                table, page_size=page_size, row_map=row_map,
+            )
+            assert blocks is not None
+            return blocks, qsa_sparse_attention_blocks(q, k, v, blocks, 1 / 16, gate)
+
+        def check(blocks, result):
+            ids = qsa_mqa_packed_topk(q0, k0, starts, starts + visible // 4, 512)
+            assert ids is not None
+            physical = table.cpu()[row_map.cpu()[sid.cpu().long()].long()]
+            positions = visible.cpu()
+            expected = torch.full((rows, 520), -1, dtype=torch.int32)
+            slots = torch.full((rows, 2051), -1, dtype=torch.int32)
+            for r, selected in enumerate(ids.cpu()):
+                bases = selected[selected >= 0] * 4
+                indices = (bases[:, None] + torch.arange(4)).flatten()
+                end = int(positions[r])
+                indices = torch.cat((indices, torch.arange(end // 4 * 4, end)))
+                tokens = physical[r, indices]
+                slots[r, :len(tokens)] = tokens
+                expected[r, :len(tokens[::4])] = tokens[::4]
+                expected[r, -1] = len(tokens)
+            assert torch.equal(blocks.cpu(), expected)
+            ref = qsa_sparse_attention(q, k, v, slots.npu(), 1 / 16, gate)
+            assert torch.isfinite(result.cpu()).all()
+            assert torch.equal(result.cpu(), ref.cpu())
+
+        check(*call())
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream, auto_dispatch_capture=True):
+        captured = call()
+    with torch.npu.stream(stream):
+        for length in (0, 259, 4097):
+            visible.fill_(length)
+            q0.neg_()
+            q.neg_()
+            row_map.copy_(row_map.flip(0))
+            graph.replay()
+            check(*captured)

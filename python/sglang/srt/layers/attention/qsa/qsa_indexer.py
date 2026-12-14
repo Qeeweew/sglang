@@ -13,7 +13,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
     qsa_fast_topk,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
-    QSAPhysicalSlots,
+    QSAPhysicalBlocks,
     build_group_ring_slots,
     build_pending_ring_slots,
     build_rope_position_matrix,
@@ -723,7 +723,7 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
-    ) -> torch.Tensor | QSAPhysicalSlots:
+    ) -> torch.Tensor | QSAPhysicalBlocks:
         """Portable orchestration shared by different platforms.
         Fast paths are gated per platforms inside kernel calls.
         """
@@ -876,7 +876,7 @@ class QSAIndexer(MultiPlatformOp):
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
-    ) -> torch.Tensor | QSAPhysicalSlots:
+    ) -> torch.Tensor | QSAPhysicalBlocks:
         return self._forward_impl(
             hidden_states, positions, forward_batch, indexer_metadata
         )

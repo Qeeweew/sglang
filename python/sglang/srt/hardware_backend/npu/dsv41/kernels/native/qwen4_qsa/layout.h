@@ -416,7 +416,16 @@ template <uint32_t TopK> struct MqaPagedTopkMergePlan {
 };
 
 // ---------------------------------------------------------------------------
-// 4. Flash-Sparse GQA Attention Plan (1C2V Mixed, AIV-Gathered L2-Hot KV + Split-S + Fused Gate)
+// 4. Flash-Sparse GQA Attention (1C2V, Split-S, fused gate)
+// Packed prefill has one slot base per complete block, followed immediately
+// by the optional tail base. The final word is the live TOKEN count. Each
+// row occupies a whole number of 32-byte blocks, including the -1 padding.
+struct PhysicalBlocks {
+    static constexpr uint32_t kTop = 512;
+    static constexpr uint32_t kTokens = kTop * 4 + 3;
+    static constexpr uint32_t kStride = align_up(kTop + 2, 8);
+    static constexpr uint32_t kLength = kStride - 1;
+};
 // ---------------------------------------------------------------------------
 QWEN4_QSA_API inline constexpr uint32_t sparse_tile_s(uint32_t Dim) {
     return (Dim <= 256u) ? 256u : 64u;

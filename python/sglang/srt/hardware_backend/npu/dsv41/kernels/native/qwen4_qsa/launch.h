@@ -24,7 +24,7 @@ void qwen4_qsa_mqa_packed_topk_launch(void *stream, uint32_t cube_cores, uint8_t
                                       uint8_t *row_starts, uint8_t *row_ends, uint8_t *out,
                                       uint8_t *ws, int64_t M, int64_t N);
 
-void qwen4_qsa_mqa_packed_topk_physical_launch(
+void qwen4_qsa_mqa_packed_topk_physical_blocks_launch(
     void *stream, uint32_t cube_cores, uint8_t *q, uint8_t *k, uint8_t *row_starts,
     uint8_t *row_ends, uint8_t *out, uint8_t *ws, uint8_t *qpos, uint8_t *sids, uint8_t *slens,
     uint8_t *row_map, uint8_t *table, int64_t M, int64_t N, int64_t B, int64_t R, int64_t W,
@@ -42,7 +42,7 @@ void qwen4_qsa_sparse_attn_launch(void *stream, uint32_t cube_cores, uint32_t ve
                                   uint8_t *token_slots, uint8_t *gate, uint8_t *out, uint8_t *ws,
                                   int64_t M, int64_t H_kv, int64_t S, uint32_t G, uint32_t D,
                                   float softmax_scale, int64_t gate_stride_row,
-                                  int64_t gate_stride_head);
+                                  int64_t gate_stride_head, bool block_rows, int64_t num_slots);
 
 void qwen4_qsa_fp4_fake_quant_kv_launch(void *stream, uint32_t vector_cores, uint8_t *x,
                                         uint8_t *out, int64_t total_blocks);

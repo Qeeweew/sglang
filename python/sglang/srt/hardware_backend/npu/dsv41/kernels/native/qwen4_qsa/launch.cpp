@@ -64,7 +64,7 @@ native_jit::Kernel &mqa_topk_entry(uint32_t Hq, uint32_t D, uint32_t page_size, 
     return entries.get(key, [&] {
         const char *prefix = Packed ? "qwen4_qsa_mqa_packed_topk_" : "qwen4_qsa_mqa_paged_topk_";
         if constexpr (Physical)
-            prefix = "qwen4_qsa_mqa_packed_topk_physical_";
+            prefix = "qwen4_qsa_mqa_packed_topk_physical_blocks_";
         std::string tag = prefix + std::to_string(Hq) + "_" +
                           std::to_string(D) + "_" + std::to_string(page_size) + "_" +
                           std::to_string(topk) + "_" + std::to_string(cube_cores);
@@ -104,9 +104,9 @@ native_jit::Kernel &mqa_paged_topk_merge_entry(uint32_t Hq, uint32_t D, uint32_t
     });
 }
 
-native_jit::Kernel &sparse_attn_entry(uint32_t G, uint32_t D, uint32_t cube_cores) {
-    static thread_local native_jit::ActualEntries<3> entries;
-    const native_jit::ActualEntries<3>::Key key{G, D, cube_cores};
+native_jit::Kernel &sparse_attn_entry(uint32_t G, uint32_t D, uint32_t cube_cores, bool block_rows) {
+    static thread_local native_jit::ActualEntries<4> entries;
+    const native_jit::ActualEntries<4>::Key key{G, D, cube_cores, uint32_t(block_rows)};
     return entries.get(key, [&] {
         std::string tag = "qwen4_qsa_sparse_attn_" + std::to_string(G) + "_" + std::to_string(D) +
                           "_" + std::to_string(cube_cores);
@@ -114,6 +114,10 @@ native_jit::Kernel &sparse_attn_entry(uint32_t G, uint32_t D, uint32_t cube_core
                                        "-DQWEN4_QSA_G=" + std::to_string(G),
                                        "-DQWEN4_QSA_D=" + std::to_string(D),
                                        "-DQWEN4_QSA_WORKERS=" + std::to_string(cube_cores)};
+        if (block_rows) {
+            tag += "_blocks";
+            flags.emplace_back("-DQWEN4_QSA_PHYSICAL_BLOCKS=1");
+        }
         return std::make_unique<native_jit::Kernel>(tag.c_str(), "qwen4_qsa/sparse_attn.asc",
                                                     std::move(flags), cube_cores);
     });
@@ -259,7 +263,7 @@ extern "C" void qwen4_qsa_mqa_packed_topk_launch(
                            int64_t(1));
 }
 
-extern "C" void qwen4_qsa_mqa_packed_topk_physical_launch(
+extern "C" void qwen4_qsa_mqa_packed_topk_physical_blocks_launch(
     void *stream, uint32_t cube_cores, uint8_t *q, uint8_t *k, uint8_t *row_starts,
     uint8_t *row_ends, uint8_t *out, uint8_t *ws, uint8_t *qpos, uint8_t *sids, uint8_t *slens,
     uint8_t *row_map, uint8_t *table, int64_t M, int64_t N, int64_t B, int64_t R, int64_t W,
@@ -298,14 +302,14 @@ extern "C" void qwen4_qsa_sparse_attn_launch(void *stream, uint32_t cube_cores,
                                              uint8_t *v_cache, uint8_t *token_slots, uint8_t *gate,
                                              uint8_t *out, uint8_t *ws, int64_t M, int64_t H_kv,
                                              int64_t S, uint32_t G, uint32_t D, float softmax_scale,
-                                             int64_t gate_stride_row, int64_t gate_stride_head) {
+                                             int64_t gate_stride_row, int64_t gate_stride_head, bool block_rows, int64_t num_slots) {
     const uint32_t tile_s = qwen4_qsa::sparse_tile_s(D);
     const uint32_t num_splits = qwen4_qsa::choose_sparse_splits(M, H_kv, S, cube_cores, tile_s);
     const uint64_t total_tasks = uint64_t(M) * uint64_t(H_kv) * uint64_t(num_splits);
-    sparse_attn_entry(G, D, cube_cores)
+    sparse_attn_entry(G, D, cube_cores, block_rows)
         .launch_persistent(stream, total_tasks, q, k_cache, v_cache, token_slots, gate, out, ws, M,
                            H_kv, S, int64_t(num_splits), softmax_scale, gate_stride_row,
-                           gate_stride_head);
+                           gate_stride_head, num_slots);
     if (num_splits > 1u) {
         const uint64_t o_off = qwen4_qsa::sparse_split_o_offset(cube_cores, G, D);
         const uint64_t ml_off = qwen4_qsa::sparse_split_ml_offset(cube_cores, G, D, total_tasks);

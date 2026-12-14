@@ -192,13 +192,13 @@ void qwen4_qsa_mqa_packed_topk(const at::Tensor &q, const at::Tensor &k,
                                      ptr(row_ends), ptr(out), ptr(workspace), M, N);
 }
 
-void qwen4_qsa_mqa_packed_topk_physical(
+void qwen4_qsa_mqa_packed_topk_physical_blocks(
     const at::Tensor &q, const at::Tensor &k, const at::Tensor &row_starts,
     const at::Tensor &row_ends, const at::Tensor &out, const at::Tensor &workspace,
     const at::Tensor &query_positions, const at::Tensor &sequence_ids,
     const at::Tensor &sequence_lengths, const std::optional<at::Tensor> &row_map,
     const at::Tensor &table, int64_t page_size) {
-    check_packed_topk(q, k, row_starts, row_ends, out, workspace, 2051);
+    check_packed_topk(q, k, row_starts, row_ends, out, workspace, qwen4_qsa::PhysicalBlocks::kStride);
     const auto dev = q.device();
     const auto M = q.size(0), N = k.size(0);
     check(query_positions, at::kInt, dev, {M});
@@ -228,7 +228,7 @@ void qwen4_qsa_mqa_packed_topk_physical(
                           sequence_ids, sequence_lengths, table})
         track(t, stream);
     track(row_map, stream);
-    qwen4_qsa_mqa_packed_topk_physical_launch(
+    qwen4_qsa_mqa_packed_topk_physical_blocks_launch(
         stream.stream(), cores, ptr(q), ptr(k), ptr(row_starts), ptr(row_ends), ptr(out),
         ptr(workspace), ptr(query_positions), ptr(sequence_ids), ptr(sequence_lengths), ptr(row_map),
         ptr(table), M, N, B, table.size(0), table.size(1), page_size);
@@ -286,6 +286,7 @@ void qwen4_qsa_mqa_paged_topk(const at::Tensor &q, const at::Tensor &k_cache,
                                     u32(Hq), u32(D), u32(page_size), u32(topk));
 }
 
+template <bool BlockRows>
 void qwen4_qsa_sparse_attn(const at::Tensor &q, const at::Tensor &k_cache,
                            const at::Tensor &v_cache, const at::Tensor &token_slots,
                            const at::Tensor &out, const at::Tensor &workspace,
@@ -308,7 +309,12 @@ void qwen4_qsa_sparse_attn(const at::Tensor &q, const at::Tensor &k_cache,
     check(token_slots, at::kInt, q.device());
     TORCH_CHECK_VALUE(token_slots.dim() == 2 && token_slots.size(0) == M,
                       "token_slots must be [M, S]");
-    const int64_t S = token_slots.size(1);
+    if constexpr (BlockRows) {
+        TORCH_CHECK_VALUE(token_slots.size(1) == qwen4_qsa::PhysicalBlocks::kStride &&
+                              H_kv * D <= 65535 && k_cache.size(0) <= INT32_MAX,
+                          "expected packed physical block rows and uint16 KV pitch");
+    }
+    const int64_t S = BlockRows ? qwen4_qsa::PhysicalBlocks::kTokens : token_slots.size(1);
     check(out, at::kBFloat16, q.device(), {M, Hq, D});
     check(workspace, at::kByte, q.device());
 
@@ -359,7 +365,7 @@ void qwen4_qsa_sparse_attn(const at::Tensor &q, const at::Tensor &k_cache,
     qwen4_qsa_sparse_attn_launch(stream.stream(), cube_cores, vector_cores, ptr(q), ptr(k_cache),
                                  ptr(v_cache), ptr(token_slots), gate_ptr, ptr(out), ptr(workspace),
                                  M, H_kv, S, u32(G), u32(D), f32(softmax_scale), gate_stride_row,
-                                 gate_stride_head);
+                                 gate_stride_head, BlockRows, k_cache.size(0));
 }
 
 void qwen4_qsa_fp4_fake_quant_kv(const at::Tensor &x, const at::Tensor &out) {
@@ -759,18 +765,21 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("qwen4_qsa_mqa_packed_topk(Tensor q, Tensor k, Tensor row_starts, Tensor row_ends, "
           "Tensor(a!) out, Tensor(b!) workspace) -> ()",
           &qwen4_qsa_mqa_packed_topk);
-    m.def("qwen4_qsa_mqa_packed_topk_physical(Tensor q, Tensor k, Tensor row_starts, "
+    m.def("qwen4_qsa_mqa_packed_topk_physical_blocks(Tensor q, Tensor k, Tensor row_starts, "
           "Tensor row_ends, Tensor(a!) out, Tensor(b!) workspace, Tensor query_positions, "
           "Tensor sequence_ids, Tensor sequence_lengths, Tensor? row_map, Tensor table, "
           "int page_size) -> ()",
-          &qwen4_qsa_mqa_packed_topk_physical);
+          &qwen4_qsa_mqa_packed_topk_physical_blocks);
     m.def("qwen4_qsa_mqa_paged_topk(Tensor q, Tensor k_cache, Tensor page_table, "
           "Tensor context_lens, Tensor(a!) out, Tensor(b!) workspace, int max_model_len, "
           "int page_size, int rows_per_request=1) -> ()",
           &qwen4_qsa_mqa_paged_topk);
     m.def("qwen4_qsa_sparse_attn(Tensor q, Tensor k_cache, Tensor v_cache, Tensor token_slots, "
           "Tensor(a!) out, Tensor(b!) workspace, float softmax_scale, Tensor? gate=None) -> ()",
-          &qwen4_qsa_sparse_attn);
+          &qwen4_qsa_sparse_attn<false>);
+    m.def("qwen4_qsa_sparse_attn_blocks(Tensor q, Tensor k_cache, Tensor v_cache, Tensor blocks, "
+          "Tensor(a!) out, Tensor(b!) workspace, float softmax_scale, Tensor? gate=None) -> ()",
+          &qwen4_qsa_sparse_attn<true>);
     m.def("qwen4_qsa_fp4_fake_quant_kv(Tensor x, Tensor(a!) out) -> ()",
           &qwen4_qsa_fp4_fake_quant_kv);
     m.def("qwen4_qsa_logical_to_physical(Tensor logical_indices, Tensor sequence_ids, Tensor "
