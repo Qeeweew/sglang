@@ -1,14 +1,14 @@
-# 性能定位与 PMU 汇总
+# Locate the limiting resource
 
-## 先确认计时对象
+## Set the measurement boundary
 
-单 kernel 看 `Task Duration(us)`。一串任务同时记录任务时间和、首尾跨度和依赖关系。多流并发时按关键路径解释。设备任务稳定、间隙变大时查 host 供给、同步和通信。应用延迟还包含排队等成本。
+Use task duration for one kernel. For a stage, retain the sum of task times, first-to-last span and stream dependencies. For concurrent streams, follow the critical path. If device time is stable but gaps between launches grow, inspect host submission, communication and synchronization. Measure user-visible latency separately.
 
-固定产物、设备、实际形状分布、核数、布局、工作集、预热和计时边界。先验数值，分离 JIT 和首次分配。要比较改动时保持条件一致，关注波动。已有可复用基线时先核对摘要和口径。用户只要当前性能时不反复跑旧版本。
+Pin device, artifact, input distribution, dtype, layout, groups, cache state and warmup. Exclude compilation and setup unless they are part of the requested latency. Validate any existing baseline against the current input and scope. When only current performance is requested, report it directly.
 
-## 采集和离线分析
+## Capture and reduce
 
-在已取得设备的环境里运行。按需选择一组计数器，每次采集使用独立目录。普通 msprof 和 `msprof op` 是不同入口。以下示例使用 CANN 9.1，其他版本先检查 `msprof --help`。
+Use an assigned device and independent output directories. Check `msprof --help` for the installed release. The examples use CANN 9.1. Ordinary msprof exports include an op summary. The separate `msprof op` workflow has different instrumentation.
 
 ```bash
 msprof --output="$PROFILE_DIR" --task-time=on --aic-metrics=PipeUtilization \
@@ -17,48 +17,51 @@ msprof --output="$MEM_DIR" --task-time=on --aic-metrics=MemoryAccess \
   --sys-hardware-mem=on --sys-hardware-mem-freq=100 python3 "$WORKLOAD"
 ```
 
-从技能目录调用[离线脚本](../scripts/pmu.py)。指定一个导出的 CSV、唯一内核子串、实际预热次数和目标次数。脚本只读文件，输出 JSON。先用原始时间戳确认预热、抽查与正式调用的边界，尤其要排除计时后的校验调用。
+Run the [offline reducer](../scripts/pmu.py) from the skill directory. Select a unique operator substring, the exact number of matching warmup tasks to drop, and the expected remaining count. Check timestamps against the measured window first. Extra validation calls after the window must be excluded.
 
 ```bash
 python3 scripts/pmu.py "$OP_SUMMARY_CSV" --kernel "$KERNEL" --skip "$WARMUPS" --expect "$COUNT"
 ```
 
-按一次采集、单设备、单流、单内核、每行一个设备任务使用。多 rank、同名多流、task ID 回绕或按核拆行时，先按进程、设备、流、迭代和时间窗消歧。若导出字段缺失、无效或为 UINT64_MAX，保留未知。脚本不会把两个时间窗的字节数与时间混合。
+Use one capture, rank, device, stream and kernel with one row per device task. Resolve duplicate names, task ID wraparound or per-core rows before reduction. Treat missing counters and sentinel values as unavailable. The script reports JSON and keeps different captures separate.
 
-| 要判断什么 | 选择指标 | 读法 |
+| Question | Counter group | Inspect |
 |---|---|---|
-| 哪个引擎占时长 | PipeUtilization | 看绝对 µs、占角色活跃时间的比例和占任务时间的比例 |
-| 发射量、片内搬运 | ArithmeticUtilization、MemoryL0、MemoryUB | 用独立的形状与字节计算核对补齐、重复、转置和尾块 |
-| UB 争用 | ResourceConflictRatio | 结合 [Bank/BG 排布](aiv-microarch.md) 和只换地址的实测 |
-| GM 与缓存 | MemoryAccess、L2Cache、Memory | 区分核侧请求、搬运端点与命中事件。核对平台是否支持 |
-| 物理 HBM | 系统硬件内存采样 | 同一时刻合计各控制器，限定连续且仅执行目标工作的窗口 |
+| Which engine dominates? | PipeUtilization | Absolute time, fraction of role time and fraction of total task time |
+| How much work was issued? | ArithmeticUtilization, MemoryL0, MemoryUB | Cross-check against shapes, padding, repeats and transformations |
+| Is UB contention plausible? | ResourceConflictRatio | Vary one [address phase](aiv-microarch.md) while holding work constant |
+| What traffic reaches the core interface? | MemoryAccess, L2Cache, Memory | Separate endpoint DMA, requests and cache hits. Check device support |
+| How much reaches HBM? | System memory counters | Sum controllers at each timestamp over an isolated window |
 
-同一角色用 `Σ引擎时间 / Σ角色时间`，整任务用 `Σ引擎时间 / Σ任务时间`。不同引擎可以并行。比较时保留分子，忙碌比例变高可能由任务缩短或搬运变慢引起。Scalar 含等待与发射背压。平均活跃时间与任务时间的差值可用于筛查尾波，需再核对各组任务量和结束时间。
+For a role, use `sum(engine time) / sum(role time)`. For task occupancy use `sum(engine time) / sum(task duration)`. Keep the absolute numerator. Occupancy can increase because the kernel got shorter or because transfers got slower. Different engines overlap. Scalar time includes stalls and issue backpressure. Check the last worker when average role time falls well below elapsed time.
 
-## 算出每层的带宽预算
+## Compute the budget
 
-1. 唯一有效数据只计数学输入与输出。按指令计量时另计重复读取、补齐、每个读者、写回和工作区再读取。一次 GM 中转会产生两次访问。片内 L1→L0 另列。
-2. CANN 9.1 arch2201 的 MemoryAccess 中，标签 `datas(KB)` 按 KiB 换算。用 GM→L1、GM→UB、UB→GM、L0C→GM 核对指令载荷。另用 AIC/AIV 的 `read/write_main_memory_datas` 统计核侧读写。两套计数覆盖相同路径，禁止相加。请求粒度、标量访问和通知可能使两者略有差异。
-3. 用系统计数器单独验 HBM。只统计首尾都在窗口内的完整间隔，报告覆盖率。短任务可连续回放延长窗口。数据库的时间戳、计数单位与控制器数按当前 SDK 的 HbmModel 核对。注册地址涉及主机内存时另看 DDR 和互连。
-4. `hit / (hit + miss_allocate)` 只覆盖相应事件。被旁路或未分配的请求可能不在分母。命中率不足以判断端口饱和，导出 N/A 时不据此估命中率。使用[同方向、同读写比例的实卡参考](copy.md)，把读、写和合计分开。
+Count useful work, issued work and bytes per memory level separately. Count matrix FMA as two FLOPs. Include padding and reloaded operands in issued work. An intermediate GM buffer contributes one write and every subsequent read. L1 → L0 transfers count against MTE1 separately.
 
 ```text
-GB/s        = bytes / (us × 1e3)
-TFLOP/s     = FLOPs / (us × 1e6)
-计算时间下界 = 补齐后的发射 FLOPs / 同精度实测 FLOP/s
-搬运时间下界 = 该层实际字节 / 同条件实测 bytes/s
+GB/s                     = bytes / (microseconds × 1e3)
+TFLOP/s                  = FLOPs / (microseconds × 1e6)
+compute service estimate = issued FLOPs / measured FLOP/s at matching precision
+memory service estimate  = bytes at this level / measured bytes/s for this access mix
 ```
 
-矩阵 FMA 计 2 FLOP，区分有效量与发射量。共享同一引擎的需求先合并。独立且可重叠的阶段取最大值，再检查串行依赖和首尾成本。若某引擎累计服务时间固定，`有效 FLOPs / 该时间` 给出只改善重叠时的条件上界。布局、并发和缓存会改变该时间。
+Combine demand on the same engine. Take the maximum over independent resources and check loop dependencies, fill and drain using [pipeline design](pipelines.md). With fixed service time on a pipe, useful FLOPs divided by that time bounds what overlap alone can deliver. Layout changes or contention can change the service time itself.
 
-## 用最小实验区分瓶颈
+### Separate core traffic, L2 and HBM
 
-| 观测 | 下一步 |
+- CANN 9.1 arch2201 MemoryAccess labels transfer counts as KB but scales them as KiB. Compare GM → L1, GM → UB, UB → GM and L0C → GM against expected DMA payload. Use the AIC/AIV `read/write_main_memory_datas` counters for a separate view of core-side requests. Adding the two views double-counts traffic. Request granularity, Scalar accesses and notifications can explain small differences.
+- Measure HBM at the controllers. Include complete sampling intervals wholly inside the time window, report coverage and match units and channel count against the installed HbmModel. Repeat short workloads continuously if necessary. Account for host DDR separately when accessing mapped host memory.
+- `hit / (hit + miss_allocate)` describes only the selected events. Bypass can change the denominator. Leave N/A unavailable. A high hit ratio says little about cache-port saturation. Compare read, write and aggregate rates against [matched microbenchmarks](copy.md).
+
+## Choose the next experiment
+
+| Observation | Discriminating test |
 |---|---|
-| MTE2 忙、Cube 空 | 比较连续、跨步与 ND2NZ。检查实际字节、对齐、下一块是否已入队、L1 是否过晚归还 |
-| MTE1 忙 | 分开看 L0A 和 L0B 的搬运、转换与重复读取，核对 512 B 分形地址 |
-| L2 命中高仍慢 | 保持载荷，分别改步长、活跃组数和交接深度。用独立地址并发读写估计可达吞吐 |
-| 两端都不忙 | 查 Scalar 是否先等再发、生产者是否迟到、共享区是否过早复用，分开看首轮和稳态 |
-| 单个等待变短，整核没变快 | 沿链观察后续等待和多次交接的总间隔，检查最慢组是否改变 |
+| MTE2 is busy while Matrix waits | Compare contiguous, strided and ND2NZ loads. Check alignment, prefetch issue and L1 release |
+| MTE1 is busy | Count L0A and L0B loads separately. Verify transpose, reuse and fractal addresses |
+| L2 hits are frequent but progress is slow | Keep payload fixed. Vary working set, group pitch, active groups or handoff depth separately |
+| Several engines are idle | Trace the first missing ready token, blocking Scalar wait or delayed buffer return |
+| One wait shrinks but elapsed time barely changes | Check downstream waits and the interval across several consecutive completions |
 
-必要时在单独的诊断副本中保留同一拓扑和握手，分别去掉一侧计算或替换为已准备的输入。核对编译器没有消除被测路径。空握手与完整核的差值不能作为单条 flag 的延迟。各角色的等待会重叠，也可能与已发出的 DMA 重叠。用[生命周期与时间戳](pipelines.md)定位，用未插桩任务验收。
+For diagnosis, isolate one stage in a scratch build while preserving the relevant topology and handoffs. Verify that the compiler retained the work. A wait can include producer latency, queuing and unrelated concurrent work. Differences between a handshake-only probe and a full kernel cannot isolate one flag's latency. Validate the final result without instrumentation.

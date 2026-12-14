@@ -4,15 +4,13 @@
 import argparse
 import csv
 import ctypes as C
-import hashlib
 import json
-import os
 import random
-import subprocess
 from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
+from bench_runtime import build, loaded, require
 
 # Numeric order matches enum Op in copy_bw.asc.
 L1 = ("gm_l1", "nd_nz", "nd_batch", "gm_tile")
@@ -119,50 +117,6 @@ def cases(suite):
                     yield Case(op, kb, slots=slots, ring_kib=512)
 
 
-def compile_kernel(out):
-    src = Path(__file__).with_suffix(".asc").resolve()
-    # Preserve the source used for this run alongside the compiler output.
-    (out / src.name).write_bytes(src.read_bytes())
-    src = out / src.name
-    (out / Path(__file__).name).write_bytes(Path(__file__).read_bytes())
-    commands = [
-        [
-            "bisheng",
-            "-O3",
-            "-std=c++17",
-            "-x",
-            "asc",
-            "--npu-arch=dav-2201",
-            "--cce-aicore-only",
-            "--cce-auto-sync=off",
-            "-c",
-            str(src),
-            "-o",
-            "transfer.rel.o",
-        ],
-        [
-            "ld.lld",
-            "-m",
-            "aicorelinux",
-            "-Ttext",
-            "0",
-            "--no-mmap-output-file",
-            "transfer.rel.o",
-            "-o",
-            "transfer.o",
-        ],
-    ]
-    (out / "compiler.txt").write_text(subprocess.check_output(["bisheng", "--version"], text=True))
-    for cmd in commands:
-        subprocess.run(cmd, check=True, cwd=out)
-    return (out / "transfer.o").read_bytes()
-
-
-def require(code):
-    if code != 0:
-        raise RuntimeError(f"AscendCL error {code}")
-
-
 def reference(case, source):
     """Return the expected final panel as bytes, including NZ or L0 layout."""
     b = case.kib * K
@@ -183,17 +137,10 @@ def reference(case, source):
     return np.ascontiguousarray(nd).view(np.uint8).reshape(b)
 
 
-def run(args, out, binary, plans):
+def run(args, out, kernel, plans):
     import torch
-    import torch_npu
 
-    torch.npu.set_device(0)
-    torch.set_num_threads(1)
-    stream = C.c_void_p(torch.npu.current_stream().npu_stream)
-    acl = C.CDLL("libascendcl.so")
-    handle, fn = C.c_void_p(), C.c_void_p()
-    require(acl.aclrtBinaryLoadFromData(binary, C.c_size_t(len(binary)), None, C.byref(handle)))
-    require(acl.aclrtBinaryGetFunction(handle, b"transfer", C.byref(fn)))
+    stream, acl = kernel.stream, kernel.acl
     groups = args.groups
 
     def pitch(c):
@@ -214,21 +161,13 @@ def run(args, out, binary, plans):
     a, z, elapsed = C.c_void_p(), C.c_void_p(), C.c_float()
     for event in (a, z):
         require(acl.aclrtCreateEvent(C.byref(event)))
-    meta = {
-        "device": torch.npu.get_device_name(0),
-        "torch": torch.__version__,
-        "npu": torch_npu.__version__,
-        "visible": os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
-        "args": vars(args),
-        "binary_sha256": hashlib.sha256(binary).hexdigest(),
-    }
-    (out / "env.json").write_text(json.dumps(meta, indent=2))
     torch.npu.synchronize()
 
     def launch(c, n, verify=False):
         b = c.kib * K
         mask = c.ring_kib // (c.kib * c.stride) - 1
-        params = (C.c_uint64 * 14)(
+        kernel(
+            groups,
             x.data_ptr() + c.offset,
             v.data_ptr() + c.offset,
             y.data_ptr(),
@@ -243,11 +182,6 @@ def run(args, out, binary, plans):
             c.stride,
             pitch(c),
             verify,
-        )
-        require(
-            acl.aclrtLaunchKernelWithHostArgs(
-                fn, groups, stream, None, params, C.c_size_t(C.sizeof(params)), None, C.c_size_t(0)
-            )
         )
 
     def verify(c, n):
@@ -317,7 +251,6 @@ def run(args, out, binary, plans):
                     print(json.dumps({"case": c._asdict(), "round": r, "ms": ms}), file=log)
     for event in (a, z):
         require(acl.aclrtDestroyEvent(event))
-    require(acl.aclrtBinaryUnLoad(handle))
     with (out / "summary.csv").open("w") as f:
         w = csv.writer(f)
         w.writerow(
@@ -358,6 +291,7 @@ if __name__ == "__main__":
     for case in plans:
         case.validate()
     dest = Path(args.out).resolve()
-    dest.mkdir(parents=True)
-    run(args, dest, compile_kernel(dest), plans)
+    build(dest, __file__)
+    with loaded(dest, "transfer", args) as kernel:
+        run(args, dest, kernel, plans)
     print(dest / "summary.csv")

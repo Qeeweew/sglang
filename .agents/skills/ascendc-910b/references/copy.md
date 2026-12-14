@@ -1,45 +1,52 @@
-# 搬运指令选型与实卡微测
+# Select and measure data movement
 
-## 先按布局选指令
+## Select by source and consumer layout
 
-| 路径 | 起点 | 最容易忽略的参数 |
+| Path | Start with | Verify |
 |---|---|---|
-| GM → L1，布局不变 | `asc_copy_gm2l1` 连续或多 burst | 三参长度用 B。六参要确认指针重载 |
-| GM → L1，ND 输入 | `asc_copy_gm2l1_nd2nz` | N、D、源行距、NZ 列距和多矩阵步长分别推导。实测单矩阵和批量两种发射 |
-| GM → L0A/B | `asc_copy_gm2l0a/b` | 已符合操作数布局且很少复用时试。计入无法常驻 L1 造成的重读 |
-| L1 → L0A/B | `asc_copy_l12l0a/b`、`_trans`、Load3D | 核对分形内顺序与分形之间的次序。Load3D 核对 fmatrix、channel、起点、扩展尺寸和转置 |
-| GM ↔ UB | `asc_copy_gm2ub`、`asc_copy_ub2gm` | 优先合并物理连续区间。变步长时分别记录每 burst 有效长度、gap 和指令数 |
+| GM → L1, unchanged layout | `asc_copy_gm2l1` | Three arguments use bytes. Six arguments depend on pointer type |
+| GM → L1, ND input | `asc_copy_gm2l1_nd2nz` | N, D, source pitch, NZ column pitch, matrix count and matrix stride |
+| GM → L0A/B | `asc_copy_gm2l0a`, `asc_copy_gm2l0b` | Operand format, repeat limit, and reload cost if reuse through L1 is lost |
+| L1 → L0A/B | Load2D, `_trans` or Load3D overloads of `asc_copy_l12l0a/b` | Fractal order, transpose, start, extent, channels and feature-map state |
+| GM ↔ UB | `asc_copy_gm2ub`, `asc_copy_ub2gm` | Contiguous bytes per burst, gaps, count and tail access |
 
-**容易静默出错的重载。** 在 CANN 9.1 / arch2201 上，下面两条 GM→L1 调用的后四个参数含义不同。以 FP16 为例，普通 DMA 按 32 B 块计，Load2D 每次取一个 16×16 分形，即 512 B。先核对 `asc/include/c_api/cube_datamove/cube_datamove.h` 及 `asc/impl/c_api/instr_impl/npu_arch_2201`。
+### Overload trap
+
+On CANN 9.1 arch2201, the following calls select different instructions. Both copy eight 512 B regions, skipping 512 B between them, provided the FP16 data already has the required layout. Inspect the installed [C API declarations and implementation](links.md) when changing pointer type.
 
 ```cpp
-// dst and src are half pointers. Copy 8 rows of 512 B, skipping 512 B per row.
+// dst and src are half pointers. The void-pointer overload uses 32 B blocks.
 asc_copy_gm2l1(static_cast<__cbuf__ void *>(dst), static_cast<__gm__ void *>(src),
-               8, 16, 16, 0);   // n_burst, len_burst, src_gap, dst_gap
-asc_copy_gm2l1(dst, src, 0, uint8_t(8), 2, 0);  // base_idx, repeat, src_stride, dst_gap
+               8, 16, 16, 0);  // burst count, length, source gap, destination gap
+// The typed overload uses 512 B FP16 fractals.
+asc_copy_gm2l1(dst, src, 0, uint8_t(8), 2, 0);  // base index, count, source stride, destination gap
 ```
 
-起点能对齐不代表后续行都对齐。逐行检查 `(base + i * pitch) % 512`。分形步长表达不了任意字节间距，Load3D 也有自己的输入布局约束。画出前两个分形和换列后的地址，再用非对称数据校验。不要仅用常数填充或只验最终总和。
+Write the addresses of two successive fractals and the first after a column change. Check `(base + row * pitch) % 512` across the panel. A fractal stride cannot express arbitrary byte gaps. Load3D has its own input layout contract. Verify element order with asymmetric data.
 
-## 选择起测点
+A three-argument `asc_copy_gm2ub` on this target truncates the byte count to whole 32 B blocks. A 34 B transfer moves 32 B. For a partial block use a supported aligned-copy interface with the actual source length and room for destination padding. Never round up into unreadable source memory.
 
-下表是 910B3、CANN 9.1、FP16、20 组 1C2V 的**热数据参考**。每组每次 64 KiB，单侧 AIV 各 32 KiB，表中是全卡单向有效 TB/s。L1→L0 重复使用已载入的面板，GM→L0 复用同一源块。各行独立测量，不能叠加成一个 kernel 的峰值。
+## Choose a starting point
 
-| 路径 | 实测量级 | 选择建议 |
+Hot FP16 reference rates on a 910B3 with CANN 9.1, 20 groups of one AIC and two AIVs, 64 KiB per group per transfer. Each active AIV handles 32 KiB. Each row measures one direction in isolation. GM → L0 rereads a fixed source. L1 → L0 reuses an already loaded panel.
+
+| Path | Approximate chip-wide TB/s | When to test it |
 |---|---:|---|
-| GM→L1 连续 / 分形 | 4.8 / 4.8 | 已排好布局时先测连续搬入 |
-| GM→L1 ND2NZ 单矩阵 / 分批 | 3.7 / 3.7 | 先看基址与行宽，再调 batch |
-| GM→L0A / L0B | 5.6 / 4.5 | 分别对照直接读与 L1 复用 |
-| L1→L0A / L0B | 8.9 / 4.5 | 测试范围内 2D、分形转置和 3D 接近，A/B 端口应分开建模 |
-| GM→UB / UB→GM | 5.4 / 3.8 | 分开记读写，再测并行 |
+| GM → L1 continuous / fractal | 4.8 / 4.8 | Layout is already usable |
+| GM → L1 ND2NZ single / batched | 3.7 / 3.7 | Source needs conversion |
+| GM → L0A / L0B | 5.6 / 4.5 | Little reuse, suitable source format |
+| L1 → L0A / L0B | 8.9 / 4.5 | Measure A and B separately. Tested 2D, transpose and 3D paths were close within each destination |
+| GM → UB / UB → GM | 5.4 / 3.8 | Measure one-way service before testing overlap |
 
-- **对齐和连续长度。** 在本次扫描中，64 KiB ND2NZ 的输入起点偏移 32 B 时约 0.92 TB/s，512 B 对齐约 3.7 TB/s。普通连续读差异小得多。隔行读先试每段至少 512 B，过短的 burst 即使总量很大也可能很慢。避免为了对齐而读取无效地址。
-- **L2 并发。** 热工作集、独立地址、AIC 读与两侧 AIV 拷贝并发时，2 读 1 写合计实测约 7 TB/s，读约 4.65、写约 2.32。该值只适合相近比例和指令。需要中转时再测真实 ready/free 交接，分别扫块大小与槽数。单独提高某一引擎忙碌率可能只会增加排队。
-- **工作集。** 计算所有参与组同时触达的读写区总量，区分重复读取、独立输出和共享环。用热环、轮转大环和 HBM 计数核对缓存影响。怀疑跨核地址集中时单独改变每组 pitch，测量后再决定是否加 padding。偶数倍步长本身不能证明冲突。对仅使用一次的流式数据可测试 SDK 支持的 bypass，保留热共享区策略不变。
+**Alignment.** In a 64 KiB ND2NZ test with 256 FP16 columns, a 32 B shift from a 512 B aligned source reduced throughput from about 3.7 to 0.92 TB/s. Plain contiguous copies were much less sensitive. For strided reads, test contiguous segments of at least 512 B where the layout permits. Keep useful bytes constant when comparing alternatives.
 
-## 如何复跑
+**Concurrency.** With hot independent AIC reads and AIV copies, a 2:1 read/write workload sustained about 7 TB/s combined, around 4.65 read and 2.32 write. This is a measured operating point. Use comparable directions, transfer sizes and core counts. With a real producer-consumer link, sweep slot count and transfer size together. Small handoffs can remain issue-bound even with more slots.
 
-在已分配的单卡环境中加载 CANN，准备 `bisheng`、`ld.lld`、AscendCL、NumPy、PyTorch 和 torch_npu。使用项目要求的设备租约与可见卡设置。以下路径相对技能目录。每次指定新输出目录，脚本只使用逻辑卡 0。
+**Working set.** Count all simultaneously active inputs, outputs and shared slots. Compare a hot ring with a rotating large ring and check HBM counters. To test address concentration, vary the per-group pitch alone. Verify the effect of a power-of-two stride before attributing a slowdown to conflicts. For streaming inputs, evaluate supported bypass policies separately from the shared workspace.
+
+## Reproduce
+
+Use the project's device reservation procedure. Load CANN with `bisheng`, `ld.lld`, AscendCL, NumPy, PyTorch and torch_npu available. Run from the skill directory with one assigned device visible. Use a new output directory per run.
 
 ```bash
 python3 scripts/copy_bw.py --suite smoke --groups 1 --out /tmp/asc-smoke
@@ -48,7 +55,7 @@ python3 scripts/copy_bw.py --suite l2 --ops v_copy mix_copy mix_nz --out /tmp/as
 python3 scripts/copy_bw.py --suite relay --out /tmp/asc-relay
 ```
 
-- [copy_bw.py](../scripts/copy_bw.py) 编译[独立内核](../scripts/copy_bw.asc)。`smoke` 每条路径一个形状，`scale` 固定 64 KiB 配合 `--groups` 扫核数，`all` 包含 cube、l2 和 relay。大工作集扫描会分配约 1 GiB 设备张量和额外主机缓冲，资源有限时先用 `--ops` 缩小范围。
-- `v_copy` 用 1/2 个 UB 槽转发，`v_rw` 读写独立地址。`mix_copy` 增加独立 AIC 读，`mix_nz` 让 AIC 做 ND2NZ。`relay` 和 `relay_nz` 让 AIC 消费 AIV 实际写出的数据，扫描 1–4 个 GM 槽，UB 仍为双槽。
-- 每个形状在计时外校验数据。L0 用单位矩阵乘和 FIX 导出。校验失败先修正地址和事件。计时使用同流设备事件，预热后打乱顺序。复现实测可用 `--mib 128 --rounds 11`。单次过短时增大 `--mib` 检查吞吐是否稳定。
-- 看 `summary.csv` 的中位数和 P10/P90。`kib` 是每组每次每条路径的 KiB，`cols` 是 FP16 元素数，`stride` 为源步长倍数，`offset` 为源起点偏移字节。`read/write/mte1` 是一次发射的有效字节数，`TBs` 是该行各项之和除以时间。MTE1 的一次预装和纯写的初始填充计入时间，不计入循环字节。基准只给目标条件下的可达值，切换 dtype、核数或工作集后重新测量。
+- [copy_bw.py](../scripts/copy_bw.py) builds the [standalone kernel](../scripts/copy_bw.asc). Use `smoke` for one shape per path, `scale` for 64 KiB with variable `--groups`, and `all` for the cube, L2 and relay sweeps. The largest ring uses about 1 GiB of device tensors plus host storage. Use `--ops` to narrow the sweep.
+- `v_copy` forwards data using one or two UB slots. `v_rw` uses independent read and write sources. `mix_copy` adds concurrent AIC reads. `mix_nz` uses AIC ND2NZ. In `relay` and `relay_nz` the AIC consumes actual AIV output with one to four GM slots and two UB slots.
+- The probe checks values outside timing. It exposes L0 through multiplication by an identity matrix and FIX. Use `--mib 128 --rounds 11` for the reference settings. Check stability by varying work per launch.
+- In `summary.csv`, `kib` is KiB per group per leg per iteration. `cols` counts FP16 elements, `stride` is a source pitch multiplier and `offset` is a source byte offset. `read`, `write` and `mte1` are payload bytes per launch. `TBs` divides their sum by median device time. Compare P10 and P90. The timing includes any initial panel fill, which is excluded from loop payload.

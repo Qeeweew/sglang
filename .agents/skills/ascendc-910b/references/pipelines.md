@@ -1,75 +1,111 @@
-# 用 event ID 控制多级流水
+# Design the pipeline around the limiting engine
 
-## 先画槽位的生命周期
+## 1. Set a target interval
 
-给每个资源单独编号。一次 L1 面板加载可以供多次 L0 操作数加载，GM 环可以有三个槽而 UB 只有两个。用各层实际生产次数计算槽号，跳过空块时两端要跳过同一代。
+The initiation interval (II) is the time between consecutive tiles entering the same stage in steady state. A good schedule keeps the limiting engine supplied with ready inputs and free output space. Faster stages have slack. Spending that slack on a larger transfer, an earlier prefetch or less synchronization can improve the whole kernel.
 
-本地事件由角色、源管线、目标管线、ID 共同标识。相同方向上未消费的代次用不同 ID。反向归还可以复用同一个数字。arch2201 常见本地 ID 是 0–7，核对所用 API 的范围和框架占用。跨核 flag 单独分配。
+Choose one unit of progress, such as a completed output tile per worker. Measure or estimate the service demand on every engine **per unit**. Add work sharing a pipe, including separate operand loads and tail padding. Account for the common L2 port budget at the actual read/write mix. For concurrent workers, compare chip-wide traffic against chip-wide bandwidth.
 
-| 缓冲 | 数据就绪 | 可覆盖的最早时刻 | 示例 ID |
+```text
+resource bound    = max(service time required on each shared resource)
+recurrence bound  = max(dependency loop latency / tiles advanced by that loop)
+target II         ≥ max(resource bound, recurrence bound)
+elapsed for N     ≈ first completion + (N − 1) × measured II
+```
+
+The last line assumes a regular stream. Measure startup, drain and load imbalance separately for short or irregular work. A wait that includes concurrent work is already part of the schedule. Adding it as a service demand would count time twice.
+
+| What interrupts the limiting engine? | First change to test |
+|---|---|
+| Input arrives late | Start its DMA, address calculation or upstream compute earlier |
+| Output space is occupied | Move the last read earlier, or keep another generation live |
+| No instruction is queued | Move independent issue before a blocking Scalar wait |
+| Every tile is busy but slow | Cut redundant transfers, improve instruction shape or reuse data |
+| One worker finishes much later | Check tail widths, assignment periodicity and partial waves |
+
+## 2. Draw a schedule before allocating buffers
+
+Suppose a load takes 3 time units, Vector takes 5, and a store takes 2. With serialized stages each tile takes 10. To keep Vector busy, start a computation every 5 units. Here is one feasible plan with independent input and output buffers. Intervals are half open.
+
+| Tile | MTE2 writes input | Vector reads input and writes output | MTE3 reads output |
 |---|---|---|---|
-| L1 双槽 | MTE2 → MTE1 | 最后一次 MTE1 读取后，MTE1 → MTE2 | 面板序号 % 2 |
-| L0A / L0B | MTE1 → M | 最后一次 MMAD 使用后，M → MTE1 | 独立管理用 0–1 和 2–3 |
-| L0C | M → FIX | FIX 消费后，FIX → M | 累加器槽号 |
-| UB 输入 | MTE2 → V | V 最后读取后，V → MTE2 | 输入槽号 |
-| UB 输出 | V → MTE3 | MTE3 读完后，MTE3 → V | 输出槽号 |
+| 0 | [0, 3) | [3, 8) | [8, 10) |
+| 1 | [5, 8) | [8, 13) | [13, 15) |
+| 2 | [10, 13) | [13, 18) | [18, 20) |
 
-`set_flag` 排在生产引擎的末次相关访问之后，`wait_flag` 放在消费引擎的第一次冲突访问之前。两句在源码中相邻也能保留异步发射。避免用循环内的 `pipe_barrier(PIPE_ALL)` 把独立引擎一起排空。同一引擎的 RAW、WAR、WAW 仍须按指令合同处理。
+At time 5, MTE2 must start input 1 while Vector still reads input 0. With only one input slot, MTE2 waits until 8 and Vector goes idle from 8 to 11. At time 8, Vector must start output 1 while MTE3 still reads output 0. A single output slot also creates a gap. Two input slots and two output slots remove both conflicts. Vector stays busy from 3 to 18. The three tiles finish in 20 units.
 
-## 可直接套用的双缓冲
+**Change the bottleneck and redo the calculation.** For load/compute/store costs of 6/3/2, target II is 6. Schedule loads at 0, 6, 12 and computations at 6, 12, 18. The input lives for 9 units and the output for 5. Two input slots and one output slot suffice in this ideal schedule. The goal is now back-to-back MTE2 transfers.
 
-下面是 UB 直接转发的最小调度。两个槽各有一个 ready 和反向 free，地址互不重叠。示例只处理完整块，`bytes` 是 32 B 的正整数倍。完整实现见 [vector_io](../scripts/copy_bw.asc)。
+## 3. Derive the number of live generations
+
+For each physical buffer, mark the start of the first write and the completion of the last read. Count overlapping intervals, including accesses in neighboring tiles. For regular round-robin reuse with fixed lifetime L, start with `depth = ceil(L / II)`. Include handoff latency if it delays safe reuse. Verify the exact timeline for variable tails, multiple readers and aliasing.
+
+- With in-place computation, extend the input lifetime through the last output DMA. In the first example, two shared slots would have exactly zero slack at reuse.
+- Track each level independently. One L1 panel may feed several L0 chunks. Three GM slots can feed two UB slots. Size each ring from its own live range and advance its index only when its producer actually runs.
+- If the required slots do not fit, change tiling, shorten a lifetime or move a reuse boundary. Extra slots consume capacity and may increase cache pressure. They cannot make a saturated pipe process more bytes per cycle.
+
+## 4. Encode only the necessary ordering
+
+A local event is identified by the actor, source pipe, destination pipe and numeric ID. Give simultaneously outstanding generations on the same directed pipe pair distinct IDs. Opposite directions can reuse a number. Check reserved IDs and the selected API's range on the target SDK. Local IDs 0–7 are common on arch2201. Cross-core flags have a separate protocol.
+
+| Storage | Ready edge | Reuse edge and release point |
+|---|---|---|
+| UB input | MTE2 → V | V → MTE2 after the last vector read |
+| UB output | V → MTE3 | MTE3 → V after the last store reads UB |
+| L1 panel | MTE2 → MTE1 | MTE1 → MTE2 after the final operand load |
+| L0A/B | MTE1 → M | M → MTE1 after the last consuming MMAD |
+| L0C | M → FIX | FIX → M after the accumulator is consumed |
+
+Put a set after the last relevant producer operation, and the wait immediately before the first conflicting consumer access. Consecutive set and wait instructions on different pipes can still allow the Scalar front end to issue later work. A full-pipe barrier in the steady loop discards that freedom.
+
+The first example translates to the following schematic issue loop. The variables `input` and `output` denote separate, non-overlapping UB regions. The operation helpers issue asynchronous instructions.
 
 ```cpp
 for (uint32_t i = 0; i < count; ++i) {
-    const uint32_t s = i & 1u;
-    const auto id = ::event_t(s);
-    if (i >= 2)
-        wait_flag(PIPE_MTE3, PIPE_MTE2, id);
-    asc_copy_gm2ub(ub[s], src[i], bytes);
-    set_flag(PIPE_MTE2, PIPE_MTE3, id);
-    wait_flag(PIPE_MTE2, PIPE_MTE3, id);
-    asc_copy_ub2gm(dst[i], ub[s], bytes);
-    if (i + 2 < count)
-        set_flag(PIPE_MTE3, PIPE_MTE2, id);
+    auto s = i % InDepth;
+    auto t = i % OutDepth;
+    auto in_id = ::event_t(s);
+    auto out_id = ::event_t(t);
+
+    if (i >= InDepth)
+        wait_flag(PIPE_V, PIPE_MTE2, in_id);
+    load(input[s], i);
+    set_flag(PIPE_MTE2, PIPE_V, in_id);
+
+    if (i >= OutDepth)
+        wait_flag(PIPE_MTE3, PIPE_V, out_id);
+    wait_flag(PIPE_MTE2, PIPE_V, in_id);
+    compute(output[t], input[s]);
+    if (i + InDepth < count)
+        set_flag(PIPE_V, PIPE_MTE2, in_id);
+    set_flag(PIPE_V, PIPE_MTE3, out_id);
+
+    wait_flag(PIPE_V, PIPE_MTE3, out_id);
+    store(i, output[t]);
+    if (i + OutDepth < count)
+        set_flag(PIPE_MTE3, PIPE_V, out_id);
 }
 ```
 
-- 首次使用免等 free，只有后续会复用才发布 free。深度为 D，N 个块应有 N 对 ready、`max(N-D, 0)` 对 free。另一种协议是预置 D 个 free、每轮归还、末尾消费剩余 D 个。两套边界条件不要混用。
-- 加入 Vector 后，拆为表中的 UB 输入和输出两条链。稳态同时搬入 i+1、计算 i、写回 i−1。若原地覆盖，归还输入必须等最后一个读者，包括 MTE3。
-- 末次写出仍需退休。退出前按入口要求完成剩余引擎工作。全管线屏障不会替你消费多发的事件。
-- 910B 的三参 `asc_copy_gm2ub` 对字节数做整块截断。34 B 只会搬 32 B。尾部用支持实际长度的对齐接口，保护源边界和 UB 补齐区。
+The first write to each slot skips the reuse wait. A producer sends a reuse token only for an actual successor. For N tiles and depth D, expect N ready pairs and `max(N − D, 0)` reuse pairs per resource. An alternative is to seed D free tokens, return one per tile and drain D at exit. Use one consistent protocol. Retire final outstanding instructions according to the entry contract. A barrier cannot consume a leftover flag.
 
-## AIC 内部与 FIXPIPE
+If Vector does no work on these bytes, the last UB reader is MTE3. Use MTE2 → MTE3 and the reverse reuse edge. See `vector_io` in [the runnable probe](../scripts/copy_bw.asc).
 
-先排入下一片 GM→L1，再让 MTE1 等当前片。最后一次 L1→L0 取数发完就排入 L1 的 free，避免等整个矩阵乘结束。L0 的 free 则必须覆盖最后一次使用它的 MMAD。常驻操作数保持到最后一个复用者。对跨 K 累加，只有首段初始化 L0C。
+## 5. Apply the same reasoning across engines and cores
 
-MMAD 与 FIXPIPE 可以显式双向同步，或在指令和遍历顺序允许时使用 UnitFlag。910B 上一个可验证的连续累加模式是中间 MMAD 用 2，末次用 3，对应 FIX 用 3。先核对目标 SDK、矩阵遍历方向、FIX 输出模式、累加范围和单元数量。每个发布单元都要有对应的搬出，特别是部分行和最后一组。UnitFlag 只覆盖该协议内的关系，L0 操作数复用、共享 GM 归还和跨核就绪仍需单独处理。
+**Cube.** If MTE2 limits progress, release L1 when the last MTE1 read completes, even if MMAD is still running on L0. If Matrix limits progress, preload L0 for the next MMAD and overlap FIX with another accumulator. Keep reused operands live. Reset an accumulator only on the first reduction chunk. Avoid assigning the same MTE1 → M event to independent live A and B transfers.
 
-## 1C2V 共享 GM
+**UnitFlag.** An eligible MMAD/FIX sequence can use the hardware unit protocol. An arch2201 pattern uses MMAD flag 2 on intermediate chunks, 3 on the final chunk and a matching FIX flag 3. Verify traversal order, output mode and the number of published and consumed units, especially for partial rows. Otherwise retain explicit M ↔ FIX events. L1, L0 operands and cross-core output publication still need their own ordering.
 
-[可运行示例](../scripts/copy_bw.asc)用 mode 2 让两个 AIV 各写半片，AIC 读整片。深度 D 为 1–4，`s = generation % D`，本例用 `s` 表示 ready，用 `4+s` 表示 free。不同拓扑需重新核对广播、汇合与可用编号。
+**One AIC and two AIVs.** In the probe's mode-2 relay, the AIVs write disjoint halves of GM slot `s = generation % D`. Each publishes ready ID `s` on MTE3. The AIC waits for both producers, copies to L1 and releases ID `4+s` on MTE2 if another write will occur. Each AIV can prefetch into a free UB slot before waiting to overwrite GM. This example uses D from 1 to 4. Verify participation and fanout for other modes. A lane with no valid tail elements may still owe a notification.
 
-| 时刻 | 两个 AIV | AIC |
-|---|---|---|
-| 预取 | 确认 UB 已归还，先发下一块 MTE2 | 可先排入已就绪的计算 |
-| 交接 | 复用 GM 前等 free，MTE3 写完后各发 ready | 等本代 ready，再发 MTE2 |
-| 归还 | 不再使用的 GM 槽无需等 free | MTE2 读完即可发 free，后续计算使用 L1 副本 |
+**Scalar.** Inspect `WaitEventImpl` for the installed target. Some cross-core waits on dav_c220 lower to `wait_flag_dev` and block issue. Queue independent work before that point. Distinguish instruction submission, DMA completion and the peer's return from wait.
 
-- 若一侧尾部无有效数据，仍需参加约定的通知。只有生产和消费双方都能从相同元数据推导跳过时，才能一起省略。只有同槽的所有旧读者都已完成，才能借用另一条返回通知代替 free。
-- 检查 CANN `dav_c220` 的 `WaitEventImpl` 和生成指令。部分 `CrossCoreWaitFlag` 展开为 `wait_flag_dev`，会阻塞 Scalar。把不依赖这次通知的工作排在等待前。指令已提交、DMA 已完成、对端 wait 已返回，是三个不同的时刻。
-- 合并通知减少握手，也可能拖晚首块可见时间。增加槽数只增加前探深度。固定有效字节，分别测独立搬运、真实交接和不同槽数，检查每个槽的工作集与缓存压力。
+**Task boundaries.** When independent rows repeatedly drain and refill, move the next row's first stage ahead of the previous row's last consumer if the operands permit it. Keep both rows' live indices, output identities, tail widths and reduction states. Carry slot parity as `next_first = (first + produced_tiles) % D`. Reset only after a complete drain. Preserve the reduction order within each row.
 
-## 让流水跨越任务边界
+## 6. Validate that the gap closed
 
-若每行都有两次连续填充和两次连续排空，可把下一行首段插到本行末次消费前。先确认两行不共享仍在使用的操作数，再为下一行准备独立索引和掩码。保存上一行的输出地址、有效宽度和待归约状态，直到最后一次返回。每行内部保持原有数学顺序。
+Trace 0, 1, D−1, D, D+1, several wraps, odd and even tails, inactive lanes and partial final waves. Check every live slot and each outstanding token. Test changed-input replay. For periodic work of period P and assignment step S, a worker visits only `P / gcd(P, S)` phases. Check late workers separately.
 
-双槽从 0 开始，奇数块结束后下一行从 1 开始。提前发射时用 `next_first = (first + live_tiles) % D`，即使跨行也延续代次。只有排空后才能重置。若行长、任务归属或参与核改变，生产、消费、预取和输出地址必须使用同一映射。
-
-固定步长分配任务时，若行长模式周期为 P、每组跨行步长为 S，组内只能遍历 `P / gcd(P,S)` 个相位。先统计各组实际块数和结束时间。可在完整波次内轮换成组任务，保持属于同一行的协作关系，尾波单独验证。
-
-## 排错顺序
-
-1. 枚举 0、1、D−1、D、D+1、多轮、奇偶切换、单边无效和不满一波。核对每个 ID 的生产、消费、下一次覆盖与最终 outstanding 数量。
-2. 挂起先查是否出现双方先等再发、尾轮少发、等待了没有后继的 free。偶发错值先查数据覆盖和 DMA 边界，再查 mask、原子与矩阵状态。
-3. 在诊断副本上用 `get_sys_cnt()` 包围现有等待，分别看首轮、稳态、跨行、排空及最慢参与者。不要在采样点插入全屏障。等待缩短时，检查下一个等待与连续多次交接的总间隔。最终用未插桩内核验收。
+Use a diagnostic copy to timestamp existing waits with `get_sys_cnt()` without inserting new full barriers. Measure several consecutive starts or completions of the limiting stage. A shorter wait can simply move the stall to the next input. Confirm the change with uninstrumented elapsed time and [absolute pipe times](profiling.md).

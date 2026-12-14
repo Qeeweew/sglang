@@ -1,95 +1,43 @@
-# 910B 硬件编程模型
+# Ascend 910B execution model
 
-## 执行模型
+The target is arch2201. An AI Core operating in Cube mode (AIC) and a vector core (AIV) have separate local storage and execution resources. Scalar issues instructions into queues. Issuing a copy does not imply that its bytes are ready. A previously issued operation can keep running while Scalar waits.
 
-Ascend 910B 的目标架构为 arch2201。Cube 与 Vector 使用分离的执行资源；Scalar 负责控制流和指令发射，多个硬件引擎异步执行各自工作。
+## Follow a tile
 
-| 角色/引擎 | 工作 | 相关资源 |
-|---|---|---|
-| AIC | 矩阵执行角色 | L1、L0A、L0B、L0C，矩阵与相关搬运流水 |
-| AIV | 向量执行角色 | UB，Vector、Scalar 与相关搬运流水 |
-| Scalar / S | 循环、分支、地址、寄存器设置、引擎指令发射 | Scalar 寄存器和控制状态 |
-| MTE2 | 从 GM 导入数据到 UB 或 L1 | 输入缓冲区 |
-| MTE1 | 从 L1 导入或变换矩阵操作数到 L0A/B | 矩阵输入缓冲区 |
-| Matrix / M | MMAD 矩阵乘与累加 | L0A/B 输入、L0C 累加器 |
-| Vector / V | 向量算术、转换、比较、归约等 | UB |
-| MTE3 | 从 UB 导出数据到 GM | 输出缓冲区 |
-| Fixpipe / FIX | 从 L0C 导出结果，执行相应转换和布局处理 | L0C、GM |
+| Role | Input | Compute | Output |
+|---|---|---|---|
+| AIC | GM → MTE2 → L1 → MTE1 → L0A/B | Matrix multiplies L0A and L0B into L0C | FIX transfers or converts the accumulator to GM or L1 |
+| AIV | GM → MTE2 → UB | Vector operates on UB | MTE3 writes UB to GM |
 
-上表描述常用编程路径。具体指令的地址空间、dtype 与格式支持从目标 SDK 的 arch2201 分支查询。
+These are common paths. Some formats also support direct GM → L0 transfers. Check the actual overload, alignment and instruction for the target architecture in the [SDK](links.md). Transfers with the same engine name on separate cores can contend for the same cache or memory interface.
 
-Scalar 执行一条 C++ 调用，通常是在对应引擎上发出指令。后续语句执行时，前面的 DMA 或计算可能仍在进行。引擎间的数据依赖通过事件建立。
+A mixed 1C2V kernel can have the AIVs prepare future inputs while the AIC computes and returns earlier results. The two roles can exchange data through a shared GM workspace with a publication and reuse protocol. A hot workspace still consumes cache bandwidth. Count each write and each reader.
 
-## AIC/AIV 协作
+## Scope and capacity
 
-mixed 入口可使用 `__mix__(1, 2)` 表达一个 AIC 与两个 AIV 的协作组，通过 `ASCEND_IS_AIC` 和 `ASCEND_IS_AIV` 区分角色。
+| Address space | Scope | Common usable budget on arch2201 | C++ qualifier |
+|---|---|---:|---|
+| GM | Device or mapped memory | Allocation size | `__gm__` |
+| L2 | Shared cache | Depends on device and other users | Accessed through the memory path |
+| UB | Per AIV | 192 KiB − 256 B = 196,352 B | `__ubuf__` |
+| L1 | Per AIC | 512 KiB − 256 B = 524,032 B | `__cbuf__` |
+| L0A, L0B | Per AIC, separate | 65,536 B each | `__ca__`, `__cb__` |
+| L0C | Per AIC | 131,072 B | `__cc__` |
 
-三个角色可以同时处理不同代次的数据。例如 AIV 准备下一块数据时，AIC 计算当前块。角色间的交接需要明确的共享存储、发布协议与资源归还条件。
+Check the SDK's `include/utils/base/sys_constants.h`. Subtract any extra scratch, alignment gaps and runtime reservations. Pointers into different local spaces can have the same numeric offset. Local memory on another core is a different allocation.
 
-910B3 常见配置为 20 AIC 与 40 AIV（AIV 主频约 1.80 GHz，`get_sys_cnt()` 频率 50 MHz，1 tick ≈ 36 AIV cycles）。prepare 阶段查询可用能力，选择本入口的 worker 预算。AIV-only、AIC-only 和 mixed 分别按其 launch ABI 解释 grid；mixed 的任务映射以完整协作组为单位。
+- **UB.** Reason about the three 64 KiB banks and the alternating 256 B bank-group phases at the time of each access. See [vector layout](aiv-microarch.md).
+- **L1 and L0.** Match the input layout of the next instruction. A contiguous ND matrix and a sequence of packed 16×16 FP16 fractals can have identical byte counts and different element order.
+- **L2 and HBM.** Separate chip-wide core requests from controller bytes. Registered host memory also involves host DDR and the interconnect. Check the platform's cache policy before using bypass aliases or hints.
 
-block ID、sub-block ID 与协作组的对应关系也由执行模式决定。在 host launch 和 device 地址计算中使用同一套映射。
+## Launch geometry
 
-## 存储层级
+A common 910B3 has 20 AICs and 40 AIVs. Query available resources at preparation time. For the bundled 1C2V probe, the AIC group is `GetBlockIdx()`, the AIV group is `GetBlockIdx() / 2`, and `GetSubBlockIdx()` selects the lane. Check the kernel type and launch ABI before reusing this mapping. An AIV-only launch counts vector cores directly.
 
-| 空间 | 物理量级 | CANN arch2201 常规可用预算 | 地址限定符 |
-|---|---:|---:|---|
-| GM | 实际设备或映射地址空间 | 按实际分配 | `__gm__` |
-| L2 Cache | 全局访存缓存层 | 按设备规格 | 由访存路径使用 |
-| UB | 每 AIV 192 KiB | 192 KiB − 256 B = 196352 B | `__ubuf__` |
-| L1 | 512 KiB | 512 KiB − 256 B = 524032 B | `__cbuf__` |
-| L0A | 64 KiB | 65536 B | `__ca__` |
-| L0B | 64 KiB | 65536 B | `__cb__` |
-| L0C | 128 KiB | 131072 B | `__cc__` |
+Use one consistent mapping for the host grid, all device roles, future prefetch addresses and workspace offsets. See [development](development.md) for partial waves.
 
-容量常量可在 SDK `include/utils/base/sys_constants.h` 的 arch2201 分支核对。实际资源表还应纳入选用 API 的 scratch、保留区和对齐要求。
+## Units that affect scheduling
 
-UB、L1 与 L0 是显式规划的局部存储。需要注意两层关键物理特性：
-
-- 单 AIV 的 **192 KiB UB** 划分为 3 个 64 KiB 物理 Bank，Bank 内每 256 B 交替划分 BG0 和 BG1。分析异管线并发（MTE2/V/MTE3）和双源向量读写时，结合实际访问相位与冲突计数，细则见 [AIV 微架构与优化](aiv-microarch.md)。
-- **L2 Cache** 为各核共享。命中与驱逐影响物理 HBM 流量。若使用 `rtGetL2CacheOffset` 等旁路机制，先核对目标 SDK 的地址和缓存语义。可通过[工作集和步长扫描](copy.md)检查多核并发与地址分布的影响。GM 地址还可能指向注册 host memory，此时访问路径涉及 host DDR 和互连。
-
-## 常用数据路径
-
-```mermaid
-flowchart LR
-    G[GM] -->|AIV MTE2| UI[UB 输入]
-    UI -->|Vector| UO[UB 输出]
-    UO -->|AIV MTE3| O[GM]
-    G -->|AIC MTE2| L[L1]
-    L -->|MTE1| AB[L0A / L0B]
-    AB -->|MMAD| C[L0C]
-    C -->|Fixpipe| O
-```
-
-mixed 可通过具有明确所有权的 GM workspace 交接数据。为每条交接边标出生产完成、消费开始、末次读取和允许覆盖的时刻。
-
-不同层级的资源可以在不同时间归还：
-
-- UB 输入在 Vector 最后读取完成后归还。
-- UB 输出在 MTE3 读取完成后归还。
-- GM 交接区在消费者导入片上存储完成后归还。
-- L1 在 MTE1 最后读取完成后归还。
-- L0A/B 在 MMAD 消费完成后归还。
-- L0C 按 MMAD/FIX 发布与消费协议归还。
-
-## 并行的四个层级
-
-| 层级 | 重叠方式 | 依赖机制 |
-|---|---|---|
-| 同一角色的硬件引擎 | MTE2 导入下一块，V/M 计算当前块，MTE3/FIX 导出上一块 | 本地 pipe event、独立缓冲区 |
-| 同一 mixed 组的 AIC/AIV | 不同角色处理不同代次 | 跨核 flag、共享区所有权 |
-| 多个 block/协作组 | 分配独立任务，persistent 循环处理后续任务 | 任务映射、分片与必要的交接协议 |
-| host 与多个 stream/任务 | 准备、搬运、设备执行重叠 | stream event、异步资源生命周期 |
-
-Graph 记录并重放任务依赖，减少提交成本。kernel 内部的引擎关系仍由 device 程序的资源与同步决定。
-
-## 流水吞吐模型
-
-先按共享引擎合并每个 tile 的服务需求。理想稳态间隔接近最长服务阶段：
-
-`interval ≈ max(T_MTE2, T_compute, T_store, 其他共享资源服务时间)`
-
-总时间还包含首轮填充、尾轮排空、串行依赖、Scalar 发射、资源争用和负载不均。多个生产者共同发布数据时，由最晚到达者决定消费开始时间。
-
-例如 load=4、compute=7、store=3 个抽象时间单位，串行每块14，理想稳态间隔7。处理3块约为 `4+7+3+2×7=28`。这说明流水同时影响稳态吞吐和短任务的填充/排空占比。
+- A 32 B DMA block, a 256 B full-width vector repeat and a 512 B FP16 matrix fractal describe different interfaces. Conversion and reduction instructions can use different input and output footprints.
+- On the tested 910B3, `get_sys_cnt()` is a 50 MHz system timer. At 1.8 GHz, a tick spans 36 core cycles. Frequency can change. Prefer PMU core cycles for instruction throughput and use the system timer for longer intervals.
+- Compare a per-core byte count with per-core bandwidth. Use aggregate bytes for chip-wide throughput. Add service demands on the same pipe before deriving the [target tile interval](pipelines.md).

@@ -1,60 +1,59 @@
-# AIV 微架构标定与通用向量优化
+# Vector throughput and UB layout
 
-本页整理 Ascend 910B3（`arch2201` / `dav-c220-vec`，CANN 9.1.0）真机实测得到的 AIV 向量指令特征、UB 物理 Bank 排布原则、`PIPE_V` 消屏障方法论及通用 Tiling 经验。具体数值随芯片档位与 SDK 版本略有差异，关键边界应在目标设备上复核。
+## Estimate service time
 
-## 硬件标定口径
+Start with the number of **native repeats** the instruction issues. A full 256 B arithmetic repeat usually covers 64 FP32 elements or 128 FP16 elements. The two conversions below each process 64 elements. Count reduction inputs. A partial final mask can still occupy a repeat.
 
-- **AIV 核与时钟**：910B3 含 40 个 AIV 核，主频约 `1.80 GHz`；系统计数器 `get_sys_cnt()` 频率 `50 MHz`（`1 tick ≈ 36 AIV cycles`）。
-- **UB 两级物理组织**：单核 `192 KiB`（SDK 常规可用 `196,352 B`）：
-  - **一级物理 Bank**：3 个 `64 KiB` 物理 Bank —— Bank 0 `[0x00000, 0x10000)`、Bank 1 `[0x10000, 0x20000)`、Bank 2 `[0x20000, 0x30000)`。
-  - **二级 Bank Group（BG）**：Bank 内每 `256 B` 交替划分两个 Bank Group —— `(addr & 511) == 0` 为 **BG0**，`(addr & 511) == 256` 为 **BG1**。
-- **吞吐口径**：下文指令吞吐统一折算为 **`cyc / f32-rep`**（处理 64 个 FP32 或等效 128 个 FP16 元素所需 AIV 周期，标定块约 `8064` 元素 = `126` FP32 repeats = `63` FP16 repeats）。
+The table gives steady-state slopes measured with 1 and 40 active AIVs on Ascend 910B3 with CANN 9.1. Entries are cycles **per native repeat on one AIV**, rounded to the supported rate. Use the fast layout described below. Fixed costs, DMA, waits and short dependent instruction chains must be accounted for separately.
 
-## 向量指令吞吐、原地写与精度边界
+| Instruction family | FP32 cycles | FP16 cycles | Elements per cycle, FP32 / FP16 |
+|---|---:|---:|---:|
+| `vabs`, `vadds`, `vmuls`, `vadd`, `vsub`, `vmax`, `vmin`, `vsubrelu` | 1 | 1 | 64 / 128 |
+| `vmul`, square, `vaxpy` | 1 | 1 | 64 / 128 |
+| `vrec`, `vrsqrt` | 1 | 1 | 64 / 128 |
+| `vexp`, `vdiv`, `vsqrt` | 2 | 4 | 32 / 32 |
+| `vmadd`, `vmla` with accumulator reuse | 4 | 4 | 16 / 32 |
+| `vcmax`, `vcmin` (value only), `vcadd` | 7 | 7 | ≈9.14 / ≈18.29 |
 
-### 吞吐与指令选型
+For 8,064 elements, FP32 `vexp` issues 126 repeats at 2 cycles each. FP16 issues 63 repeats at 4 cycles each. Both need about 252 service cycles. FP16 can reduce transfer volume even when it leaves that compute time unchanged.
 
-| 指令 / 模式 | dtype | 实测吞吐 (`cyc / f32-rep`) | 工程结论 |
-| :--- | :---: | :---: | :--- |
-| `vabs` / `vmuls` / `vadds` / `vsubrelu` / `vaxpy` | FP32 | `1.01` | 64 lanes/cyc，满发射 |
-| `vmul`（异 BG 或同源平方 `b*b`） | FP32 | `1.01` | 64 lanes/cyc |
-| `vrsqrt` / `vrec` | FP32 | `1.01` | 满发射，但仅约 8.3–8.5 bit 精度 |
-| `vexp` / `vdiv` / `vsqrt` | FP32 | `2.01` | 32 lanes/cyc（SFU 管线），24-bit 精确 |
-| `vexp` / `vdiv` / `vsqrt` | **FP16** | **`2.01`** | **与 FP32 共用 32-lane SFU，不快 2 倍且精度显著下降，避免用 FP16 跑 SFU** |
-| `vmul` / `vaxpy` / `vabs` / `vsubrelu` / `vadds` / `vmuls` | FP16 | `0.51` | 128 lanes/cyc，2× FP32 吞吐 |
-| `vrsqrt` / `vrec` | FP16 | `0.51` | 128 lanes/cyc，仅约 8.3 bit 精度 |
-| `vconv_f322f16` / `vconv_f162f32` | 混合 | `0.51` / `1.01` | 128 / 64 elems/cyc（往返含屏障约 `1.82`） |
-| `vmadd`（广播 FMA） | FP32 / FP16 | `3.01` / `1.51` | 可对照 `vmul + vadds`（`2.02`），核对舍入 |
-| `vmla`（连续同 dst 累乘加） | FP32 / FP16 | `6.00` / `3.00` | 强 RAW 延迟，可对照 `vmul + vaxpy` |
-| `vcmax` / `vcmin`（规约求最值） | FP32 | `7.01` | 开销极高，避免放入热循环做范围判断 |
-| `pipe_barrier(PIPE_V)` | 通用 | `+21 ~ +29 cyc / 次` | VALU 后约 `+21~23 cyc`，SFU 后约 `+28~29 cyc` |
+- **Conversion.** FP32 → FP16 round-to-nearest takes about `ceil(R / 2)` cycles for R repeats. The steady rate is 128 elements/cycle. FP16 → FP32 takes about R cycles, or 64 elements/cycle.
+- **Fixed cost.** With a Vector barrier after every instruction, the fitted intercept increased by about 20 cycles for `vabs` and 28 for `vexp`. Accumulator tests included a barrier and had about 26 fixed cycles per iteration. Apply fixed costs per instruction where relevant, not per repeat.
+- **Numerics.** `vrec` and `vrsqrt` are approximate. Check the error budget, zeros, signs, subnormals, infinities and NaNs before using them. Changing precision, replacing division with multiplication by a reciprocal, or splitting a fused operation may change rounding. Keep the caller's numerical contract.
 
-### 原地写（In-place）与近似指令精度
+## Predict address conflicts
 
-- **原地写**：单源指令（`vabs`、`vexp`、`vsqrt`）原地覆盖零惩罚；双源指令（如 `vmul(a, a, a)`）有轻微惩罚（约 `+0.06 cyc/rep`），热循环优先异地写。
-- **低精度近似边界**：
-  - FP32 `vrsqrt` / `vrec` 最大相对误差约 `3.27e-3` / `2.85e-3`（`x=1` 返回 `0.998047`），不满足 `1e-3` 级 FP32 精度。
-  - FP32 `vrsqrt` + 1 步 Newton-Raphson 精度约 `1.57e-5`（16-bit），但总耗时 5–6 cyc，反而慢于精确 `vdiv + vsqrt`（4 cyc）。
-  - FP16 `vrsqrt` 仅适合 BF16 或能吸收偏置的场景；即便补 1 步标准或残差 NR，舍入误差仍超过 `2^-10`（`~1.25e-3`），且 `|x| > 65504` 溢出。
-  - FP16 `vexp(-x)` 误差可达 `8.5e-3` 且与 FP32 同速，直接升 FP32 计算更优。
-  - 特殊值注意：FP32 `vrsqrt`/`vrec` 对 `0` 输出 `inf`，对极小正规/次正规数可能溢出或归零，对负数输出 `nan` 或负倒数。
+For aligned full repeats on this target, use three 64 KiB UB banks as the placement model. Within each bank the 256 B phase is `(offset_bytes >> 8) & 1`. Track the actual addresses used in each repeat. For stride s in 32 B blocks, repeat j starts at `base + 32 * s * j`. A stride of 8 flips phase every repeat. A stride of 0 keeps it fixed.
 
-## UB 的 Bank 和 Bank Group
+| Access pattern | Observed cycles per native repeat for either type |
+|---|---|
+| `vmul`, distinct inputs | 1 for opposite source phases, 2 for equal phases. A same-source square measured 1 |
+| `vaxpy` | 1 when input and accumulator phases differ, 2 when they match |
+| `vmadd` or `vmla`, all operands advancing | 4 with mixed phases, 6 with all three equal |
+| Same operations, second source repeat stride 0 | 4 with opposite first-source and accumulator phases, 5 with equal phases |
 
-先画同一时刻各引擎访问的区间，再看 Bank。只在生命周期重叠时争用才会拖慢吞吐。用 `ResourceConflictRatio` 观察 `aiv_vec_bank_cflt_ratio` 和 `aiv_vec_bankgroup_cflt_ratio`，同时看绝对耗时。它们描述 Vector 相关计数，不能单独证明 DMA 顺畅。
+Start by separating simultaneous MTE2 writes, Vector accesses and MTE3 reads across banks. Disjoint byte ranges can still contend. For two advancing sources, try shifting one by 256 B. For a broadcast source, follow the relative phase across repeats. Splitting at a multiple of 512 B preserves the starting phase. Recheck usable capacity and overlap after padding.
 
-- **不同引擎。** MTE2、Vector、MTE3 即使访问不相交的字节，也可能竞争同一物理 Bank。优先把同时活跃的读写分开。跨 64 KiB 边界时逐段检查。若更小的 tile 会多发指令和握手，同时测大块方案。
-- **双源读取。** 对齐的 256 B 访问可用 `(offset >> 8) & 1` 估算 BG 相位。先试两源错开 256 B，再核对每个 repeat 的步长。广播源不动、另一源每次前进 256 B 时，起点错开只能改变相撞的轮次。可试展开常量或复制互补相位的常量，计入额外 UB 成本。
-- **拆分。** 要保留原 BG 相位时，切点选 512 B 的倍数。若两个源都翻转，先检查相对相位再决定是否需要调整。不要为了降低冲突比例盲目拆小原本连续的 DMA。
+Validate with `ResourceConflictRatio`, absolute Vector time and kernel time. The vector conflict counters alone cannot establish DMA utilization. A smaller tile can reduce conflicts yet introduce more loads and handshakes.
 
-## Vector 依赖与屏障
+## Protect dependencies
 
-裸 API 且关闭 auto-sync 时，不能假定相邻 Vector 指令会自动处理 RAW。过去的 910B3 标定观察到 VALU 和 SFU 写回延迟不同，小 repeat 和尾块尤其敏感。固定等待拍数不能替代同步合同。
+With manual synchronization, retain the required barriers for RAW, WAR and WAW hazards. Interleave independent branches or stages when possible. For disjoint halves, consider `op1(L), op1(H), op2(L), op2(H)` if dependencies permit. A throughput measurement cannot establish a safe producer-to-consumer delay. Test the shortest repeat count, partial masks and long streams after any scheduling change.
 
-1. 先保留必要屏障，确保数值正确，再把无依赖分支或下一槽的准备工作穿插进来。可尝试按两个独立半片排成 `op1(L) → op1(H) → op2(L) → op2(H)`。核对两半的真实依赖和 BG 相位。
-2. 移除屏障前检查指令顺序、读写覆盖、别名和编译选项。无法证明依赖得到满足时保留同步。验证最短 repeat、混合指令、尾掩码与长流，避免只测最大块。
-3. 把 `MTE3 → V` 的输出复用等待放在首次覆盖前，把 `V → MTE2` 的输入归还放在末次读取后。见[事件协议](pipelines.md)。
+## Recalibrate on the target
 
-## 选择 tile 和核数
+Use the same single-device setup as the [copy probe](copy.md). Install msprof and use Python 3.10+ with NumPy, PyTorch and torch_npu. From the skill directory, choose a new output directory for each run.
 
-按启动开销、每核有效工作量和可容纳的并发槽位选起点，短任务也测部分核。覆盖 `workers × tile` 及左右相邻长度、素数长度、单块和空块。尾部使用满足实际长度的 API，配合哨兵值检查越界。精度近似、改写 FMA 或变更归约顺序前核对数值合同。
+```bash
+python3 scripts/vector_rate.py --cores 1 --ops abs mul exp convert --out /tmp/asc-rate
+python3 scripts/vector_rate.py --cores 40 --out /tmp/asc-rate-full
+```
+
+[The driver](../scripts/vector_rate.py) builds [the AIV kernel](../scripts/vector_rate.asc), checks output values, and profiles paired launches with PipeUtilization. It reads hardware cycles directly. For each repeat count R, divide `aiv_total_cycles` by the number of active blocks and compute
+
+```text
+cost(R) = median((cycles_2048 − cycles_256) / (2048 − 256))
+cost(R) ≈ fixed + cycles_per_repeat × R + odd_repeat_cycles × (R mod 2)
+```
+
+Pairing removes one-time setup, transfers and drain. Fitting across repeat counts separates per-iteration costs from sustained throughput. The odd term captures the conversion tail and the alternating cost of some broadcasts. In `rates.csv`, dtype is the input type. Phase bit 0 selects the second source's starting phase, bit 1 selects the destination's, and the first source starts at phase 0. Check residuals and repeatability before using a simple rate. For a common 64-element basis use `cycles_per_64`.

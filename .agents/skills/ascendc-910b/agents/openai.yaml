@@ -1,3 +1,3 @@
 interface:
   display_name: "Ascend C · 910B"
-  short_description: "裸 Ascend C 算子、事件流水、搬运微测与 msprof 分析"
+  short_description: "Tune Cube, Vector and DMA pipelines on Ascend 910B"
