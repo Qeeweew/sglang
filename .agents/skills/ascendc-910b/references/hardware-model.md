@@ -46,8 +46,8 @@ block ID、sub-block ID 与协作组的对应关系也由执行模式决定。�
 
 UB、L1 与 L0 是显式规划的局部存储。需要注意两层关键物理特性：
 
-- **UB 物理分区**：单 AIV 的 192 KiB UB 划分为 **3 个 64 KiB 物理 Bank**，Bank 内每 **256 B** 交替划分 **BG0 / BG1**。异管线并发（MTE2/V/MTE3）和双源向量读写需按 Bank 与 BG 隔离，否则易触发显著冲突，细则见 [AIV 微架构与优化](aiv-microarch.md)。
-- **L2 Cache 与旁路机制**：L2 为全局访存缓存层，命中与驱逐直接影响物理 HBM 流量。910B 支持通过 runtime 接口（如 `rtGetL2CacheOffset`）为指定 GM 指针叠加旁路别名偏移，让一次性流式流量绕过 L2 分配；同时 L2 内部多 Slice/Bank 并发对多核大 2 的幂次步长敏感，设计共享区步长时需规避别名冲突。GM 地址还可能指向注册 host memory，此时访问路径涉及 host DDR 和互连。
+- 单 AIV 的 **192 KiB UB** 划分为 3 个 64 KiB 物理 Bank，Bank 内每 256 B 交替划分 BG0 和 BG1。分析异管线并发（MTE2/V/MTE3）和双源向量读写时，结合实际访问相位与冲突计数，细则见 [AIV 微架构与优化](aiv-microarch.md)。
+- **L2 Cache** 为各核共享。命中与驱逐影响物理 HBM 流量。若使用 `rtGetL2CacheOffset` 等旁路机制，先核对目标 SDK 的地址和缓存语义。可通过[工作集和步长扫描](copy.md)检查多核并发与地址分布的影响。GM 地址还可能指向注册 host memory，此时访问路径涉及 host DDR 和互连。
 
 ## 常用数据路径
 

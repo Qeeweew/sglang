@@ -1,3 +1,3 @@
 interface:
-  display_name: "AscendC 910B"
-  short_description: "910B 硬件编程模型、裸 API 模板开发、流水设计与 profiling"
+  display_name: "Ascend C · 910B"
+  short_description: "裸 Ascend C 算子、事件流水、搬运微测与 msprof 分析"
