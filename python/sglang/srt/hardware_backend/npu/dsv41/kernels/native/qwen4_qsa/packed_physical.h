@@ -11,7 +11,7 @@ template <typename Rank> struct Writer {
     // Bank 0: reuse the retired score tile for page DMA and expansion offsets.
     // Keep 4096 page bases resident across all groups owned by this AIV. Move
     // filter IDs to the unused end of bank 2 so scoring cannot clobber them.
-    static constexpr uint32_t kStage = Rank::ub_scores;
+    static constexpr uint32_t kStage = 0u;
     static constexpr uint32_t kGather = kStage + Shape::kStageBytes;
     static constexpr uint32_t kLane = kGather + Shape::kNBytes;
     static constexpr uint32_t kStride = Rank::ub_filt_ids;
@@ -26,11 +26,13 @@ template <typename Rank> struct Writer {
     static constexpr uint32_t kLogical = Rank::ub_sum;
     static constexpr uint32_t kPageIndex = kLogical + Shape::kNBytes;
     static constexpr uint32_t kPhysical = kPageIndex + Shape::kNBytes;
-    static constexpr uint32_t kCompare = kPhysical + Shape::kNBytes;
+    static constexpr uint32_t kCompare = kPhysical + Shape::kNBytes + kVecBlockBytes;
     static constexpr uint32_t kResult = kCompare + Shape::kNBytes;
     static constexpr uint32_t kValid = kResult + Shape::kOutBytes;
     static constexpr uint32_t kMask = kValid + Shape::kMaskBytes;
     static_assert(kMask + Shape::kMaskBytes <= Rank::ub_merge);
+    static_assert(is_bg(kLogical, 0) && is_bg(kCompare, 1));
+    static_assert(is_bg(kLane, 0) && is_bg(kResult, 1));
 
     GM_ADDR positions;
     GM_ADDR sequence_ids;

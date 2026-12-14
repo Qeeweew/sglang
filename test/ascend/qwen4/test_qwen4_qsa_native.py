@@ -1362,6 +1362,48 @@ def test_qsa_mqa_packed_topk_scan_boundaries():
         assert torch.equal(actual.cpu(), ref)
 
 
+def test_qsa_mqa_packed_topk_score_ring():
+    """Wrap the GM and L0C rings independently across groups on the same core."""
+    from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+        qsa_expand_blocks_to_physical,
+        qsa_mqa_packed_topk,
+        qsa_mqa_packed_topk_physical,
+    )
+
+    stride = 16 * torch.npu.get_device_properties(torch.npu.current_device()).cube_core_num
+    rows, keys = 2 * stride + 5, 1793
+    # Core zero sees eight tiles, an empty group, then five rows on one AIV.
+    # Both halves of the dot product contribute exact, tile-dependent scores.
+    gen = torch.Generator().manual_seed(1729)
+    q = torch.zeros(rows, 4, 128, dtype=torch.bfloat16)
+    k = torch.zeros(keys, 128, dtype=torch.bfloat16)
+    q[:, :, ::64] = torch.randint(-4, 5, (rows, 4, 2), generator=gen)
+    k[:, ::64] = torch.randint(-37, 38, (keys, 2), generator=gen)
+    starts = torch.zeros(rows, dtype=torch.int32)
+    ends = torch.full_like(starts, keys)
+    ends[stride : stride + 16] = 0
+    ends[stride + 16 : 2 * stride] = 257
+    ends[-5:] = torch.tensor([0, 1, 511, 513, 1537])
+    scores = (q[:, :, ::64].float() @ k[:, ::64].float().T).relu().sum(1)
+    scores.masked_fill_(torch.arange(keys) >= ends[:, None], -torch.inf)
+    ref = scores.argsort(descending=True, stable=True)[:, :512].int()
+    ref.masked_fill_(torch.arange(512) >= ends[:, None], -1)
+
+    args = tuple(t.npu() for t in (q, k, starts, ends))
+    pos = (4 * ends + torch.arange(rows, dtype=torch.int32) % 4 - 1).npu()
+    seq = torch.zeros_like(pos)
+    length = torch.tensor([keys * 4 + 3], dtype=torch.int32, device="npu")
+    table = (torch.arange(keys * 4 + 3, dtype=torch.int32) + 64).view(1, -1).npu()
+    expected = qsa_expand_blocks_to_physical(
+        ref.npu(), pos, length, table, 4, 2048, sequence_ids=seq, page_size=64
+    )
+    for _ in range(2):
+        ids = qsa_mqa_packed_topk(*args, 512)
+        slots = qsa_mqa_packed_topk_physical(*args, pos, seq, length, table, page_size=64)
+        assert ids is not None and torch.equal(ids.cpu(), ref)
+        assert slots is not None and torch.equal(slots.cpu(), expected.cpu())
+
+
 def test_qsa_mqa_packed_topk_late_nonfinite():
     from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_packed_topk
 

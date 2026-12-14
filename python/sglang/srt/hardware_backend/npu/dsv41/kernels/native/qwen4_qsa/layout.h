@@ -297,9 +297,10 @@ QWEN4_QSA_API inline constexpr uint64_t mqa_paged_topk_ws_bytes(uint32_t cube_co
 
 
 // Packed QSA processes 16 queries of four heads each against 256 contiguous keys.
-// Each worker owns two FP32 Cube output tiles and never spills a row of logits.
+// GM handoff slots are independent of the two 64 KiB L0C accumulators.
+inline constexpr uint32_t kPackedScoreSlots = 3u;
 QWEN4_QSA_API inline constexpr uint64_t mqa_packed_topk_ws_bytes(uint32_t cube_cores) {
-    return uint64_t(cube_cores) * odd_16k_stride(2u * 64u * 256u * sizeof(float));
+    return uint64_t(cube_cores) * odd_16k_stride(kPackedScoreSlots * 64u * 256u * sizeof(float));
 }
 
 template <uint32_t Hq, uint32_t Dim, uint32_t PageSize, uint32_t TopK, bool Packed = false>
@@ -314,7 +315,7 @@ struct MqaPagedTopkPlan {
     static constexpr uint32_t kKTile = Packed ? 256u : mqa_paged_k_tile(Dim, PageSize);
     static constexpr uint32_t kDot = (kKTile >= 512u) ? 32u : 64u;
     static constexpr uint32_t kKTileReps = kKTile / kFp32VecElems;
-    static constexpr uint32_t kSlots = 2u;
+    static constexpr uint32_t kSlots = Packed ? kPackedScoreSlots : 2u;
     static constexpr uint32_t kPairFloats = 2u * TopK;
 
     // L1 / L0A / L0B / L0C: identical to MqaPagedPlan
@@ -347,9 +348,13 @@ struct MqaPagedTopkPlan {
 
     // Bank 0: MTE2 scores, IDs, threshold filter scratch, final output.
     // Move packed row sums to bank 1 so staging needs no extra GM space.
-    static constexpr uint32_t ub_scores = 0u;
-    static constexpr uint32_t ub_scores_end = align_up(kLocalQ * kHq * kKTile * 4u, 512u);
+    // Keep a contiguous DMA. Offset raw scores from the row sums by one
+    // Bank Group for the two in-place additions of heads 2 and 3.
+    static constexpr uint32_t ub_scores = Packed ? kVecBlockBytes : 0u;
+    static constexpr uint32_t ub_scores_end =
+        align_up(ub_scores + kLocalQ * kHq * kKTile * 4u, 512u);
     static constexpr uint32_t ub_sum = Packed ? kUbBankBytes : ub_scores_end;
+    static_assert(!Packed || (is_bg(ub_scores, 1) && is_bg(ub_sum, 0) && kKTile % 128u == 0u));
     static constexpr uint32_t ub_sum_end = align_up(ub_sum + kLocalQ * kScan * 4u, 256u);
     static constexpr uint32_t ub_ids = Packed ? ub_scores_end : ub_sum_end;
     static constexpr uint32_t ub_seq = align_up(ub_ids + kScan * 4u, 256u);

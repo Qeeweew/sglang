@@ -227,8 +227,9 @@ def _packed_topk(q, k, row_starts, row_ends, topk, physical):
         if op is None:
             return None
         cores = torch.npu.get_device_properties(q.device).cube_core_num
+        # Three FP32 score tiles per Cube core, with the same padding as the kernel.
         ws = _get_workspace(
-            q.device, f"qsa_packed_topk_{stream}", cores * _odd_16k(2 * 64 * 256 * 4)
+            q.device, f"qsa_packed_topk_{stream}", cores * _odd_16k(3 * 64 * 256 * 4)
         )
     else:
         op, ws = warmed
