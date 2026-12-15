@@ -100,6 +100,17 @@ def _npu_sparse_attention(
         qsa_sparse_attention as sparse_attention,
     )
 
+    if k_cache.dtype == torch.uint8 and k_cache.ndim == 2:
+        from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+            qsa_sparse_attention,
+            qsa_sparse_attention_blocks,
+        )
+
+        op = qsa_sparse_attention_blocks if physical_blocks else qsa_sparse_attention
+        return op(
+            q, k_cache, v_cache, token_slots, softmax_scale, output_gate=output_gate
+        )
+
     k_cache = _flatten_qsa_kv_cache(k_cache, "k_cache")
     v_cache = _flatten_qsa_kv_cache(v_cache, "v_cache")
     return sparse_attention(q, k_cache, v_cache, token_slots, softmax_scale)

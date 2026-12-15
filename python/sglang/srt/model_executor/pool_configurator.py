@@ -629,6 +629,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     n * (model_config.head_dim + model_config.v_head_dim) * num_layers
                 ) // scale_block_size
 
+        if _is_npu and envs.SGLANG_NPU_QSA_FP4_KV.get():
+            from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+
+            if parse_qsa_profile(model_config.hf_config) is not None:
+                from sglang.srt.hardware_backend.npu.qwen4.fp4_pool import QSAFP4Pool
+
+                heads = model_config.get_num_kv_heads(tp_size, dcp_size)
+                cell_size = 2 * heads * QSAFP4Pool.HEAD_BYTES * effective_num_layers
+
         cell_size += self._compute_qsa_cell_size(
             hf_config=model_config.hf_config,
             num_layers=num_layers,

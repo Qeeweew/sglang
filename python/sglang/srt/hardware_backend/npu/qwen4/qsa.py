@@ -384,14 +384,17 @@ def qsa_sparse_attention_blocks(
 
 def _sparse_attention(q, k_cache, v_cache, token_slots, softmax_scale, output_gate, block_rows):
     """Bare Ascend C 1C2V Flash-Sparse online-softmax GQA with Split-S & fused gate (Graph-safe)."""
-    q_c = q.contiguous()
+    packed = k_cache.ndim == 2 and k_cache.dtype == torch.uint8
+    if packed and (q.dtype != torch.bfloat16 or q.ndim != 3):
+        raise ValueError("QSA FP4 expects BF16 queries [rows, heads, dim]")
+    q_c = q.to(torch.float16).contiguous() if packed else q.contiguous()
     k_c = k_cache.contiguous()
     v_c = v_cache.contiguous()
     slots = token_slots.to(torch.int32).contiguous()
     m, h_q, d = q_c.shape
-    h_kv = k_c.shape[1]
+    h_kv = k_c.shape[0] if packed else k_c.shape[1]
     scale = float(softmax_scale) if softmax_scale is not None else (1.0 / math.sqrt(d))
-    out = torch.empty_like(q_c)
+    out = torch.empty_like(q_c, dtype=q.dtype)
     if m == 0:
         return out
     gate_arg: Optional[torch.Tensor] = None

@@ -417,6 +417,18 @@ template <uint32_t TopK> struct MqaPagedTopkMergePlan {
 
 // ---------------------------------------------------------------------------
 // 4. Flash-Sparse GQA Attention (1C2V, Split-S, fused gate)
+// Per head, keep all signed-rank nibbles followed by all FP16 S/2 factors.
+// Four consecutive slots cost one 512-byte code DMA and one 128-byte scale DMA.
+struct Fp4KV {
+    static constexpr uint32_t kDim = 256;
+    static constexpr uint32_t kGroup = 16;
+    static constexpr uint32_t kCodes = kDim / 2;
+    static constexpr uint32_t kScales = kDim / kGroup * sizeof(uint16_t);
+    static constexpr uint32_t kBytes = kCodes + kScales;
+    static constexpr uint32_t kStoreRows = 16;
+    static constexpr uint32_t kGatherOffsets = kStoreRows * kDim / kGroup;
+};
+
 // Packed prefill has one slot base per complete block, followed immediately
 // by the optional tail base. The final word is the live TOKEN count. Each
 // row occupies a whole number of 32-byte blocks, including the -1 padding.

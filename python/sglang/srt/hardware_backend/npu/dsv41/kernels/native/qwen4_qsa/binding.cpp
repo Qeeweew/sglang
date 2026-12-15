@@ -286,22 +286,67 @@ void qwen4_qsa_mqa_paged_topk(const at::Tensor &q, const at::Tensor &k_cache,
                                     u32(Hq), u32(D), u32(page_size), u32(topk));
 }
 
+// The packed cache is one byte tensor per K/V. Both planes of a given
+// head share one contiguous region, including a full padding page.
+int64_t fp4_capacity(const at::Tensor &k, const at::Tensor &v, const c10::Device &dev) {
+    check(k, at::kByte, dev);
+    check(v, at::kByte, dev);
+    constexpr auto stride = qwen4_qsa::Fp4KV::kBytes;
+    TORCH_CHECK_VALUE(k.dim() == 2 && k.size(0) == 2 && k.size(1) > 0 &&
+                          k.size(1) % stride == 0 && k.sizes() == v.sizes() &&
+                          k.size(1) / stride <= INT32_MAX,
+                      "QSA FP4 storage requires two [2, capacity * 160] byte buffers");
+    return k.size(1) / stride;
+}
+
+void qwen4_qsa_fp4_store(const at::Tensor &k, const at::Tensor &v, const at::Tensor &loc,
+                         const at::Tensor &kc, const at::Tensor &vc, const at::Tensor &offsets) {
+    using Layout = qwen4_qsa::Fp4KV;
+    const auto dev = k.device();
+    const auto capacity = fp4_capacity(kc, vc, dev);
+    const int64_t rows = loc.numel();
+    TORCH_CHECK_VALUE(rows <= INT32_MAX, "too many QSA KV rows");
+    check(k, at::kBFloat16, dev, {rows, 2, Layout::kDim});
+    check(v, at::kBFloat16, dev, {rows, 2, Layout::kDim});
+    check(loc, at::kInt, dev, {rows});
+    check(offsets, at::kInt, dev, {2 * Layout::kGatherOffsets});
+    disjoint({kc, vc}, {k, v, loc, offsets});
+    if (!rows)
+        return;
+    c10_npu::NPUGuard guard(dev);
+    auto stream = c10_npu::getCurrentNPUStream(k.get_device());
+    for (const auto &t : {k, v, loc, kc, vc, offsets})
+        track(t, stream);
+    qwen4_qsa_fp4_store_launch(stream.stream(), u32(core_count(k.get_device())), ptr(k), ptr(v),
+                                ptr(loc), ptr(kc), ptr(vc), ptr(offsets), rows, capacity);
+}
+
 template <bool BlockRows>
 void qwen4_qsa_sparse_attn(const at::Tensor &q, const at::Tensor &k_cache,
                            const at::Tensor &v_cache, const at::Tensor &token_slots,
                            const at::Tensor &out, const at::Tensor &workspace,
                            double softmax_scale, const std::optional<at::Tensor> &gate) {
-    check(q, at::kBFloat16, q.device());
+    const bool fp4 = k_cache.scalar_type() == at::kByte;
+    check(q, fp4 ? at::kHalf : at::kBFloat16, q.device());
     TORCH_CHECK_VALUE(q.dim() == 3, "q must be [M, Hq, D]");
     const int64_t M = q.size(0);
     const int64_t Hq = q.size(1);
     const int64_t D = q.size(2);
-    check(k_cache, at::kBFloat16, q.device());
-    check(v_cache, at::kBFloat16, q.device());
-    TORCH_CHECK_VALUE(k_cache.dim() == 3 && v_cache.sizes() == k_cache.sizes() &&
-                          k_cache.size(2) == D,
-                      "k_cache/v_cache must be [num_slots, H_kv, D]");
-    const int64_t H_kv = k_cache.size(1);
+    int64_t H_kv, capacity;
+    if (fp4) {
+        capacity = fp4_capacity(k_cache, v_cache, q.device());
+        H_kv = 2;
+        TORCH_CHECK_VALUE(D == qwen4_qsa::Fp4KV::kDim && Hq == 16,
+                          "FP4 QSA requires 16 query heads of dimension 256");
+    } else {
+        check(k_cache, at::kBFloat16, q.device());
+        check(v_cache, at::kBFloat16, q.device());
+        TORCH_CHECK_VALUE(k_cache.dim() == 3 && v_cache.sizes() == k_cache.sizes() &&
+                              k_cache.size(2) == D,
+                          "k_cache/v_cache must be [num_slots, H_kv, D]");
+        H_kv = k_cache.size(1);
+        capacity = k_cache.size(0);
+    }
     TORCH_CHECK_VALUE(H_kv >= 1 && (Hq % H_kv) == 0, "Hq must be divisible by H_kv");
     const int64_t G = Hq / H_kv;
     TORCH_CHECK_VALUE(G >= 1 && G <= 16 && D >= 64 && (D % 64) == 0,
@@ -365,7 +410,7 @@ void qwen4_qsa_sparse_attn(const at::Tensor &q, const at::Tensor &k_cache,
     qwen4_qsa_sparse_attn_launch(stream.stream(), cube_cores, vector_cores, ptr(q), ptr(k_cache),
                                  ptr(v_cache), ptr(token_slots), gate_ptr, ptr(out), ptr(workspace),
                                  M, H_kv, S, u32(G), u32(D), f32(softmax_scale), gate_stride_row,
-                                 gate_stride_head, BlockRows, k_cache.size(0));
+                                 gate_stride_head, BlockRows, capacity, fp4);
 }
 
 void qwen4_qsa_fp4_fake_quant_kv(const at::Tensor &x, const at::Tensor &out) {
@@ -780,6 +825,8 @@ TORCH_LIBRARY_FRAGMENT(dsv41, m) {
     m.def("qwen4_qsa_sparse_attn_blocks(Tensor q, Tensor k_cache, Tensor v_cache, Tensor blocks, "
           "Tensor(a!) out, Tensor(b!) workspace, float softmax_scale, Tensor? gate=None) -> ()",
           &qwen4_qsa_sparse_attn<true>);
+    m.def("qwen4_qsa_fp4_store(Tensor k, Tensor v, Tensor loc, Tensor(a!) kc, Tensor(b!) vc, "
+          "Tensor offsets) -> ()", &qwen4_qsa_fp4_store);
     m.def("qwen4_qsa_fp4_fake_quant_kv(Tensor x, Tensor(a!) out) -> ()",
           &qwen4_qsa_fp4_fake_quant_kv);
     m.def("qwen4_qsa_logical_to_physical(Tensor logical_indices, Tensor sequence_ids, Tensor "

@@ -2271,6 +2271,8 @@ class Qwen4ExpAttentionDecoderLayer(
         self.kv_fp4_quant = (
             config.source_model_type in QWEN4_MODEL_TYPES
             and get_model().kv_cache_dtype != "fp4_e4m3_block16"
+            # The compressed NPU writer performs the only rounding of K/V.
+            and not (_is_npu and self.is_qsa and envs.SGLANG_NPU_QSA_FP4_KV.get())
         )
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
         self._qsa_prefill_topk_bridges: list = []

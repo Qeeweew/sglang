@@ -42,7 +42,12 @@ void qwen4_qsa_sparse_attn_launch(void *stream, uint32_t cube_cores, uint32_t ve
                                   uint8_t *token_slots, uint8_t *gate, uint8_t *out, uint8_t *ws,
                                   int64_t M, int64_t H_kv, int64_t S, uint32_t G, uint32_t D,
                                   float softmax_scale, int64_t gate_stride_row,
-                                  int64_t gate_stride_head, bool block_rows, int64_t num_slots);
+                                  int64_t gate_stride_head, bool block_rows, int64_t num_slots,
+                                  bool fp4_kv);
+
+void qwen4_qsa_fp4_store_launch(void *stream, uint32_t workers, uint8_t *k, uint8_t *v,
+                                uint8_t *loc, uint8_t *kc, uint8_t *vc, uint8_t *offsets,
+                                int64_t rows, int64_t capacity);
 
 void qwen4_qsa_fp4_fake_quant_kv_launch(void *stream, uint32_t vector_cores, uint8_t *x,
                                         uint8_t *out, int64_t total_blocks);

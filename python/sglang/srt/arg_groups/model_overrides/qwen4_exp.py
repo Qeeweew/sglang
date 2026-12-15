@@ -119,6 +119,32 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     if draft_kv_cache_dtype == "auto":
         draft_kv_cache_dtype = None
     kv_cache_dtype = cfg.kv_cache_dtype
+    if platform.is_npu:
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_NPU_QSA_FP4_KV.get():
+            if (
+                profile is None
+                or profile.compress_ratio != 4
+                or profile.budget != 2048
+                or getattr(text_config, "source_model_type", None)
+                not in QWEN4_MODEL_TYPES
+                or fp4_kv_unsupported_features
+                or cfg.dcp_size > 1
+                or cfg.tp_size != 1
+                or cfg.pp_size != 1
+                or cfg.prefill_only_disable_kv_cache
+                or kv_cache_dtype not in ("auto", "bf16", "bfloat16")
+                or draft_kv_cache_dtype not in (None, "bf16", "bfloat16")
+                or _checkpoint_kv_cache_quant_algo(hf_config)
+            ):
+                raise ValueError(
+                    "SGLANG_NPU_QSA_FP4_KV requires single-NPU Qwen4 with QSA Top512, "
+                    "BF16 inputs, local KV storage and no competing KV recipe"
+                )
+            logger.info(
+                "Using Qwen4 NPU FP4 KV with block-16 FP16 scales and FP16 attention"
+            )
     if (
         kv_cache_dtype == "auto"
         and fp4_kv_supported

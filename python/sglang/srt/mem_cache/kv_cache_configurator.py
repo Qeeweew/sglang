@@ -2930,6 +2930,17 @@ class KVCacheConfigurator:
             extra_args["use_mla"] = self.use_mla_backend
         else:
             pool_class = QSATokenToKVPool
+            if _is_npu and envs.SGLANG_NPU_QSA_FP4_KV.get():
+                from sglang.srt.hardware_backend.npu.qwen4.fp4_pool import QSAFP4Pool
+
+                if (
+                    self.kv_shard_rank is not None
+                    or self.modelslim_cache_layout is not None
+                ):
+                    raise ValueError(
+                        "QSA FP4 requires an unsharded pool without ModelSlim KV"
+                    )
+                full_pool_class = QSAFP4Pool
             extra_args.update(
                 qsa_index_kv_heads=qsa_profile.kv_heads,
                 qsa_index_head_dim=qsa_profile.head_dim,

@@ -1322,6 +1322,9 @@ class Envs:
     SGLANG_USE_AG_AFTER_QLORA = EnvBool(False)
     # Enable int4x2 weights loading
     SGLANG_NPU_W4A4_NEW_PACKING = EnvBool(False)
+    # Qwen4 on 910B: experimental FP4 target and draft KV with FP16 scales.
+    # Changes KV rounding and Cube input precision. See qwen4/QSA_FP4.md.
+    SGLANG_NPU_QSA_FP4_KV = EnvBool(False)
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa
     # can increase memory usage during NPU compiled graph capture.
     SGLANG_NPU_USE_SCATTER_PA_KV_CACHE = EnvBool(False)
