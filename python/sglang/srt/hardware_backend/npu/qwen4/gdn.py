@@ -16,7 +16,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-_CHUNK_WS_CORE_BYTES = 304 * 1024  # ScanOutPlan, including the H/R handoff
+_CHUNK_WS_CORE_BYTES = 208 * 1024  # ScanOutPlan, including the H/dS handoff
 _CHUNK_WS_CACHE: dict[int, torch.Tensor] = {}
 
 

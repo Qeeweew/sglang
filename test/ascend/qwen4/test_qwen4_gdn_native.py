@@ -411,6 +411,49 @@ def test_gdn_prefill_snapshots_without_initial_state(hk, hv, fused, normalize, p
     assert torch.count_nonzero(snapshots[0]).item() == 0
 
 
+@pytest.mark.parametrize("hk,hv", [(16, 32), (3, 9)])
+@pytest.mark.parametrize("period", [8, 3, 1])
+def test_gdn_prefill_exact_residual(hk, hv, period):
+    """Each one-hot key replaces its state column with V.
+
+    Use disjoint keys across 8-row blocks so the Schur powers vanish.
+    Within each block the strict lower triangle is empty, sparse or dense.
+    """
+    from sglang.srt.hardware_backend.npu.qwen4 import gdn_chunk_prefill
+
+    t = 64 * 3 + 23
+    rng = torch.Generator().manual_seed(132)
+    pos = torch.arange(t) % 64
+    cols = (pos // 8) * 8 + (pos % 8) % period
+    keys = torch.eye(128, dtype=torch.bfloat16)[cols]
+    k = keys[:, None].expand(-1, hk, -1).contiguous().npu()
+    q = k.clone()
+    v = torch.randint(-32, 33, (t, hv, 128), generator=rng).bfloat16()
+    init = torch.randint(-32, 33, (1, hv, 128, 128), generator=rng).float()
+    g = torch.zeros((t, hv), dtype=torch.float32, device="npu")
+    seq = torch.tensor([0, t], dtype=torch.int32, device="npu")
+    h = torch.empty((4, hv, 128, 128), dtype=torch.bfloat16, device="npu")
+    y, state, _ = gdn_chunk_prefill(
+        q,
+        k,
+        v.npu(),
+        g,
+        torch.ones_like(g),
+        seq,
+        initial_state=init.npu(),
+        chunk_state=h,
+        use_qk_l2norm=False,
+        scale=1.0,
+    )
+    assert torch.equal(y.cpu(), v)
+    expected = init[0].clone()
+    for snapshot, block in zip(h.cpu(), v.split(64), strict=True):
+        assert torch.equal(snapshot, expected.bfloat16())
+        for row, col in zip(block, cols[: block.size(0)], strict=True):
+            expected[:, :, col] = row
+    assert torch.equal(state.cpu()[0], expected)
+
+
 @pytest.mark.parametrize("hv", [32, 48, 64])
 def test_gdn_paired_prefill_replay(hv):
     """Compare the rolling handoffs with a full H table, including changed graph inputs."""

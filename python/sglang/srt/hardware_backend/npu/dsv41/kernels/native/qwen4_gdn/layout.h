@@ -209,13 +209,14 @@ struct PreparePlan {
     static constexpr uint32_t ub_neg_exp_a = 52480u;         // 64 FP32 = 256 B
     static constexpr uint32_t ub_dt_bias = 52736u;           // 64 FP32 = 256 B
     static constexpr uint32_t ub_expanded = 53248u; // Row broadcasts or 128x8 reduction partials
+    static constexpr uint32_t kPivotGroups = 6 * 7 / 2;
+    static constexpr uint32_t kPivotBytes = align_up(kPivotGroups * 8 * 4, kVecBlockBytes);
     static constexpr uint32_t ub_diag_idx = ub_expanded + 4096u;
-    static constexpr uint32_t ub_diag = ub_diag_idx + 2048u;
-    static constexpr uint32_t ub_strides = ub_diag + 2048u;
+    static constexpr uint32_t ub_diag = ub_diag_idx + kPivotBytes;
+    static constexpr uint32_t ub_strides = ub_diag + kPivotBytes;
     static constexpr uint32_t ub_indices = ub_strides + 512u;
     static constexpr uint32_t ub_threshold = ub_indices + 512u;
-    static constexpr uint32_t ub_keep = ub_threshold + 256u;
-    static constexpr uint32_t bank0_end = ub_keep + 8 * 8 * sizeof(uint32_t);
+    static constexpr uint32_t bank0_end = ub_threshold + 256u;
 
     // K/V preparation uses the entire first 32 KiB of each bank. The
     // diagonal solve only uses 16 KiB, leaving room for the next A/B.
@@ -227,7 +228,8 @@ struct PreparePlan {
     // operand in the opposite phase for each elementwise multiply.
     static constexpr uint32_t ub_mat_b = 2u * kUbBankBytes + kVecBlockBytes;
     static constexpr uint32_t ub_gate_b = ub_mat_b + 16384u;
-    static constexpr uint32_t ub_identity = align_up(ub_mat_b + 32768u, 512u);
+    // The strict decay survives the solve and the next gate prefetch in bank 2.
+    static constexpr uint32_t ub_decay = ub_gate_b + 16384u; // 64x64 FP32
 
     static constexpr bool fits() {
         return bank0_end <= kUbBankBytes && ub_v + 16384u <= 2u * kUbBankBytes &&
@@ -235,7 +237,8 @@ struct PreparePlan {
                ub_expanded + 1024u * sizeof(float) <= ub_diag_idx &&
                is_bg(ub_a_f, 0u) && is_bg(ub_v, 0u) && is_bg(ub_mat_b, 1u) &&
                ub_tri_mask + 65 * 64 * 4 <= ub_g_f && ub_beta_f == ub_g_f + 256u &&
-               ub_gate_b + 16384u <= ub_identity && ub_identity + 16384u <= kUbBytes &&
+               is_bg(ub_decay, 1u) && ub_decay + 16384u <= kUbBytes &&
+               kPivotGroups * 64 * 4 <= 16384u &&
                l1_end <= kL1Bytes - 256 &&
                4u * 64 * 128 * 4 <= kL0CBytes && 4u * 64 * 128 * 2 <= kL0BBytes &&
                8u * 64 * 64 * 2 <= kL0ABytes;
@@ -243,51 +246,40 @@ struct PreparePlan {
 };
 
 struct ScanOutPlan {
-    // WH and delta S are FP32. H and R are BF16, one slot per resident pair.
+    // The two state lanes exchange only the FP32 increment and BF16 history.
     static constexpr uint32_t kScoreBytes = 64 * 64 * 2;
     static constexpr uint32_t kHeadBytes = 128 * 128 * 2;
-    static constexpr uint32_t ws_ws = 0u;
-    static constexpr uint32_t ws_ds = ws_ws + 2 * 64 * 128 * 4;
+    static constexpr uint32_t kPanelBytes = 2 * 64 * 128 * 2;
+    static constexpr uint32_t ws_ds = 0u;
     static constexpr uint32_t ws_h = ws_ds + 2 * 128 * 128 * 4;
-    static constexpr uint32_t ws_r = ws_h + 2 * kHeadBytes;
-    static constexpr uint32_t kWsCoreBytes = odd_16k_stride(ws_r + 2 * 64 * 128 * 2);
+    static constexpr uint32_t kWsCoreBytes = odd_16k_stride(ws_h + 2 * kHeadBytes);
 
-    // The two lanes own 32 rows of R and 64 rows of H apiece. Each of
-    // eight 16-column blocks gets one extra 32-byte block in UB only.
-    static constexpr uint32_t kRRows = 32;
+    // AIV banks 0, 1 and 2 hold the rolling state, published H and dS.
     static constexpr uint32_t kHRows = 64;
-    static constexpr uint32_t kRElems = (kRRows + 1) * 128;
-    static constexpr uint32_t kHElems = (kHRows + 1) * 128;
-    // Isolate the in-place FP32 state in bank 0. WH and dS share bank 2
-    // while the FP32 residual in bank 1 is updated from WH. Only the first
-    // 1 KiB of the BF16 U prefetch crosses back into bank 1.
+    static constexpr uint32_t kHElems = 8 * (kHRows + 1) * 16;
     static constexpr uint32_t ub_s_f = 0u;
     static constexpr uint32_t ub_s_bf = kUbBankBytes;
-    static constexpr uint32_t ub_u_f = ub_s_bf + 2 * kHElems * 2;
-    static constexpr uint32_t ub_glast = ub_u_f + 16384u;
+    static constexpr uint32_t ub_glast = ub_s_bf + 2 * kHElems * 2;
     static constexpr uint32_t ub_ds_f = kUbBytes - 32768u;
-    static constexpr uint32_t ub_unew_bf = ub_ds_f - kVecBlockBytes - 2 * kRElems * 2;
-    static constexpr uint32_t ub_u_bf = ub_unew_bf - 16384u;
 
-    // W, K_end, Q_decay and P have two generations. R and tracked H use
-    // one L1 slot each. Untracked H goes directly to L0B. Offsets are bytes.
-    static constexpr uint32_t kPanelBytes = 2 * 64 * 128 * 2;
-    static constexpr uint32_t kSlotBytes = kPanelBytes * 3 + 2 * kScoreBytes;
+    // Ping-pong W, Qd, U, K_end and P. H for tracked runs and R stay in
+    // separate slots. The identity builder borrows the first slot at entry.
+    static constexpr uint32_t kSlotBytes = kPanelBytes * 4 + 2 * kScoreBytes;
     static constexpr uint32_t l1_h_pair = 2 * kSlotBytes;
     static constexpr uint32_t l1_r_pair = l1_h_pair + 2 * kHeadBytes;
+    static constexpr uint32_t l0a_eye = kL0ABytes - kScoreBytes;
     static constexpr uint32_t l0c_output = 128 * 128 * 4;
     static constexpr bool fits() {
-        return ub_glast + 1024u <= ub_u_bf && in_bank(ub_s_f, kUbBankBytes, 0) &&
-               in_bank(ub_u_f, 16384u, 1) && in_bank(ub_ds_f, 32768u, 2) &&
-               in_bank(ub_unew_bf, 2 * kRElems * 2, 2) && is_bg(ub_ds_f, 1) &&
-               is_bg(ub_u_f, 0) && l1_r_pair + kPanelBytes <= kL1Bytes - 256 &&
-               2 * kPanelBytes <= kL0ABytes && 2 * kHeadBytes <= kL0BBytes &&
+        return in_bank(ub_s_f, kUbBankBytes, 0) && in_bank(ub_s_bf, 2 * kHElems * 2, 1) &&
+               in_bank(ub_glast, 1024u, 1) && in_bank(ub_ds_f, 32768u, 2) &&
+               l1_r_pair + kPanelBytes <= kL1Bytes - 256 &&
+               3 * (kPanelBytes / 2) <= l0a_eye && 2 * kHeadBytes <= kL0BBytes &&
                l0c_output + 2 * 64 * 128 * 4 <= kL0CBytes;
     }
 };
 
 constexpr uint32_t kChunkWsCoreBytes = ScanOutPlan::kWsCoreBytes;
-static_assert(PreparePlan::kWsCoreBytes <= kChunkWsCoreBytes && kChunkWsCoreBytes == 304 * 1024,
+static_assert(PreparePlan::kWsCoreBytes <= kChunkWsCoreBytes && kChunkWsCoreBytes == 208 * 1024,
               "Keep the prefill allocation in qwen4/gdn.py in sync");
 
 constexpr uint32_t prepare_heads(uint32_t hk, uint32_t hv) {

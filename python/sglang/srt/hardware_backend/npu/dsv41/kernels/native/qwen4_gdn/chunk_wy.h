@@ -99,53 +99,42 @@ __aicore__ inline void apply_schur_wy(__cbuf__ bfloat16_t *d, __cbuf__ bfloat16_
     rhs_step<false, true>(b, tmp, tmp, pair, w, u);
 }
 
-// The solve starts with the same identity for every task. A single 8x8
-// bit mask clears the coefficients gathered from each diagonal block.
-__aicore__ inline void init_diagonal() {
-    auto keep = native_device::ub_ptr<uint32_t>(Plan::ub_keep);
-    for (uint32_t row = 0; row < 8; ++row)
-        for (uint32_t col = 0; col < 8; ++col)
-            keep[row * 8 + col] = row > col ? 0u : 0xffffffffu;
-    native_device::pipe_fence<PIPE_S, PIPE_V, 4>();
-    auto identity = native_device::ub_ptr<float>(Plan::ub_identity);
-    asc_duplicate(identity, 0.0f, 4096u);
-    reset_mask_full();
-    pipe_barrier(PIPE_V);
-    for (uint32_t i = 0; i < 8; ++i) {
-        asc_set_vector_mask(0, uint64_t(1) << i);
-        asc_duplicate(identity + i * 64, 1.0f, 8, 1, 65);
-    }
+// One repeat addresses an 8x8 block in a 64-column tile. Each mask byte
+// selects columns in one row. The next block starts 8 rows and 8 columns on.
+__aicore__ inline void set_unit_diagonal(__ubuf__ float *matrix) {
+    asc_set_vector_mask(0, 0x8040201008040201ULL);
+    asc_duplicate(matrix, 1.0f, 8, 8, 65);
     reset_mask_full();
     pipe_barrier(PIPE_V);
 }
 
-__aicore__ inline void solve_diagonal(__ubuf__ float *ub_l_f, __ubuf__ float *ub_a_f,
+__aicore__ inline void solve_diagonal(__ubuf__ float *inv, __ubuf__ float *neg_l,
                                       __ubuf__ float *diag, __ubuf__ uint32_t *diag_idx,
                                       __ubuf__ float *coeff) {
-    asc_add_scalar(ub_l_f, native_device::ub_ptr<float>(Plan::ub_identity), 0.0f, 64, 1, 1, 8, 8);
-    asc_gather(diag, ub_a_f, diag_idx, 448u);
+    constexpr uint64_t lower = 0x7f3f1f0f07030100ULL;
+    constexpr uint32_t groups = Plan::kPivotGroups;
+    asc_duplicate(inv, 0.0f, 64, 1, 8);
+    asc_gather(diag, neg_l, diag_idx, groups * 8);
     reset_mask_full();
     pipe_barrier(PIPE_V);
-    asc_mul_scalar(diag, diag, -1.0f, 7, 1, 1, 8, 8);
-    // One repeat spans eight rows, each 8 blocks apart. Consecutive
-    // diagonal blocks start 8 * 8 + 1 blocks apart. AND preserves all
-    // non-cleared FP32 bits and produces +0 before the sign change.
-    auto bits = reinterpret_cast<__ubuf__ uint16_t *>(ub_a_f);
-    auto keep = native_device::ub_ptr<uint16_t>(Plan::ub_keep);
-    asc_set_vector_mask(~uint64_t(0), ~uint64_t(0));
-    asc_and(bits, bits, keep, 8, 8, 8, 1, 65, 65, 0);
-    reset_mask_full();
-    pipe_barrier(PIPE_V);
+
+    // For each diagonal block solve R = -L - L R, with R strictly lower.
+    // Adding zero seeds every column with the contribution of its unit pivot.
     asc_brcb(reinterpret_cast<__ubuf__ uint32_t *>(coeff),
-             reinterpret_cast<__ubuf__ uint32_t *>(diag), 1, 8, 56);
-    asc_mul_scalar(ub_a_f, ub_a_f, -1.0f, 64, 1, 1, 8, 8);
+             reinterpret_cast<__ubuf__ uint32_t *>(diag), 1, 8, groups);
+    asc_set_vector_mask(0, lower);
+    asc_add_scalar(inv, neg_l, 0.0f, 8, 8, 8, 65, 65);
     pipe_barrier(PIPE_V);
-    // Each repeat updates one row of all eight diagonal blocks.
-    // Zero-padded K gives zero coefficients in the inactive rows.
-    for (uint32_t j = 0; j < 7; ++j) {
-        asc_fma(ub_l_f + (j + 1) * 64, ub_l_f + j * 64, coeff + j * 512 + (j + 1) * 64, 7 - j, 65, 65,
-                1, 8, 0, 8);
+    asc_duplicate(neg_l, -0.0f, 8, 8, 65);
+    reset_mask_full();
+
+    // Row zero of R is zero. Each repeat updates one row in all eight blocks.
+    for (uint32_t j = 1; j < 7; ++j) {
+        asc_fma(inv + (j + 1) * 64, inv + j * 64, coeff, 7 - j, 65, 65, 1, 8, 0, 8);
+        coeff += (7 - j) * 64;
         pipe_barrier(PIPE_V);
     }
+    // Only the final inverse needs a unit diagonal.
+    set_unit_diagonal(inv);
 }
 } // namespace qwen4_gdn::wy
