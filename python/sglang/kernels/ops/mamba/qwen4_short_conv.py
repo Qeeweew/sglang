@@ -103,7 +103,7 @@ def fused_qwen4_short_conv_state(
     if not can_fuse_qwen4_short_conv_state(state, state_indices, x):
         raise ValueError("unsupported input for fused Qwen4 short-conv state")
     if _is_npu_tensor(state):
-        from sglang.srt.hardware_backend.npu.qwen4.ple import ple_short_conv_state
+        from sglang.kernels.ops.mamba.ascend_short_conv import ple_short_conv_state
 
         return ple_short_conv_state(state, state_indices, x)
     state_len = state.shape[2]
@@ -365,7 +365,7 @@ def fused_qwen4_varlen_conv(
         raise ValueError("invalid Qwen4 packed-varlen track metadata")
 
     if _is_npu_tensor(x):
-        from sglang.srt.hardware_backend.npu.qwen4.ple import (
+        from sglang.kernels.ops.mamba.ascend_short_conv import (
             ple_short_conv_varlen_fused,
         )
 

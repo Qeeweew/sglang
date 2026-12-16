@@ -18,10 +18,7 @@ def exhaustive_decode(torch, args):
     cast loop. Dot accumulation may normalize signed zero; all nonzero BF16
     results are compared by their bits, and zeros must remain numerically zero.
     """
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.w8a16 import (
-        W8A16,
-        repack_weight,
-    )
+    from sglang.kernels.ops.gemm.ascend.w8a16 import W8A16, repack_weight
     from dsv41.kernels.references.w8a16 import dequantize
 
     # 0x5fff is FP16 511.75 = 65504/128, the largest admitted scale.
@@ -97,10 +94,7 @@ def exhaustive_decode(torch, args):
 
 
 def workspace_reuse(torch):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.w8a16 import (
-        W8A16,
-        repack_weight,
-    )
+    from sglang.kernels.ops.gemm.ascend.w8a16 import W8A16, repack_weight
     from torch_npu.npu import memory
 
     from dsv41.kernels.references.w8a16 import reference
@@ -185,10 +179,7 @@ def run(args):
     args.output.mkdir(parents=True, exist_ok=False)
     import torch
     import torch_npu  # noqa: F401
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.w8a16 import (
-        W8A16,
-        repack_weight,
-    )
+    from sglang.kernels.ops.gemm.ascend.w8a16 import W8A16, repack_weight
     from dsv41.kernels.references.w8a16 import reference
 
     torch.npu.set_device(0)

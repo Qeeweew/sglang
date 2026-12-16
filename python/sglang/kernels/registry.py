@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Dict, List
 
-from sglang.kernels.spec import KernelBackend, KernelSpec
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 
 
 class KernelRegistry:
@@ -76,3 +76,22 @@ registry = KernelRegistry()
 def register_kernel(spec: KernelSpec) -> KernelSpec:
     """Register ``spec`` in the process-wide :data:`registry`."""
     return registry.register(spec)
+
+
+def register_ascend(
+    group: str, backend: KernelBackend, modules: dict[str, tuple[str, ...]]
+) -> None:
+    """Register callable names without importing torch_npu or the JIT loader."""
+    for module, functions in modules.items():
+        for name in functions:
+            # The registry keys by (op, backend). CUDA and Ascend C both
+            # use JIT and can expose different signatures under the same name.
+            op = name if name.startswith("npu_") else f"npu_{name}"
+            register_kernel(
+                KernelSpec(
+                    op=f"{group}.{op}",
+                    backend=backend,
+                    target=f"sglang.kernels.ops.{group}.{module}:{name}",
+                    capabilities=frozenset({CapabilityRequirement.NPU}),
+                )
+            )

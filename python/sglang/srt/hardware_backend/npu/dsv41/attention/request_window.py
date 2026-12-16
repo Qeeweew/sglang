@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import torch
 
-from ..kernels.ops.row_copy import gather_rows, scatter_rows
+from sglang.kernels.ops.memory.row_copy import gather_rows, scatter_rows
 
 
 class BF16RequestWindow:
@@ -21,7 +21,9 @@ class BF16RequestWindow:
         capacity,
         workspace_rows=None,
     ):
-        from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import PositionQuant
+        from sglang.kernels.ops.attention.dsv41_ascend.position_quant import (
+            PositionQuant,
+        )
 
         self.page_size = page_size
         self.capacity = ((capacity + page_size - 1) // page_size) * page_size

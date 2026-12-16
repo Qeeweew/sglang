@@ -13,7 +13,7 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.qli import QLIPlan
+from sglang.kernels.ops.attention.dsv41_ascend.qli import QLIPlan
 from dsv41.kernels.references.qli import compare, oracle
 from dsv41.kernels.support.qli_fixtures import make_case
 

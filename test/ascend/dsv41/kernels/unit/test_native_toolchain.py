@@ -1,7 +1,7 @@
 """SDK contents, not compiler-version text, bind a DeepJIT publication."""
 
 import pytest
-from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime import toolchain
+from sglang.kernels.jit.ascend.runtime import toolchain
 
 
 def sdk(tmp_path, name):

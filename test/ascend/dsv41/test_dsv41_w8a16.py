@@ -124,7 +124,7 @@ def test_loaded_method_and_changed_input_graph(rows, batches, n, k, merged):
 
     # Loader quantization has completed; every forward must bypass it.
     with patch(
-        "sglang.srt.hardware_backend.npu.dsv41.kernels.ops.w8a16.quantize_bf16_weight",
+        "sglang.kernels.ops.gemm.ascend.w8a16.quantize_bf16_weight",
         side_effect=AssertionError("activation quantization is forbidden"),
     ):
         with torch.npu.stream(stream):
@@ -189,10 +189,7 @@ def test_loaded_method_and_changed_input_graph(rows, batches, n, k, merged):
     reason="requires explicit physical NPU binding and native library",
 )
 def test_fp16_down_rounds_accumulator_directly_to_bf16():
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.w8a16 import (
-        W8A16,
-        repack_weight,
-    )
+    from sglang.kernels.ops.gemm.ascend.w8a16 import W8A16, repack_weight
 
     torch.npu.set_device(0)
     width = 256

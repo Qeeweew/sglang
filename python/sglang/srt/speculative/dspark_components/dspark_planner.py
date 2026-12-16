@@ -694,7 +694,17 @@ class DSparkVerifyPlanner:
     ) -> Optional[torch.Tensor]:
         if self._budget_planner is None or confidence is None or budget is None:
             return None
-        verify_lens = ScheduleVerifyLensTopk.execute(
+        schedule = ScheduleVerifyLensTopk.execute
+        if confidence.device.type == "npu":
+            from sglang.kernels.arch.ascend import dsv41_enabled as enabled
+
+            if enabled():
+                from sglang.srt.hardware_backend.npu.dsv41.dspark.worker import (
+                    schedule_verify_lens,
+                )
+
+                schedule = schedule_verify_lens
+        verify_lens = schedule(
             confidence=confidence,
             budget=budget,
             cfg=self._schedule_cfg,

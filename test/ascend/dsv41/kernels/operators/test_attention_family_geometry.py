@@ -24,9 +24,7 @@ def rotate(x, cos, sin, inverse=False):
 
 
 def position_cases(records):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.position_quant import (
-        PositionQuant,
-    )
+    from sglang.kernels.ops.attention.dsv41_ascend.position_quant import PositionQuant
 
     for width, rotary, heads, tokens in (
         (80, 16, 3, 6),
@@ -84,7 +82,7 @@ def position_cases(records):
 
 
 def compressor_cases(records):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.compressor import (
+    from sglang.kernels.ops.attention.dsv41_ascend.compressor import (
         CompressorState,
         ProjectedCompressor,
     )
@@ -183,7 +181,7 @@ def compressor_cases(records):
 
 
 def page_cases(records):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.page_metadata import (
+    from sglang.kernels.ops.attention.dsv41_ascend.page_metadata import (
         DraftPageMetadata,
     )
 
@@ -280,7 +278,7 @@ def page_cases(records):
 
 
 def attention_cases(records):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.attention import (
+    from sglang.kernels.ops.attention.dsv41_ascend.attention import (
         DraftAttention,
         SparseAttention,
         WindowAttention,

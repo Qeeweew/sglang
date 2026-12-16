@@ -15,11 +15,11 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.attention import (
+from sglang.kernels.ops.attention.dsv41_ascend.attention import (
     SparseAttention,
     WindowAttention,
 )
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_path
+from sglang.kernels.jit.ascend.paths import native_library_path
 from dsv41.kernels.references.attention import attention_data
 
 

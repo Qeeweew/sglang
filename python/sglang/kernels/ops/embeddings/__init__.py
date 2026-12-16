@@ -1,6 +1,6 @@
 """Embedding kernels."""
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import register_ascend, register_kernel
 from sglang.kernels.spec import CUDA_ONLY, KernelBackend, KernelSpec
 
 register_kernel(
@@ -75,4 +75,13 @@ register_kernel(
         target="sglang.kernels.ops.embeddings.qwen4_ngram:fused_qwen4_ngram_hash",
         capabilities=CUDA_ONLY,
     )
+)
+
+
+register_ascend(
+    "embeddings",
+    KernelBackend.JIT,
+    {
+        "ascend_ple": ("gather_ple_bf16",),
+    },
 )

@@ -7,7 +7,7 @@ from statistics import median
 import torch
 import torch_npu
 
-from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import load_library
+from sglang.kernels.jit.ascend.runtime.native import load_library
 
 
 def benchmark(rows, depth=64, rounds=15):

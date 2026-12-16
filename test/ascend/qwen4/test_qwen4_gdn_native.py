@@ -123,7 +123,7 @@ def _ref_delta_rule_fp64(q, k, v, g, beta, init_s, scale, do_l2norm):
 @pytest.mark.parametrize("norm_before_gate", [True, False])
 @pytest.mark.parametrize("M,H,G", [(1, 2048, 128), (17, 2048, 128), (256, 2048, 128)])
 def test_gdn_gated_rmsnorm(activation, norm_before_gate, M, H, G):
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_gated_rmsnorm
+    from sglang.kernels.ops.layernorm.ascend_gated import gdn_gated_rmsnorm
 
     torch.manual_seed(11)
     x = torch.randn((M, H), dtype=torch.bfloat16, device="npu")
@@ -148,7 +148,7 @@ def test_gdn_gated_rmsnorm(activation, norm_before_gate, M, H, G):
 
 @pytest.mark.parametrize("bs,w_len,strided", [(1, 1, False), (4, 1, True), (4, 4, True), (16, 4, False)])
 def test_gdn_causal_conv1d_decode_verify(bs, w_len, strided):
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_causal_conv1d
+    from sglang.kernels.ops.mamba.ascend_conv import gdn_causal_conv1d
 
     torch.manual_seed(21)
     C, K, state_w = 4096, 4, 6
@@ -174,7 +174,7 @@ def test_gdn_causal_conv1d_decode_verify(bs, w_len, strided):
 
 @pytest.mark.parametrize("seq_lens,use_init,strided", [([512], False, True), ([13, 257, 70], True, False), ([2048], False, True)])
 def test_gdn_causal_conv1d_prefill(seq_lens, use_init, strided):
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_causal_conv1d
+    from sglang.kernels.ops.mamba.ascend_conv import gdn_causal_conv1d
 
     torch.manual_seed(22)
     C, K, state_w = 4096, 4, 6
@@ -210,7 +210,8 @@ def test_gdn_causal_conv1d_prefill(seq_lens, use_init, strided):
     (2, 4, False, torch.bfloat16),
 ])
 def test_gdn_recurrent_unified(bs, seq_w, packed, state_dtype):
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_fused_gating, gdn_recurrent
+    from sglang.kernels.ops.attention.linear.gdn_ascend.prefill import gdn_fused_gating
+    from sglang.kernels.ops.attention.linear.gdn_ascend.recurrent import gdn_recurrent
 
     torch.manual_seed(31)
     hk, hv, dk, dv = 8, 16, 128, 128
@@ -290,7 +291,7 @@ def test_gdn_recurrent_unified(bs, seq_w, packed, state_dtype):
     ([256, 128], False, False, False),
 ])
 def test_gdn_chunk_prefill(seq_lens, fused_gate, inplace_pool, track_h):
-    from sglang.srt.hardware_backend.npu.qwen4 import (
+    from sglang.kernels.ops.attention.linear.gdn_ascend.prefill import (
         gdn_chunk_prefill,
         gdn_fused_gating,
         gdn_prepare_chunk_indices,
@@ -375,7 +376,7 @@ def test_gdn_chunk_prefill(seq_lens, fused_gate, inplace_pool, track_h):
 )
 def test_gdn_prefill_snapshots_without_initial_state(hk, hv, fused, normalize, padding):
     """Check both sharing modes and a non-DMA-compatible row pitch against FP64."""
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_chunk_prefill
+    from sglang.kernels.ops.attention.linear.gdn_ascend.prefill import gdn_chunk_prefill
 
     torch.manual_seed(119)
     t = 65
@@ -419,7 +420,7 @@ def test_gdn_prefill_exact_residual(hk, hv, period):
     Use disjoint keys across 8-row blocks so the Schur powers vanish.
     Within each block the strict lower triangle is empty, sparse or dense.
     """
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_chunk_prefill
+    from sglang.kernels.ops.attention.linear.gdn_ascend.prefill import gdn_chunk_prefill
 
     t = 64 * 3 + 23
     rng = torch.Generator().manual_seed(132)
@@ -459,7 +460,7 @@ def test_gdn_paired_prefill_replay(hv):
     """Compare the rolling handoffs with a full H table, including changed graph inputs."""
     from itertools import accumulate
 
-    from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_chunk_prefill
+    from sglang.kernels.ops.attention.linear.gdn_ascend.prefill import gdn_chunk_prefill
 
     torch.manual_seed(378)
     device = torch.device("npu:0")
@@ -541,7 +542,7 @@ def test_gdn_paired_prefill_replay(hv):
 
 
 def test_gdn_move_inter_and_conv_rollback():
-    from sglang.srt.hardware_backend.npu.qwen4 import (
+    from sglang.kernels.ops.mamba.ascend_state import (
         gdn_conv_state_rollback,
         gdn_copy_slots,
         gdn_move_intermediate_cache,
@@ -601,11 +602,9 @@ def test_gdn_npu_graph_replay_changed_inputs():
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         track_mamba_states_all_layers,
     )
-    from sglang.srt.hardware_backend.npu.qwen4 import (
-        gdn_causal_conv1d,
-        gdn_gated_rmsnorm,
-        gdn_recurrent,
-    )
+    from sglang.kernels.ops.mamba.ascend_conv import gdn_causal_conv1d
+    from sglang.kernels.ops.layernorm.ascend_gated import gdn_gated_rmsnorm
+    from sglang.kernels.ops.attention.linear.gdn_ascend.recurrent import gdn_recurrent
     from sglang.srt.models.qwen3_5 import (
         fused_qkvzba_split_reshape_cat_contiguous,
     )
@@ -686,7 +685,8 @@ def test_gdn_npu_graph_replay_changed_inputs():
     (1, 4, torch.bfloat16, True),
 ])
 def test_gdn_recurrent_high_bs_strided_and_pad(bs, seq_w, state_dtype, write_inter):
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_fused_gating, gdn_recurrent
+    from sglang.kernels.ops.attention.linear.gdn_ascend.prefill import gdn_fused_gating
+    from sglang.kernels.ops.attention.linear.gdn_ascend.recurrent import gdn_recurrent
 
     torch.manual_seed(77)
     hk, hv, dk, dv = 8, 16, 128, 128
@@ -752,7 +752,7 @@ def test_gdn_recurrent_high_bs_strided_and_pad(bs, seq_w, state_dtype, write_int
 @pytest.mark.parametrize("norm_before_gate", [True, False])
 @pytest.mark.parametrize("T,z_stride", [(1, 6176), (17, 6144), (128, 6176)])
 def test_gdn_gated_rmsnorm_strided_3d_and_2d(activation, norm_before_gate, T, z_stride):
-    from sglang.srt.hardware_backend.npu.qwen4 import gdn_gated_rmsnorm
+    from sglang.kernels.ops.layernorm.ascend_gated import gdn_gated_rmsnorm
 
     torch.manual_seed(81)
     nv, dv = 16, 128
@@ -788,7 +788,7 @@ def test_gdn_gated_rmsnorm_strided_3d_and_2d(activation, norm_before_gate, T, z_
 
 
 def test_gdn_chunk_prefill_strided_ab():
-    from sglang.srt.hardware_backend.npu.qwen4 import (
+    from sglang.kernels.ops.attention.linear.gdn_ascend.prefill import (
         gdn_chunk_prefill,
         gdn_prepare_chunk_indices,
     )
@@ -1077,7 +1077,9 @@ def test_qwen35_fused_in_proj_npu(monkeypatch):
 def test_gdn_chunk_indices(lengths):
     from itertools import accumulate
 
-    from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_prepare_chunk_indices
+    from sglang.kernels.ops.attention.linear.gdn_ascend.prefill import (
+        gdn_prepare_chunk_indices,
+    )
 
     starts = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32, device="npu")
     for size in (32, 64):

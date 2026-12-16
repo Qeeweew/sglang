@@ -174,7 +174,7 @@ def test_fp4_attention_replay(packed, rows):
 
 def test_fp4_wide_draft_slots():
     """Padded draft tables can exceed the 2,051 positions of one packed row."""
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_sparse_attention
+    from sglang.kernels.ops.attention.qsa_ascend.sparse import qsa_sparse_attention
 
     pool = _pool()
     x = torch.randn(64, 2, 256).bfloat16().npu()

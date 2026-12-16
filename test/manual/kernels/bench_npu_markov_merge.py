@@ -8,8 +8,8 @@ import torch
 import torch_npu  # noqa: F401
 
 from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
-from sglang.srt.hardware_backend.npu.dsv41.dspark.markov import AscendMarkovStep
-from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import load_library
+from sglang.kernels.ops.speculative.dspark.ascend_markov import AscendMarkovStep
+from sglang.kernels.jit.ascend.runtime.native import load_library
 
 
 def measure(calls, depth, rounds=15):

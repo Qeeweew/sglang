@@ -68,7 +68,7 @@ def _ref_sparse_attn(q, kc, vc, slots, scale):
 
 @pytest.mark.parametrize("rows", [0, 1, 4, 17])
 def test_qsa_expand_blocks_native(rows):
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_expand_blocks
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import qsa_expand_blocks
     from sglang.srt.layers.attention.qsa.kernel import torch_expand_qsa_block_indices
 
     torch.manual_seed(11 + rows)
@@ -97,7 +97,7 @@ def test_qsa_expand_blocks_native(rows):
     ],
 )
 def test_qsa_mqa_packed_native(M, N, Hq, D):
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_packed
+    from sglang.kernels.ops.attention.qsa_ascend.indexer import qsa_mqa_packed
 
     torch.manual_seed(21 + M + N)
     q = torch.randn((M, Hq, D), dtype=torch.bfloat16, device="npu") * 0.5
@@ -124,7 +124,7 @@ def test_qsa_mqa_packed_native(M, N, Hq, D):
 
 @pytest.mark.parametrize("M,max_len", [(1, 256), (4, 300), (8, 520)])
 def test_qsa_mqa_paged_native_and_graph(M, max_len):
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_paged
+    from sglang.kernels.ops.attention.qsa_ascend.indexer import qsa_mqa_paged
 
     torch.manual_seed(33 + M + max_len)
     Hq, D, page_size = 4, 128, 16
@@ -174,7 +174,7 @@ def test_qsa_mqa_paged_native_and_graph(M, max_len):
     ],
 )
 def test_qsa_sparse_attention_native_and_graph(M, Hq, Hkv, D, S):
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_sparse_attention
+    from sglang.kernels.ops.attention.qsa_ascend.sparse import qsa_sparse_attention
 
     torch.manual_seed(55 + M + S)
     num_slots = 4096
@@ -256,7 +256,7 @@ def _ref_logical_to_physical(
 
 def test_qsa_fp4_fake_quant_kv_boundaries():
     from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_fp4_fake_quant_kv
+    from sglang.kernels.ops.quantization.ascend_fp4 import qsa_fp4_fake_quant_kv
 
     blocks = []
     # 1. All zeros (+0.0 and -0.0)
@@ -307,7 +307,7 @@ def test_qsa_fp4_fake_quant_kv_boundaries():
 )
 def test_qsa_fp4_fake_quant_kv_shapes_and_graph(shape):
     from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_fp4_fake_quant_kv
+    from sglang.kernels.ops.quantization.ascend_fp4 import qsa_fp4_fake_quant_kv
 
     torch.manual_seed(77 + len(shape) + sum(shape))
     d = shape[-1]
@@ -349,7 +349,7 @@ def test_qsa_fp4_fake_quant_kv_shapes_and_graph(shape):
     ],
 )
 def test_qsa_logical_to_physical_native_and_graph(M, S, use_row_map):
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_logical_to_physical
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import qsa_logical_to_physical
 
     torch.manual_seed(91 + M + S + int(use_row_map))
     B = max(M, 8)
@@ -441,7 +441,7 @@ def _ref_sparse_attn_gated(q, kc, vc, slots, scale, gate):
     ],
 )
 def test_qsa_sparse_attention_fused_gate_and_graph(M, S, strided_3d):
-    from sglang.srt.hardware_backend.npu.qwen4 import qsa_sparse_attention
+    from sglang.srt.hardware_backend.npu.qwen4.qsa_dispatch import qsa_sparse_attention
 
     torch.manual_seed(141 + M + S + int(strided_3d))
     Hq, Hkv, D = 8, 1, 256
@@ -495,7 +495,7 @@ def test_qsa_sparse_attention_fused_gate_and_graph(M, S, strided_3d):
     ],
 )
 def test_qsa_expand_blocks_to_physical_and_paged_l2p(M, page_size, use_sids, use_row_map):
-    from sglang.srt.hardware_backend.npu.qwen4 import (
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import (
         qsa_expand_blocks_to_physical,
         qsa_logical_to_physical,
     )
@@ -565,7 +565,11 @@ def test_qsa_expand_blocks_to_physical_and_paged_l2p(M, page_size, use_sids, use
 
 
 def test_qsa_topk_premasked_packed_and_paged():
-    from sglang.srt.hardware_backend.npu.qwen4 import qsa_mqa_packed, qsa_mqa_paged, qsa_topk
+    from sglang.srt.hardware_backend.npu.qwen4.qsa_dispatch import (
+        qsa_mqa_packed,
+        qsa_mqa_paged,
+        qsa_topk,
+    )
     from sglang.srt.layers.attention.qsa.kernel import qsa_fast_topk
 
     torch.manual_seed(311)
@@ -651,7 +655,7 @@ def test_qsa_gather_compressed_keys_native(blks_per_seq, ratio, stride):
     ],
 )
 def test_qsa_mqa_paged_grouped_and_graph(M, Hq, D, page_size, rpr, max_len):
-    from sglang.srt.hardware_backend.npu.qwen4 import qsa_mqa_paged
+    from sglang.srt.hardware_backend.npu.qwen4.qsa_dispatch import qsa_mqa_paged
 
     torch.manual_seed(511 + M + rpr + max_len)
     num_pages = 128
@@ -698,7 +702,7 @@ def test_qsa_mqa_paged_grouped_and_graph(M, Hq, D, page_size, rpr, max_len):
 )
 def test_qsa_graph_metadata_modes(mode, bs, num_rows, ext_len, max_pages, num_pad):
     from types import SimpleNamespace
-    from sglang.srt.hardware_backend.npu.qwen4 import qsa_graph_metadata
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import qsa_graph_metadata
 
     torch.manual_seed(611 + mode * 17 + max_pages)
     R, W, full_page, ratio, ring = 64, 65536, 64, 4, 16
@@ -815,7 +819,7 @@ def _ref_indexer_mrope(x, pos, cs_cache, axis_map, rotary_dim, is_neox):
     ],
 )
 def test_qsa_indexer_prep_fused_and_graph(M, Hq, Hq_pad, D, rdim, is_neox, use_3d):
-    from sglang.srt.hardware_backend.npu.qwen4 import (
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import (
         qsa_index_k_compress_store,
         qsa_index_q_norm_rope_store,
     )
@@ -890,7 +894,7 @@ def test_qsa_indexer_prep_fused_and_graph(M, Hq, Hq_pad, D, rdim, is_neox, use_3
 
 @pytest.mark.parametrize("use_3d", [False, True])
 def test_qsa_indexer_prep_bf16_cos_sin_cache(use_3d):
-    from sglang.srt.hardware_backend.npu.qwen4 import (
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import (
         qsa_index_k_compress_store,
         qsa_index_q_norm_rope_store,
     )
@@ -955,7 +959,10 @@ def test_qsa_indexer_prep_bf16_cos_sin_cache(use_3d):
     ],
 )
 def test_qsa_mqa_paged_topk_parity_and_graph(M, Hq, D, page_size, rpr, max_len, topk):
-    from sglang.srt.hardware_backend.npu.qwen4 import qsa_mqa_paged, qsa_mqa_paged_topk
+    from sglang.srt.hardware_backend.npu.qwen4.qsa_dispatch import (
+        qsa_mqa_paged,
+        qsa_mqa_paged_topk,
+    )
 
     torch.manual_seed(1234 + M + D + page_size)
     max_pages = (max_len + page_size - 1) // page_size
@@ -1018,7 +1025,7 @@ def test_qsa_mqa_paged_topk_parity_and_graph(M, Hq, D, page_size, rpr, max_len, 
 
 def test_qsa_mqa_paged_topk_1m_context():
     """Verify fused MQA+TopK at full 1M context (262,144 compressed blocks, 16,384 pages)."""
-    from sglang.srt.hardware_backend.npu.qwen4 import qsa_mqa_paged_topk
+    from sglang.srt.hardware_backend.npu.qwen4.qsa_dispatch import qsa_mqa_paged_topk
 
     torch.manual_seed(2026)
     M, Hq, D, page_size, topk = 4, 4, 128, 16, 512
@@ -1057,7 +1064,7 @@ def test_qsa_mqa_paged_topk_1m_context():
 
 def test_qsa_1m_dual_bank_physical_lookup():
     """Verify dual-bank UB-cached lookup at full 1M context (W=1,048,576, 16,384 pages)."""
-    from sglang.srt.hardware_backend.npu.qwen4 import (
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import (
         qsa_expand_blocks_to_physical,
         qsa_logical_to_physical,
     )
@@ -1129,7 +1136,7 @@ def test_qsa_1m_dual_bank_physical_lookup():
 def test_qsa_graph_metadata_1m_active_and_skip():
     """Verify active_pages_only and skip_page_table at 1M max_pages=16,384."""
     from types import SimpleNamespace
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_graph_metadata
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import qsa_graph_metadata
 
     max_pages = 16384
     full_page = 64
@@ -1222,7 +1229,7 @@ def _select_packed(q, k, starts, ends, *, defer=True):
 def _select_packed_fallback(q, k, starts, ends, *, defer=True):
     from unittest.mock import patch
 
-    from sglang.srt.hardware_backend.npu.qwen4 import qsa
+    from sglang.srt.hardware_backend.npu.qwen4 import workspaces as qsa
 
     # An unavailable packed kernel returns None and must use materialized logits.
     with patch.object(qsa, "qsa_mqa_packed_topk", return_value=None):
@@ -1270,7 +1277,7 @@ def test_qsa_mqa_packed_topk_order_and_expansion(rows, keys, monkeypatch):
 
 
 def test_qsa_mqa_packed_topk_nonfinite():
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_packed_topk
+    from sglang.kernels.ops.attention.qsa_ascend.indexer import qsa_mqa_packed_topk
 
     rows, keys = 6, 1031
     q = torch.ones((rows, 4, 128), dtype=torch.bfloat16)
@@ -1295,7 +1302,7 @@ def test_qsa_mqa_packed_topk_nonfinite():
 
 
 def test_qsa_mqa_packed_topk_graph_change_inputs():
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_packed_topk
+    from sglang.kernels.ops.attention.qsa_ascend.indexer import qsa_mqa_packed_topk
 
     torch.manual_seed(2143)
     rows, keys = 39, 1539
@@ -1328,7 +1335,7 @@ def test_qsa_mqa_packed_topk_graph_change_inputs():
 
 def test_qsa_mqa_packed_topk_scan_boundaries():
     """Cover every merging fan-in and reuse UB across differently sized row groups."""
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_packed_topk
+    from sglang.kernels.ops.attention.qsa_ascend.indexer import qsa_mqa_packed_topk
 
     # The first 1024 scores are zero. Every subsequent positive score beats
     # the initial threshold, so the first update sees exactly this many hits.
@@ -1364,8 +1371,10 @@ def test_qsa_mqa_packed_topk_scan_boundaries():
 
 def test_qsa_mqa_packed_topk_score_ring():
     """Wrap the GM and L0C rings independently across groups on the same core."""
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import (
         qsa_expand_blocks_to_physical,
+    )
+    from sglang.kernels.ops.attention.qsa_ascend.indexer import (
         qsa_mqa_packed_topk,
         qsa_mqa_packed_topk_physical,
     )
@@ -1405,7 +1414,7 @@ def test_qsa_mqa_packed_topk_score_ring():
 
 
 def test_qsa_mqa_packed_topk_late_nonfinite():
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_packed_topk
+    from sglang.kernels.ops.attention.qsa_ascend.indexer import qsa_mqa_packed_topk
 
     rows, keys = 19, 4099
     q = torch.ones((rows, 4, 128), dtype=torch.bfloat16)
@@ -1426,7 +1435,7 @@ def test_qsa_mqa_packed_topk_late_nonfinite():
 
 
 def test_qsa_mqa_unscaled_tie_and_physical_order():
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+    from sglang.kernels.ops.attention.qsa_ascend.indexer import (
         qsa_mqa_packed,
         qsa_mqa_packed_topk,
         qsa_mqa_packed_topk_physical,
@@ -1481,8 +1490,10 @@ def test_qsa_mqa_unscaled_tie_and_physical_order():
 
 @pytest.mark.parametrize("page_size,width", [(4, 83), (64, 4099), (64, 262144)])
 def test_qsa_mqa_packed_topk_physical_and_graph(page_size, width):
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import (
         qsa_expand_blocks_to_physical,
+    )
+    from sglang.kernels.ops.attention.qsa_ascend.indexer import (
         qsa_mqa_packed_topk,
         qsa_mqa_packed_topk_physical,
     )
@@ -1556,8 +1567,10 @@ def test_qsa_mqa_packed_topk_physical_and_graph(page_size, width):
 @pytest.mark.parametrize("rows", [16, 29])
 def test_qsa_mqa_packed_topk_staggered_scans(rows, keys):
     """Every pair has a different first scan and may end with a partial one."""
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import (
         qsa_expand_blocks_to_physical,
+    )
+    from sglang.kernels.ops.attention.qsa_ascend.indexer import (
         qsa_mqa_packed_topk,
         qsa_mqa_packed_topk_physical,
     )
@@ -1605,9 +1618,11 @@ def test_qsa_mqa_packed_topk_staggered_scans(rows, keys):
 @pytest.mark.parametrize("rows,page_size", [(1, 4), (4, 64), (83, 64)])
 def test_qsa_physical_blocks_attention_and_replay(rows, page_size):
     """Check AIV gathers and AIC ND2NZ against independent token addressing."""
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+    from sglang.kernels.ops.attention.qsa_ascend.indexer import (
         qsa_mqa_packed_topk,
         qsa_mqa_packed_topk_physical_blocks,
+    )
+    from sglang.kernels.ops.attention.qsa_ascend.sparse import (
         qsa_sparse_attention,
         qsa_sparse_attention_blocks,
     )
@@ -1687,7 +1702,7 @@ def test_qsa_physical_blocks_attention_and_replay(rows, page_size):
 @pytest.mark.parametrize("h_kv,gated", [(2, True), (3, False)])
 def test_qsa_physical_blocks_query_pipeline(h_kv, gated):
     """A worker may cross a narrow tail, change KV head or drain before a short row."""
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+    from sglang.kernels.ops.attention.qsa_ascend.sparse import (
         qsa_sparse_attention,
         qsa_sparse_attention_blocks,
     )

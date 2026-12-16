@@ -71,7 +71,7 @@ RUN --mount=type=cache,target=/var/cache/pip \
 
 RUN set -e; \
     mkdir -p "$DSV41_JIT_CACHE_DIR"; \
-    dsv41-entrypoint python3 -m sglang.srt.hardware_backend.npu.dsv41.kernels.build \
+    dsv41-entrypoint python3 -m sglang.kernels.jit.ascend.build \
         --backend native --output "$DSV41_NATIVE_DIR" --jobs "$NATIVE_JOBS" \
         || { cat "$DSV41_NATIVE_DIR"/{configure,build}.log 2>/dev/null; exit 1; }; \
     rm -rf "$DSV41_NATIVE_DIR/cmake"

@@ -3,7 +3,7 @@
 设置 `SGLANG_OPT_DSV41_NPU_PEER_COMM=1`，使用 `serve.sh` 的默认 `DP4(CP2/DP2) + EP8` 或 `DP8/TP1 + EP8` 配置。前者默认开启 `SGLANG_OPT_DSV41_GROUP_CP2_DP2=1`，Attention DP4 分四组，每组两卡，组内 Prefill 用 CP2、Decode 用 DP2（Attention TP=1）；关闭该开关回退传统 DP4/TP2 时，Attention TP2 AllReduce 与 MoE 返回自动回退 HCCL。该通信开关默认关闭，便于与 HCCL 做同配置 A/B。需要重新构建 native 扩展：
 
 ```bash
-PYTHONPATH=python build/dsv41-venv/bin/python -m sglang.srt.hardware_backend.npu.dsv41.kernels.build \
+PYTHONPATH=python build/dsv41-venv/bin/python -m sglang.kernels.jit.ascend.build \
   --output build/dsv41 --jobs 4
 SGLANG_OPT_DSV41_NPU_PEER_COMM=1 DSV41_ATTN_DP_SIZE=4 \
   bash examples/ascend/deepseek_v41/serve.sh

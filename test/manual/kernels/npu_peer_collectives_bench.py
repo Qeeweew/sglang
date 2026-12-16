@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.kernels.ops.communication.npu_peer_collectives import npu_peer_moe_return
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.mhc import MHC, Triplet
+from sglang.kernels.ops.layernorm.ascend_mhc import MHC, Triplet
 from sglang.srt.hardware_backend.npu.dsv41.peer_collectives import PeerMoE
 
 
@@ -103,7 +103,7 @@ def benchmark_ep8(device, rank, iterations):
             )
 
         def hccl_finalize_plus_mega():
-            torch.ops.dsv41.route_combine(values, inverse, ids, weights, partial)
+            torch.ops.sglang_ascend.route_combine(values, inverse, ids, weights, partial)
             hccl_return()
             mhc.mega(
                 output, residual, pre, post, comb, weight, fn, scale, base,

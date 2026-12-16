@@ -209,6 +209,14 @@ class AscendGDNKernel(LinearAttnKernelBase):
             chunk_state=chunk_state,
             chunk_indices=chunk_indices,
             use_qk_l2norm=True,
+            workspace=reserve_workspace(
+                q.device,
+                "gdn_chunk",
+                chunk_workspace_bytes(chunk_indices.shape[0], hv),
+                minimum_mib=16,
+            )
+            if chunk_indices.shape[0]
+            else None,
         )
         return out, None, h
 
@@ -252,7 +260,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         super().init_forward_metadata(forward_batch)
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = False
-        if forward_batch.logical_forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+        if forward_batch.logical_forward_mode in (
+            ForwardMode.EXTEND,
+            ForwardMode.MIXED,
+        ):
             self.forward_metadata.gdn_chunk_indices = self._prefill_chunk_indices(
                 forward_batch
             )

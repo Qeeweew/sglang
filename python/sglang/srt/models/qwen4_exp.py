@@ -141,7 +141,7 @@ if _is_npu:
         ``weight`` is ``[C, 1, K]``. Returns ``[B, C]`` when ``single_token=True``
         (``W == 1``) else ``[B, W, C]``.
         """
-        from sglang.srt.hardware_backend.npu.qwen4 import ple_short_conv as _native_conv
+        from sglang.srt.hardware_backend.npu.qwen4.ple_dispatch import ple_short_conv as _native_conv
 
         return _native_conv(conv_input, weight, dilation, single_token=single_token)
 
@@ -649,9 +649,7 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
             and x.is_contiguous()
             and self.weight.is_contiguous()
         ):
-            from sglang.srt.hardware_backend.npu.qwen4 import (
-                grouped_gemma_rmsnorm as _npu_grouped_gemma_rmsnorm,
-            )
+            from sglang.srt.hardware_backend.npu.qwen4.ple_dispatch import grouped_gemma_rmsnorm as _npu_grouped_gemma_rmsnorm
 
             return _npu_grouped_gemma_rmsnorm(
                 x, self.weight, effective_group_size, self.eps
@@ -1363,7 +1361,7 @@ class Qwen4ExpPLELayer(nn.Module):
             track = _ple_track_targets(forward_batch, batch)
             track_indices, track_offsets = track if track is not None else (None, None)
             if _is_npu:
-                from sglang.srt.hardware_backend.npu.qwen4.ple import (
+                from sglang.kernels.ops.mamba.ascend_short_conv import (
                     ple_short_conv_varlen_fused,
                 )
 
@@ -1731,7 +1729,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 and conv_state.dtype in (torch.bfloat16, torch.float32)
                 and self.short_conv_state_len <= 16
             ):
-                from sglang.srt.hardware_backend.npu.qwen4.ple import (
+                from sglang.kernels.ops.mamba.ascend_short_conv import (
                     ple_short_conv_decode_fused,
                 )
 
@@ -1759,7 +1757,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 batch.token_offsets,
                 self.short_conv_dilation,
             ):
-                from sglang.srt.hardware_backend.npu.qwen4.ple import (
+                from sglang.kernels.ops.mamba.ascend_short_conv import (
                     ple_short_conv_varlen_fused,
                 )
 
@@ -2022,7 +2020,7 @@ class Qwen4ExpLayerExtensionMixin:
         )
 
         if _is_npu and isinstance(self.mlp, Qwen2MoeSparseMoeBlock) and self.mlp.tp_size == 1:
-            from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+            from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
             self.mlp.topk.topk_config.npu_qwen4_renorm = enabled()
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)

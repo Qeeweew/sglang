@@ -8,7 +8,7 @@ Individual functions register (or are imported) under the functional op id
 they logically belong to.
 """
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import register_ascend, register_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
     CapabilityRequirement,
@@ -111,3 +111,17 @@ for _bk in ("torch", "triton"):
         )
     )
 del _bk
+
+
+register_ascend(
+    "elementwise",
+    KernelBackend.JIT,
+    {
+        "ascend_gate": (
+            "ple_gate_reduce",
+            "ple_gate_value",
+            "sigmoid_mul",
+            "sigmoid_gate_mul_broadcast",
+        ),
+    },
+)

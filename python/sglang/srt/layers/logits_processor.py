@@ -519,7 +519,7 @@ class LogitsProcessor(nn.Module):
         self.logit_scale = logit_scale
         self._qwen4_streaming_head = False
         if _is_npu and getattr(config, "model_type", None) == "qwen4_exp_text":
-            from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+            from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
             self._qwen4_streaming_head = get_parallel().tp_size == 1 and enabled()
         self.use_attn_tp_group = get_parallel().enable_dp_lm_head
@@ -1470,9 +1470,7 @@ class LogitsProcessor(nn.Module):
                     and not self.use_fp32_lm_head_output
                     and (out is None or out.dtype == torch.float32)
                 ):
-                    from sglang.srt.hardware_backend.npu.qwen4.lm_head import (
-                        try_lm_head,
-                    )
+                    from sglang.kernels.ops.gemm.ascend.lm_head import try_lm_head
 
                     projected = try_lm_head(hidden_states, lm_head.weight)
                     if projected is not None:

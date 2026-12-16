@@ -82,7 +82,7 @@ def fused_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> torch.Ten
     if not can_fuse_qwen4_gate_value(gate, value):
         raise ValueError("unsupported input for fused Qwen4 PLE gate/value")
     if _is_npu_tensor(gate):
-        from sglang.srt.hardware_backend.npu.qwen4.ple import ple_gate_value
+        from sglang.kernels.ops.elementwise.ascend_gate import ple_gate_value
 
         return ple_gate_value(gate, value)
     output = torch.empty(
@@ -172,7 +172,7 @@ def fused_qwen4_gate_reduce(key, query, value):
     if not can_fuse_qwen4_gate_reduce(key, query, value):
         raise ValueError("unsupported input for Qwen4 PLE gate reduction")
     if _is_npu_tensor(key):
-        from sglang.srt.hardware_backend.npu.qwen4.ple import ple_gate_reduce
+        from sglang.kernels.ops.elementwise.ascend_gate import ple_gate_reduce
 
         return ple_gate_reduce(key, query, value)
     output = torch.empty_like(key)

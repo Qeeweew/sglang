@@ -18,11 +18,11 @@ def main():
     import numpy as np
     import torch
     import torch_npu  # noqa: F401
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.quant_grouped_gemm import (
+    from sglang.kernels.ops.gemm.ascend.quant_grouped_gemm import (
         MXFP4LocalExperts,
         NativeGroupedGemm,
     )
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import Router
+    from sglang.kernels.ops.moe.ascend_router import Router
     from dsv41.kernels.references.mxfp4_grouped import fixture, weight
     from dsv41.kernels.references.quant_packing import pack_experts
     from dsv41.kernels.references.router import reference

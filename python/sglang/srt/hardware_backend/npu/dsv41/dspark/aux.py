@@ -10,7 +10,7 @@ from sglang.srt.hardware_backend.npu.dsv41.mhc import (
     prefill_fusions_enabled,
 )
 
-from ..policy import enabled
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
 
 def capture_aux(model, residual, layer_id):

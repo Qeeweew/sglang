@@ -12,8 +12,7 @@ import threading
 from functools import cache, wraps
 
 import torch
-
-from ..policy import enabled
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +69,7 @@ def _attention_tp_enabled(worker):
 
 @cache
 def _schedule(device, stream, rows, gamma, maximum):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import DSparkSchedule
+    from sglang.kernels.ops.speculative.dspark.ascend_schedule import DSparkSchedule
 
     operator = DSparkSchedule(device=device)
     output = torch.empty(rows, device=device, dtype=torch.int32)
@@ -150,64 +149,30 @@ def _install_verify_epilogue(worker):
     )
 
 
-def adapt_markov(original_markov):
-    if not enabled():
-        return original_markov
-
-    @wraps(original_markov)
-    def markov(cls, **kwargs):
-        if kwargs["base_logits"].device.type == "npu":
-            from .markov import AscendMarkovStep
-
-            return AscendMarkovStep.run(**kwargs)
-        return original_markov(cls, **kwargs)
-
-    return markov
-
-
-def adapt_greedy(original_greedy):
-    if not enabled():
-        return original_greedy
-
-    @wraps(original_greedy)
-    def greedy(cls, **kwargs):
-        if kwargs["base_logits"].device.type == "npu":
-            return cls.torch(**kwargs)
-        return original_greedy(cls, **kwargs)
-
-    return greedy
+def schedule_verify_lens(*, confidence, budget, cfg):
+    """Apply the runtime verify cap while keeping output storage stable."""
+    rows, gamma = confidence.shape
+    maximum = cfg.resolved_max_verify_len()
+    effective_max = resolve_dspark_hetero_max_verify_len(rows=rows, cfg=cfg)
+    # Keep the operator cache key on static (rows, gamma, maximum) so
+    # dynamic hetero max_verify_len updates require zero graph recapture.
+    op, output = _schedule(
+        str(confidence.device),
+        int(torch.npu.current_stream(confidence.device).npu_stream),
+        rows,
+        gamma,
+        maximum,
+    )
+    return op(
+        confidence.float().contiguous(),
+        int(budget),
+        min_verify_len=cfg.min_verify_len,
+        max_verify_len=effective_max,
+        survival_eps=cfg.survival_eps,
+        out=output,
+    )
 
 
-def adapt_schedule(original_schedule):
-    if not enabled():
-        return original_schedule
-
-    @wraps(original_schedule)
-    def schedule(cls, *, confidence, budget, cfg):
-        if confidence.device.type != "npu":
-            return original_schedule(cls, confidence=confidence, budget=budget, cfg=cfg)
-        rows, gamma = confidence.shape
-        maximum = cfg.resolved_max_verify_len()
-        effective_max = resolve_dspark_hetero_max_verify_len(rows=rows, cfg=cfg)
-        # Keep the operator cache key on static (rows, gamma, maximum) so
-        # dynamic hetero max_verify_len updates require zero graph recapture.
-        op, output = _schedule(
-            str(confidence.device),
-            int(torch.npu.current_stream(confidence.device).npu_stream),
-            rows,
-            gamma,
-            maximum,
-        )
-        return op(
-            confidence.float().contiguous(),
-            int(budget),
-            min_verify_len=cfg.min_verify_len,
-            max_verify_len=effective_max,
-            survival_eps=cfg.survival_eps,
-            out=output,
-        )
-
-    return schedule
 
 
 def adapt_accept(original_accept):

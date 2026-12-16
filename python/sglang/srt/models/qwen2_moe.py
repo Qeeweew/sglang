@@ -302,7 +302,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self.reduce_results = reduce_results
         self.tp_size = get_parallel().tp_size
         if _is_npu:
-            from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+            from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
             self._qwen4_910b_gate = (
                 config.model_type == "qwen4_exp_text" and self.tp_size == 1 and enabled()

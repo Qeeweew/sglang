@@ -9,8 +9,8 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.builders.native import build_native
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.attention import DraftAttention
+from sglang.kernels.jit.ascend.builders.native import build_native
+from sglang.kernels.ops.attention.dsv41_ascend.attention import DraftAttention
 from dsv41.kernels.references.draft import oracle_attention, oracle_window
 
 

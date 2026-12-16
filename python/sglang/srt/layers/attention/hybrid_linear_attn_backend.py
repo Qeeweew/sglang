@@ -1814,7 +1814,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         ):
             # Fast bare Ascend C AIV masked DMA commit (zero IndexPutV2, zero sync,
             # skips negative step_indices with zero DMA traffic).
-            from sglang.srt.hardware_backend.npu.qwen4 import (
+            from sglang.kernels.ops.mamba.ascend_state import (
                 gdn_move_intermediate_cache,
             )
 

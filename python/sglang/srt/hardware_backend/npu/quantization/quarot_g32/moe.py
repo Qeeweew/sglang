@@ -117,9 +117,7 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
         # Allocate ONLY final compressed 1C2V G32 payloads (HBM resident by default, or
         # zero-copy ACL_HOST_REG_MAPPED HostBuffer when SGLANG_QUAROT_G32_HOST_MAPPED_VRAM=1).
         if _env_host_mapped_vram():
-            from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.engram import (
-                HostBuffer,
-            )
+            from sglang.kernels.ops.memory.ascend_host import HostBuffer
 
             dev_idx = device.index if device.index is not None else torch.npu.current_device()
             hb_w13_w = HostBuffer((e_local, (2 * i_local) * h // 2), device=dev_idx)
@@ -313,7 +311,7 @@ class NPUQuaRotG32MoEMethod(FusedMoEMethodBase):
         meta = layer._quarot_meta
         if meta["pending"]:
             raise RuntimeError(
-                f"incomplete QuaRot G32 expert weights: pending={list(meta[pending].keys())}"
+                f"incomplete QuaRot G32 expert weights: pending={list(meta['pending'])}"
             )
         if not (meta["loaded"]["w13"] and meta["loaded"]["w2"]):
             # DummyModelLoader path (no checkpoint weights fed): keep unit scales safe for warmup.

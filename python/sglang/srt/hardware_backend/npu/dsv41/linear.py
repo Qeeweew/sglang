@@ -14,7 +14,7 @@ from functools import wraps
 import torch
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
-from .policy import enabled
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +72,7 @@ class SharedW8A8Method(UnquantizedLinearMethod):
         from sglang.srt.layers.linear import get_group_rank_size
         from sglang.srt.runtime_context import get_forward
 
-        from .kernels.ops.h32_quant import swiglu_h32_quant
+        from sglang.kernels.ops.activation.ascend_swiglu import swiglu_h32_quant
 
         if (
             not self.interleaved
@@ -99,7 +99,7 @@ class SharedW8A8Method(UnquantizedLinearMethod):
         return (codes, scale, gate_up.shape[:-1], gate_up.dtype)
 
     def apply(self, layer, x, bias=None):
-        from .kernels.ops.h32_quant import h32_quant
+        from sglang.kernels.ops.quantization.ascend_h32 import h32_quant
 
         if isinstance(x, tuple):
             quantized, scale, lead_shape, out_dtype = x
@@ -199,9 +199,7 @@ class W8A16LinearMethod(UnquantizedLinearMethod):
                     raise ValueError(f"unknown W8A16 merged checkpoint shard: {shard}")
                 self.loaded.add(shard)
             if len(self.loaded) == len(self.parts):
-                from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.w8a16 import (
-                    quantize_bf16_weight,
-                )
+                from sglang.kernels.ops.gemm.ascend.w8a16 import quantize_bf16_weight
 
                 quantize_bf16_weight(self.pending, param, layer.w8a16_scale)
                 self.pending = None
@@ -210,10 +208,7 @@ class W8A16LinearMethod(UnquantizedLinearMethod):
         layer.weight.weight_loader = load
 
     def process_weights_after_loading(self, layer):
-        from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.w8a16 import (
-            W8A16,
-            repack_weight,
-        )
+        from sglang.kernels.ops.gemm.ascend.w8a16 import W8A16, repack_weight
 
         if self.finalized:
             return

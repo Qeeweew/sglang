@@ -1,6 +1,6 @@
 """Layer-normalization kernels."""
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import register_ascend, register_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
     CapabilityRequirement,

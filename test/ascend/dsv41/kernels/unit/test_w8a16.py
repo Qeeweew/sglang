@@ -3,7 +3,7 @@
 import torch
 import pytest
 
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.w8a16 import repack_weight
+from sglang.kernels.ops.gemm.ascend.w8a16 import repack_weight
 from dsv41.kernels.references.w8a16 import dequantize
 
 

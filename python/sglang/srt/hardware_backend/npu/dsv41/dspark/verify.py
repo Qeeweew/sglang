@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import torch
 
 from .. import group_cp2_dp2
-from ..policy import enabled
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +122,7 @@ def _metadata_in_graph(self, fb):
 
 
 def _record(self, layer, source):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import (
+    from sglang.kernels.ops.attention.dsv41_ascend.compressor import (
         CompressorState,
         ProjectedCompressor,
     )

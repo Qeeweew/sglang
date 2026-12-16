@@ -77,7 +77,7 @@ def fake_quant_compressed_kv(x: torch.Tensor) -> torch.Tensor:
         and x.shape[-1] > 0
         and x.shape[-1] % 16 == 0
     ):
-        from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_fp4_fake_quant_kv
+        from sglang.kernels.ops.quantization.ascend_fp4 import qsa_fp4_fake_quant_kv
 
         return qsa_fp4_fake_quant_kv(x)
     blocks = x.float().unflatten(-1, (-1, 16))

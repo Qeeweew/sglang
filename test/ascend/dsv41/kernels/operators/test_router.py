@@ -7,7 +7,7 @@ import weakref
 from pathlib import Path
 
 import torch
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import Router
+from sglang.kernels.ops.moe.ascend_router import Router
 from dsv41.kernels.references.router import compare, reference
 
 

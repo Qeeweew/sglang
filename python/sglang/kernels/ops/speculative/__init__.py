@@ -5,7 +5,7 @@ import them from there. Their ``KernelSpec`` metadata is registered below for
 inventory.
 """
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import register_ascend, register_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
     CapabilityRequirement,
@@ -101,3 +101,15 @@ register_kernel(
 )
 
 __all__ = []
+
+
+register_ascend(
+    "speculative",
+    KernelBackend.TORCH_NPU,
+    {
+        "npu_speculative": (
+            "build_tree",
+            "verify_tree_greedy",
+        ),
+    },
+)

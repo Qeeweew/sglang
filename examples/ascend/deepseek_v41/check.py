@@ -6,9 +6,9 @@ from pathlib import Path
 
 import sglang
 
-from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import load_library
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_path
-from sglang.srt.hardware_backend.npu.dsv41.kernels.builders.native import _sources
+from sglang.kernels.jit.ascend.runtime.native import load_library
+from sglang.kernels.jit.ascend.paths import native_library_path
+from sglang.kernels.jit.ascend.builders.native import _sources
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--quiet", action="store_true")

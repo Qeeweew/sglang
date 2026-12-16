@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.mhc import MHC, Triplet
+from sglang.kernels.ops.layernorm.ascend_mhc import MHC, Triplet
 from dsv41.kernels.references.mhc import (
     check_bf16,
     check_coeff,

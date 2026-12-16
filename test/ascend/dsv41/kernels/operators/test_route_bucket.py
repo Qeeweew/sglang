@@ -18,10 +18,7 @@ def main():
         raise ValueError("explicit physical NPU binding required")
     import torch
     import torch_npu  # noqa: F401
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import (
-        Router,
-        RoutingPlan,
-    )
+    from sglang.kernels.ops.moe.ascend_router import Router, RoutingPlan
     from dsv41.kernels.references.route_bucket import compare, reference
 
     torch.npu.set_device(0)

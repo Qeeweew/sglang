@@ -4,7 +4,7 @@ from functools import wraps
 
 import torch
 
-from ..policy import enabled
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
 
 def restore_replay_embeddings(view, runner):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import register_ascend, register_kernel
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import CUDA_ONLY, KernelBackend, KernelSpec
 
@@ -171,3 +171,26 @@ for _fn in ("kda_track_conv_window", "kda_track_ssm_state"):
         )
     )
 del _fn
+
+
+register_ascend(
+    "mamba",
+    KernelBackend.JIT,
+    {
+        "ascend_conv": ("gdn_causal_conv1d",),
+        "ascend_short_conv": (
+            "ple_short_conv",
+            "ple_short_conv_decode_fused",
+            "ple_short_conv_verify_fused",
+            "ple_short_conv_state",
+            "ple_short_conv_varlen_fused",
+        ),
+        "ascend_state": (
+            "gdn_move_intermediate_cache",
+            "gdn_copy_slots",
+            "gdn_conv_state_rollback",
+            "gdn_track_mamba_state",
+            "gdn_commit_track_indices",
+        ),
+    },
+)

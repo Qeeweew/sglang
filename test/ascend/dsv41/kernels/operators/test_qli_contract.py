@@ -236,7 +236,7 @@ def run(args, witnesses):
     if not visibility or "," in visibility:
         raise ValueError("bind exactly one physical NPU with ASCEND_RT_VISIBLE_DEVICES")
     import torch_npu  # noqa: F401
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.qli import QLIPlan
+    from sglang.kernels.ops.attention.dsv41_ascend.qli import QLIPlan
 
     torch.npu.set_device(0)
     records = []
@@ -582,7 +582,7 @@ if __name__ == "__main__":
         print(json.dumps({name: info for name, _, info in witnesses}, indent=2))
     else:
         if args.library_dir is None:
-            from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import (
+            from sglang.kernels.jit.ascend.paths import (
                 native_library_path,
             )
 

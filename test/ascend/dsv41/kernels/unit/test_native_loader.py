@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime import native
+from sglang.kernels.jit.ascend.runtime import native
 
 
 def test_loader_pins_one_resolved_version(tmp_path, monkeypatch):
@@ -25,11 +25,11 @@ def test_loader_pins_one_resolved_version(tmp_path, monkeypatch):
     )
     configure = Mock()
     validate = Mock()
-    ops = SimpleNamespace(abi=lambda: 41, configure_jit=configure)
+    ops = SimpleNamespace(abi=lambda: 43, configure_jit=configure)
     monkeypatch.setattr(native, "_loaded_path", None)
     monkeypatch.setattr(native, "validate_jit_toolchain", validate)
     monkeypatch.setattr(native.torch.ops, "load_library", loads.append)
-    monkeypatch.setattr(native.torch.ops, "dsv41", ops)
+    monkeypatch.setattr(native.torch.ops, "sglang_ascend", ops)
     assert native.load_library(alias) is ops
     assert native.load_library(alias) is ops
     alias.unlink()
@@ -60,7 +60,30 @@ def test_failed_load_does_not_publish_a_version(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "abi", [12, 13, 14, 15, 16, 17, 18, 19, 23, 24, 28, 29, 30, 31, 32, 33, 36, 37, 40]
+    "abi",
+    [
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        23,
+        24,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        36,
+        37,
+        40,
+        41,
+        42,
+    ],
 )
 def test_obsolete_native_abi_is_rejected(tmp_path, monkeypatch, abi):
     library = tmp_path / f"abi{abi}.so"
@@ -69,7 +92,9 @@ def test_obsolete_native_abi_is_rejected(tmp_path, monkeypatch, abi):
     monkeypatch.setattr(native, "_loaded_path", None)
     monkeypatch.setattr(native, "validate_jit_toolchain", lambda publication: None)
     monkeypatch.setattr(native.torch.ops, "load_library", lambda path: None)
-    monkeypatch.setattr(native.torch.ops, "dsv41", SimpleNamespace(abi=lambda: abi))
+    monkeypatch.setattr(
+        native.torch.ops, "sglang_ascend", SimpleNamespace(abi=lambda: abi)
+    )
     with pytest.raises(RuntimeError, match="incompatible.*rebuild"):
         native.load_library(library)
     assert native._loaded_path is None

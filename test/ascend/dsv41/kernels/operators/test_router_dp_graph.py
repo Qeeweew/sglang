@@ -16,7 +16,7 @@ def run(args):
         raise ValueError("bind the physical device before importing Torch")
     import torch
     import torch_npu  # noqa: F401
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import Router
+    from sglang.kernels.ops.moe.ascend_router import Router
 
     args.output.mkdir(parents=True, exist_ok=False)
     torch.npu.set_device(0)

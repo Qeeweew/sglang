@@ -22,11 +22,11 @@ from sglang.srt.hardware_backend.npu.dsv41.attention.request_window import (
 from sglang.srt.hardware_backend.npu.dsv41.dspark.verify import (
     write_provisional_source_kv,
 )
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import (
+from sglang.kernels.ops.attention.dsv41_ascend.compressor import (
     CompressorState,
-    PositionQuant,
     ProjectedCompressor,
 )
+from sglang.kernels.ops.attention.dsv41_ascend.position_quant import PositionQuant
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import RMSNorm as SparseRMSNorm
 from sglang.srt.model_executor.forward_mode import ForwardMode
 

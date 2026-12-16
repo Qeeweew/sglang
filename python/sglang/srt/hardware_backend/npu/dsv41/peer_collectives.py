@@ -33,7 +33,7 @@ class PeerCommunicator:
     def __init__(self, cpu_group, device):
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError("warm peer collective before NPU Graph capture")
-        from .kernels.runtime.native import load_library
+        from sglang.kernels.jit.ascend.runtime.native import load_library
 
         if dist.get_world_size(cpu_group) != self.world:
             raise ValueError("peer collective group size does not match communicator")
@@ -47,7 +47,7 @@ class PeerCommunicator:
         error = None
         try:
             load_library()
-            self.handle = torch.classes.dsv41.PeerCommunicator(
+            self.handle = torch.classes.sglang_ascend.PeerCommunicator(
                 self.device.index, dist.get_rank(cpu_group), self.world
             )
             metadata = (self.handle.key(), self.handle.pid(), None)
@@ -163,7 +163,7 @@ def close_group_peer_all_reduce(cpu_group):
 
 
 def enabled():
-    from .policy import enabled as native_enabled
+    from sglang.kernels.arch.ascend import dsv41_enabled as native_enabled
 
     return native_enabled() and envs.SGLANG_OPT_DSV41_NPU_PEER_COMM.get()
 

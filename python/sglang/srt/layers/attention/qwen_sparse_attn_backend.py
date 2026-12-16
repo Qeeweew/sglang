@@ -101,7 +101,7 @@ def _npu_sparse_attention(
     )
 
     if k_cache.dtype == torch.uint8 and k_cache.ndim == 2:
-        from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+        from sglang.srt.hardware_backend.npu.qwen4.workspaces import (
             qsa_sparse_attention,
             qsa_sparse_attention_blocks,
         )
@@ -1288,7 +1288,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             extend_lens = None
             extend_len = 0
         if _is_npu:
-            from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_graph_metadata
+            from sglang.kernels.ops.attention.qsa_ascend.metadata import (
+                qsa_graph_metadata,
+            )
 
             qsa_graph_metadata(
                 mode=mode,
@@ -1577,7 +1579,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and table.is_contiguous()
             and table.numel() > 0
         ):
-            from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+            from sglang.kernels.ops.attention.qsa_ascend.metadata import (
                 qsa_logical_to_physical,
             )
 
@@ -1704,7 +1706,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and table.numel() > 0
             and query_positions is not None
         ):
-            from sglang.srt.hardware_backend.npu.qwen4.qsa import (
+            from sglang.kernels.ops.attention.qsa_ascend.metadata import (
                 qsa_expand_blocks_to_physical,
             )
 

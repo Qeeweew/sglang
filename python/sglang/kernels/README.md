@@ -102,6 +102,22 @@ stage/runner registrations and test cases when splitting files. See the
 [kernel organization skill](../../../.claude/skills/kernel-organization/SKILL.md)
 for the review checklist.
 
+## Ascend C
+
+Store tensor APIs in their operator groups. For example, GDN recurrent and
+chunked attention live in [`attention/linear/gdn_ascend`](ops/attention/linear/gdn_ascend),
+with convolution and state operations in `mamba`. The NPU backend in SRT owns
+model state, cache pools and reusable workspaces. Group imports register NPU
+targets without loading the extension.
+
+[`jit/ascend/native/components.json`](jit/ascend/native/components.json) maps each
+build component to a source directory. Its optional `files` map assigns logical
+include paths to files in other groups or nested directories. CMake compiles the
+host bindings from these directories. DeepJIT reads a component-relative snapshot
+built from the same sources. Build with `python -m sglang.kernels.jit.ascend.build`.
+The extension uses `torch.ops.sglang_ascend` and `torch.classes.sglang_ascend`
+as of ABI 43.
+
 ## Agent-generated kernel backends: `kda_kernels/` and `cake_kernels/`
 
 These two directories hold implementations produced by kernel-generating agents

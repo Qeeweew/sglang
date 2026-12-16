@@ -19,10 +19,8 @@ _HEALTH = (
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.dspark_schedule import (
-    DSparkSchedule,
-)
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_path
+from sglang.kernels.ops.speculative.dspark.ascend_schedule import DSparkSchedule
+from sglang.kernels.jit.ascend.paths import native_library_path
 from dsv41.kernels.references.dspark import (
     ROOT,
     SOURCE,

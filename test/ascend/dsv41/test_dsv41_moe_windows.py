@@ -120,7 +120,7 @@ def _resident_experts(g32):
     from dsv41.kernels.references.mxfp4_grouped import fixture
     from dsv41.kernels.references.quant_packing import pack_experts
 
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.int4_g32_a8 import pack_g32
+    from sglang.kernels.ops.gemm.ascend.int4_g32_a8 import pack_g32
     from sglang.srt.hardware_backend.npu.dsv41.linear import (
         SharedW8A8Method,
         W8A16LinearMethod,
@@ -210,7 +210,7 @@ def test_native_windowed_moe_matches_unwindowed(
     monkeypatch, g32, rows, budget, stride, counts, valid
 ):
     from sglang.srt import runtime_context
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import Router
+    from sglang.kernels.ops.moe.ascend_router import Router
 
     torch.npu.set_device(0)
     monkeypatch.setenv("SGLANG_DSV41_910B", "1")

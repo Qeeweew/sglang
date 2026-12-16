@@ -798,9 +798,7 @@ def fill_front_out_cache_loc_func(
         )
         return
     if _is_npu:
-        from sglang.srt.hardware_backend.npu.native_ops import (
-            mem_cache as _npu_mem_cache,
-        )
+        from sglang.kernels.ops.kvcache import npu_mem_cache as _npu_mem_cache
 
         _npu_mem_cache.cache_loc_update(
             rows, window, starts, num_front, front_out_cache_loc

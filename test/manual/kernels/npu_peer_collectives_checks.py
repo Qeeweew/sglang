@@ -13,7 +13,7 @@ from sglang.srt.hardware_backend.npu.dsv41.peer_collectives import PeerMoE
 def validate_ep8(device, rank, stress):
     comm = PeerMoE(dist.group.WORLD, device)
     assert comm.handle is not None
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.mhc import MHC, Triplet
+    from sglang.kernels.ops.layernorm.ascend_mhc import MHC, Triplet
 
     mhc = MHC()
 

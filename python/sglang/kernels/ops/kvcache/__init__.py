@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import register_ascend, register_kernel
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import KernelBackend, KernelSpec
 
@@ -83,4 +83,28 @@ register_kernel(
             "sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache:store_fp4_index_k_cache"
         ),
     )
+)
+
+
+register_ascend(
+    "kvcache",
+    KernelBackend.TORCH_NPU,
+    {
+        "npu_mem_cache": (
+            "scatter_nd_update_",
+            "reshape_and_cache",
+            "cache_loc_update",
+        ),
+    },
+)
+
+register_ascend(
+    "kvcache",
+    KernelBackend.JIT,
+    {
+        "ascend_qsa": (
+            "qsa_gather_compressed_keys",
+            "qsa_fp4_store",
+        ),
+    },
 )

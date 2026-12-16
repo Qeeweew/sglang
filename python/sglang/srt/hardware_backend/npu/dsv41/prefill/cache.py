@@ -10,7 +10,7 @@ import logging
 from contextvars import ContextVar
 from functools import wraps
 
-from ..policy import enabled
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
 logger = logging.getLogger(__name__)
 _pool_is_draft = ContextVar("dsv41_pool_is_draft", default=False)

@@ -13,9 +13,7 @@ import torch_npu  # noqa: F401
 
 def _reference_gather_rope(freqs_cis: torch.Tensor, positions: torch.Tensor):
     """Unfused Torch reference matching the pre-optimization 7-op gather_rope."""
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.position_quant import (
-        RopeTables,
-    )
+    from sglang.kernels.ops.attention.dsv41_ascend.position_quant import RopeTables
 
     table = torch.view_as_real(freqs_cis).flatten(-2)
     limit = table.shape[0]

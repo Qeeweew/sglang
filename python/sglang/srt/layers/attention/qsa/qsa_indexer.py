@@ -261,7 +261,7 @@ class QSAIndexer(MultiPlatformOp):
             source_rope = pool.qsa_rope_position_buffer
         compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
         if _is_npu and source_keys.device.type == "npu":
-            from sglang.srt.hardware_backend.npu.qwen4 import (
+            from sglang.kernels.ops.attention.qsa_ascend.metadata import (
                 qsa_index_k_compress_store,
             )
         else:
@@ -476,7 +476,9 @@ class QSAIndexer(MultiPlatformOp):
         the row's start either way."""
         rows = q.shape[0]
         if _is_npu:
-            from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_mqa_packed_topk
+            from sglang.srt.hardware_backend.npu.qwen4.workspaces import (
+                qsa_mqa_packed_topk,
+            )
 
             # The fused path never materializes [rows, keys] logits, so it
             # needs neither the logits budget nor the chunk output copies.

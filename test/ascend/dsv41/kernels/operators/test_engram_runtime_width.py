@@ -6,10 +6,8 @@ import os
 import torch
 import torch_npu  # noqa: F401
 from dsv41.kernels.references.engram import check, reference
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.engram import (
-    EngramTable,
-    HostBuffer,
-)
+from sglang.kernels.ops.embeddings.ascend_engram import EngramTable
+from sglang.kernels.ops.memory.ascend_host import HostBuffer
 
 
 def _check_table_edges(library=None, allocation="mmap"):

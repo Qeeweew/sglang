@@ -50,7 +50,9 @@ class DSV41AttentionBackend(AttentionBackend):
         return _precapture_commit_graphs(self)
 
     def __init__(self, runner):
-        from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import PositionQuant
+        from sglang.kernels.ops.attention.dsv41_ascend.position_quant import (
+            PositionQuant,
+        )
 
         self.config = runner.model_config.hf_config
         self.pool = runner.token_to_kv_pool
@@ -186,8 +188,8 @@ class DSV41AttentionBackend(AttentionBackend):
         return meta
 
     def _init_query_resources(self, meta, decode):
-        from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import (
-            QLIPlan,
+        from sglang.kernels.ops.attention.dsv41_ascend.qli import QLIPlan
+        from sglang.kernels.ops.attention.dsv41_ascend.attention import (
             SparseAttention,
             WindowAttention,
         )
@@ -803,7 +805,7 @@ class DSV41AttentionBackend(AttentionBackend):
             from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
                 expanded_rope,
             )
-            from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.position_quant import (
+            from sglang.kernels.ops.attention.dsv41_ascend.position_quant import (
                 RopeTables,
             )
 
@@ -940,7 +942,7 @@ class DSV41AttentionBackend(AttentionBackend):
             self.request_window.commit(layer_id, values)
 
     def _source(self, layer):
-        from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import (
+        from sglang.kernels.ops.attention.dsv41_ascend.compressor import (
             CompressorState,
             ProjectedCompressor,
         )

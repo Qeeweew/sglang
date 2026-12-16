@@ -4,7 +4,7 @@ import os
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.projection import (
+from sglang.kernels.ops.gemm.ascend.projection import (
     DenseProjection,
     WoAProjection,
     repack_linear,

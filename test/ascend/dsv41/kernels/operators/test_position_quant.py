@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 import torch_npu
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.position_quant import (
+from sglang.kernels.ops.attention.dsv41_ascend.position_quant import (
     PositionQuant,
     RopeTables,
 )

@@ -72,9 +72,7 @@ class GroupedGemmaRMSNorm(nn.Module):
             and x.is_contiguous()
             and self.weight.is_contiguous()
         ):
-            from sglang.srt.hardware_backend.npu.qwen4 import (
-                grouped_gemma_rmsnorm as _npu_grouped_gemma_rmsnorm,
-            )
+            from sglang.srt.hardware_backend.npu.qwen4.ple_dispatch import grouped_gemma_rmsnorm as _npu_grouped_gemma_rmsnorm
 
             return _npu_grouped_gemma_rmsnorm(
                 x, self.weight, effective_group_size, self.variance_epsilon
@@ -322,7 +320,7 @@ class GatedResidual(HyperConnectionBase):
             and self.input_mix_weight_down.weight.is_contiguous()
             and self.input_mix_weight_up.weight.is_contiguous()
         ):
-            from sglang.srt.hardware_backend.npu.qwen4.hc import hc_mix as _npu_hc_mix
+            from sglang.srt.hardware_backend.npu.qwen4.workspaces import hc_mix as _npu_hc_mix
 
             mixed_input = _npu_hc_mix(
                 hyper_input_normed,
@@ -466,9 +464,7 @@ class GatedResidual(HyperConnectionBase):
             and hyper_input_normed.is_contiguous()
             and self.block_inject_weight.weight.is_contiguous()
         ):
-            from sglang.srt.hardware_backend.npu.qwen4.hc import (
-                hc_combine_and_norm as _npu_hc_combine_and_norm,
-            )
+            from sglang.srt.hardware_backend.npu.qwen4.workspaces import hc_combine_and_norm as _npu_hc_combine_and_norm
 
             return _npu_hc_combine_and_norm(
                 block_output,
@@ -520,9 +516,7 @@ class GatedResidual(HyperConnectionBase):
             and hyper_input_normed.is_contiguous()
             and self.block_inject_weight.weight.is_contiguous()
         ):
-            from sglang.srt.hardware_backend.npu.qwen4.hc import (
-                hc_combine as _npu_hc_combine,
-            )
+            from sglang.srt.hardware_backend.npu.qwen4.workspaces import hc_combine as _npu_hc_combine
 
             return _npu_hc_combine(
                 block_output,

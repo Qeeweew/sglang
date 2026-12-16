@@ -21,15 +21,10 @@ from dsv41.kernels.references.engram_hash import (
     oracle_gate,
     oracle_hash,
 )
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.engram import (
-    EngramTable,
-    HostBuffer,
-)
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.engram_ops import (
-    EngramOps,
-    HashParameters,
-)
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_path
+from sglang.kernels.ops.embeddings.ascend_engram import EngramTable
+from sglang.kernels.ops.memory.ascend_host import HostBuffer
+from sglang.kernels.ops.embeddings.ascend_ngram import EngramOps, HashParameters
+from sglang.kernels.jit.ascend.paths import native_library_path
 
 
 def _case_hash(op, p, params, counts, histories, records):

@@ -11,12 +11,12 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.builders.native import build_native
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.compressor import (
+from sglang.kernels.jit.ascend.builders.native import build_native
+from sglang.kernels.ops.attention.dsv41_ascend.compressor import (
     CompressorState,
     ProjectedCompressor,
 )
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import ROOT, native_library_path
+from sglang.kernels.jit.ascend.paths import ROOT, native_library_path
 from dsv41.kernels.references.compressor import (
     oracle_commit,
     oracle_prepare,

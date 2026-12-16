@@ -13,7 +13,7 @@ from functools import wraps
 
 import torch
 
-from ..policy import enabled
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
 CED_KEEP_TOKENS = 140
 
@@ -251,7 +251,7 @@ class TailRows:
                 if out is None
                 else out.copy_(selected)
             )
-        from ..kernels.ops.row_copy import gather_rows
+        from sglang.kernels.ops.memory.row_copy import gather_rows
 
         return gather_rows(tensor.contiguous(), self.row_map, out=out)
 
@@ -396,7 +396,7 @@ def adapt_scatter_tail(original_scatter):
     def scatter_tail(tail, rows, num_tokens, zero=False):
         if not isinstance(tail, TailRows):
             return original_scatter(tail, rows, num_tokens, zero=zero)
-        from ..kernels.ops.row_copy import scatter_rows
+        from sglang.kernels.ops.memory.row_copy import scatter_rows
 
         output = rows.new_zeros((num_tokens, *rows.shape[1:]))
         if (

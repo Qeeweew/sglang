@@ -21,10 +21,10 @@ routed experts. The backend also recognizes the target-only
 | `dspark/` | Draft attention, KV injection and target verification |
 | `moe.py`, `parallel.py` | Resident MXFP4 experts, bounded scratch and DP collectives |
 | `checkpoint.py`, `dense_weights.py`, `linear.py`, `engram.py` | Checkpoint loading and persistent weight layouts |
-| `kernels/ops` | Python operator contracts and prepared invocations |
-| `kernels/native` | Ascend C sources, C++ bindings, and launch plans |
-| `kernels/runtime` | Library loading and explicit device preparation |
-| `kernels/builders` | Incremental host builds and immutable publication |
+| `sglang.kernels.ops` | Python operator contracts and prepared invocations |
+| `sglang.kernels.jit.ascend.native` | Ascend C sources, C++ bindings, and launch plans |
+| `sglang.kernels.jit.ascend.runtime` | Library loading and explicit device preparation |
+| `sglang.kernels.jit.ascend.builders` | Incremental host builds and immutable publication |
 | repository `3rdparty/deepjit` | Pinned compiler/cache/loader dependency |
 
 The adapters are wired at SGLang definitions and factories. There is no global
@@ -40,7 +40,7 @@ Run these commands from the SGLang repository root:
 bash examples/ascend/deepseek_v41/prepare_env.sh
 source /usr/local/Ascend/cann-9.1.0/set_env.sh
 export DSV41_PYTHON="$PWD/build/dsv41-venv/bin/python"
-"$DSV41_PYTHON" -m sglang.srt.hardware_backend.npu.dsv41.kernels.build \
+"$DSV41_PYTHON" -m sglang.kernels.jit.ascend.build \
   --output "$PWD/build/dsv41" --jobs 2
 ```
 
@@ -172,9 +172,10 @@ verify bucket. Accept commits only the selected prefix to the ring. The standard
 
 ## Native operator library
 
-The component name in `kernels/native/components.json` selects a directory for
-the host build and the DeepJIT source snapshot. The Python operator wrappers
-live in `kernels/ops/`. In each native component, `binding.cpp` checks tensor
+[`components.json`](../../../../kernels/jit/ascend/native/components.json) maps each
+component to its source directory and any files it shares across operator groups.
+DeepJIT uses the component-relative names in the published snapshot. Python
+operators live in `sglang.kernels.ops`. In each component, `binding.cpp` checks tensor
 contracts, `launch.cpp` selects a prepared kernel on the current stream, and
 the `.asc` entry runs the device pipeline.
 
@@ -200,6 +201,10 @@ split-phase and cross-core synchronization. On the host, `common/actual_entry.h`
 caches geometry-specialized JIT handles per thread.
 
 ## Build and deployment boundaries
+
+ABI 43 registers operators under `torch.ops.sglang_ascend` and custom classes
+under `torch.classes.sglang_ascend`. Rebuild the extension and restart workers
+when upgrading from an earlier ABI.
 
 The native builder publishes `libdsv41_kernels.so`, its manifest, and source
 snapshots under immutable version directories. Keep the whole publication,
@@ -228,11 +233,11 @@ There is no TP-specific path. Sampled steps, saved logits and unsupported
 types use the original Torch local selection; strided gathered packets use
 the original Torch merge. Compatible publications fall back for each missing
 optional operator. Use the ordinary eager draft warmup or explicitly prepare with
-`torch.ops.dsv41.precompile_dspark_markov()` on the initialized current NPU
+`torch.ops.sglang_ascend.precompile_dspark_markov()` on the initialized current NPU
 before standalone Graph capture.
 
 Target attention uses `elementwise.split_rms_norm` (dispatcher:
-`torch.ops.dsv41.split_rms_norm`) for packed WQKV-A. In one launch, paired
+`torch.ops.sglang_ascend.split_rms_norm`) for packed WQKV-A. In one launch, paired
 vector workers normalize the two row segments using their own weights and
 epsilons. Outputs are contiguous BF16 matrices; WQ-B, the indexer and the
 KV path consume them unchanged. Both target prepare entry points share this

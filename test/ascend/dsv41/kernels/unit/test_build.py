@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from sglang.srt.hardware_backend.npu.dsv41.kernels.builders import native as build
+from sglang.kernels.jit.ascend.builders import native as build
 
 
 def test_subset_identity_tracks_cross_component_header_closure(tmp_path, monkeypatch):
@@ -398,3 +398,34 @@ def test_deepjit_header_changes_keep_provenance_immutable(project):
     assert (first.parent / "manifest.json").read_bytes() == before
     after = json.loads((second.parent / "manifest.json").read_text())
     assert after["sources"]["3rdparty/deepjit/header.hpp"] == build._hash(header)
+
+
+def test_grouped_sources_preserve_component_include_paths():
+    """A partial publication must contain the same GDN files as a full one."""
+    native = build.ROOT / "native"
+    layout = build.SourceLayout(native)
+    subset = build._sources(["qwen4_gdn"])
+    expected = {
+        "recurrent.asc": "attention/linear/gdn/decode/recurrent.asc",
+        "chunk_prepare.asc": "attention/linear/gdn/prefill/chunk_prepare.asc",
+        "chunk_wy.h": "attention/linear/gdn/prefill/chunk_wy.h",
+        "chunk_scan_out.asc": "attention/linear/gdn/prefill/chunk_scan_out.asc",
+        "conv1d.asc": "mamba/gdn/conv1d.asc",
+        "state_commit.asc": "mamba/gdn/state_commit.asc",
+        "gated_rmsnorm.asc": "layernorm/gated_rmsnorm/gated_rmsnorm.asc",
+    }
+    for logical, source in expected.items():
+        assert f"native/{source}" in subset
+        assert layout.resolve(f"qwen4_gdn/{logical}") == native / source
+        assert layout.snapshot_name(native / source) == f"native/qwen4_gdn/{logical}"
+    assert not any(name.startswith("native/attention/qsa/") for name in subset)
+
+
+def test_native_inventory_has_unique_round_trip_and_no_orphan_kernels():
+    native = build.ROOT / "native"
+    layout = build.SourceLayout(native)
+    sources = set(layout.sources(build.COMPONENTS))
+    assert set(native.rglob("*.asc")) <= sources
+    for path in sources:
+        logical = Path(layout.snapshot_name(path)).relative_to("native")
+        assert layout.resolve(logical) == path

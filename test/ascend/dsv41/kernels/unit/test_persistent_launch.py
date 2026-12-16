@@ -1,7 +1,6 @@
 """Launch occupancy must preserve constexpr scheduling and device argument ABI."""
 
 import subprocess
-from pathlib import Path
 
 
 def test_persistent_grid_and_partition_coverage(tmp_path):
@@ -40,7 +39,7 @@ public:
     source = tmp_path / "probe.cpp"
     source.write_text(r"""
 #include <common/jit.h>
-#include <router/layout.h>
+#include <moe/router/layout.h>
 #include <cassert>
 #include <limits>
 namespace native_jit {
@@ -112,9 +111,8 @@ int main() {
     catch (const std::runtime_error &) {}
 }
 """)
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import ROOT
+    from sglang.kernels.jit.ascend.paths import ROOT
 
-    root = ROOT
     executable = tmp_path / "probe"
     subprocess.run(
         [
@@ -124,7 +122,7 @@ int main() {
             "-I",
             str(tmp_path),
             "-I",
-            str(root / "native"),
+            str(ROOT / "native"),
             str(source),
             "-o",
             str(executable),

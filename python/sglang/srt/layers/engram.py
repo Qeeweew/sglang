@@ -300,7 +300,7 @@ class EngramHasher(nn.Module):
 
     def init_history(self, num_req_slots: int, device) -> None:
         """Allocate oldest-first history with a spare row for graph padding."""
-        from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+        from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
         if enabled() and torch.device(device).type == "npu":
             from sglang.srt.hardware_backend.npu.dsv41 import engram as dsv41_engram
@@ -354,7 +354,7 @@ class EngramHasher(nn.Module):
     def forward(
         self, input_ids: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
-        from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+        from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
         if enabled() and input_ids.device.type == "npu":
             from sglang.srt.hardware_backend.npu.dsv41 import engram as dsv41_engram
@@ -587,7 +587,7 @@ class EngramHasher(nn.Module):
         commit_lens: torch.Tensor,
     ) -> None:
         """Commit anchor + accepted drafts; the bonus is the next block's anchor."""
-        from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+        from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
         if enabled() and verify_ids_2d.device.type == "npu":
             from sglang.srt.hardware_backend.npu.dsv41 import engram as dsv41_engram
@@ -1702,7 +1702,7 @@ def engram_gate(
     whose ``input_ids`` entry is ``image_token_id``, which keep ``x``."""
     # ``kv`` is the wkv projection of the same tokens, so a shape mismatch is a
     # caller bug that ``fused_engram_gate`` asserts on, not a reason to fall back.
-    from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+    from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
     if enabled() and x.device.type == "npu":
         from sglang.srt.hardware_backend.npu.dsv41 import engram as dsv41_engram

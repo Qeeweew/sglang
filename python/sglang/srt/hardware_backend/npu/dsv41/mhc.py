@@ -5,12 +5,12 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import cache, wraps
+from functools import wraps
 
 import torch
-
-from sglang.srt.hardware_backend.npu.dsv41.dense_weights import enabled
-from sglang.srt.hardware_backend.npu.dsv41.kernels.config import V41
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
+from sglang.kernels.ops.layernorm.ascend_mhc_dispatch import operator
+from sglang.srt.hardware_backend.npu.dsv41.geometry import V41
 
 logger = logging.getLogger(__name__)
 _prefill_fusions = ContextVar("dsv41_prefill_fusions", default=None)
@@ -62,13 +62,6 @@ def _head_norm(model, value):
     if prefill_fusions_enabled() and value.device.type == "npu":
         return value
     return model.norm(value)
-
-
-@cache
-def operator():
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import MHC
-
-    return MHC()
 
 
 def _supported(cfg, residual):
@@ -297,42 +290,3 @@ def adapt_refresh(original_refresh):
         return result
 
     return refresh
-
-
-def adapt_head_collapse(original_head_collapse):
-    if not enabled():
-        return original_head_collapse
-
-    @wraps(original_head_collapse)
-    def head_collapse(x_flat, pre, hc, out_dtype):
-        if (
-            enabled()
-            and x_flat.device.type == "npu"
-            and (hc == 4)
-            and (x_flat.ndim == 2)
-            and (x_flat.shape[1] == 20480)
-        ):
-            if out_dtype != torch.bfloat16:
-                raise ValueError("V4.1/910B mHC head output must be BF16")
-            return operator().collapse(x_flat.contiguous(), pre.contiguous())
-        return original_head_collapse(x_flat, pre, hc, out_dtype)
-
-    return head_collapse
-
-
-def adapt_broadcast(original_broadcast):
-    if not enabled():
-        return original_broadcast
-
-    @wraps(original_broadcast)
-    def broadcast(x, hc_mult):
-        if (
-            enabled()
-            and x.device.type == "npu"
-            and (hc_mult == 4)
-            and (x.shape[-1] == V41.hidden)
-        ):
-            return x.unsqueeze(1).expand(-1, hc_mult, -1).contiguous()
-        return original_broadcast(x, hc_mult)
-
-    return broadcast

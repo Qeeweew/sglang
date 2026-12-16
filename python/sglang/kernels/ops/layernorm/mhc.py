@@ -1,4 +1,4 @@
-from sglang.srt.hardware_backend.npu.dsv41 import mhc as _dsv41_mhc
+from sglang.kernels.ops.layernorm import ascend_mhc_dispatch as _dsv41_mhc
 
 
 import functools

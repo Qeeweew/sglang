@@ -36,7 +36,7 @@ def _renormalize_softmax(weights: torch.Tensor, topk_config: "TopKConfig") -> to
         if getattr(_renorm, "device", None) == weights.device:
             return _renorm.op(weights)
         if not torch.npu.is_current_stream_capturing():
-            from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
+            from sglang.kernels.jit.ascend.runtime.native import (
                 load_library,
             )
 
@@ -47,7 +47,7 @@ def _renormalize_softmax(weights: torch.Tensor, topk_config: "TopKConfig") -> to
                 _renorm.op = op
                 return result
 
-    from sglang.srt.hardware_backend.npu.native_ops import norm as npu_norm_ops
+    from sglang.kernels.ops.layernorm import npu_norm as npu_norm_ops
 
     return npu_norm_ops.l1_norm(weights).to(torch.float32)
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import torch
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.qli import QLIPlan
+from sglang.kernels.ops.attention.dsv41_ascend.qli import QLIPlan
 from dsv41.kernels.references.qli import compare, oracle
 
 

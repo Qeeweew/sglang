@@ -14,7 +14,7 @@ from sglang.kernels.ops.speculative.verify_sampling import (
     _npu_tree_speculative_sampling_target_only,
     compact_chain_speculative_sampling_target_only,
 )
-from sglang.srt.hardware_backend.npu.qwen4.sampling import (
+from sglang.kernels.ops.sampling.ascend import (
     npu_sample_from_probs,
     npu_top_p_renorm_probs,
 )

@@ -13,7 +13,7 @@ import pytest
 
 
 def run(args):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.health import (
+    from sglang.kernels.jit.ascend.runtime.health import (
         health_snapshot,
     )
 
@@ -22,7 +22,7 @@ def run(args):
 
     import torch
     import torch_npu  # noqa: F401
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.elementwise import (
+    from sglang.kernels.ops.activation.ascend_swiglu import (
         ClippedSwiGLU,
         PackedClippedSwiGLU,
     )

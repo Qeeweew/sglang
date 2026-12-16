@@ -33,8 +33,8 @@ def _ref_short_conv(conv_input: torch.Tensor, weight: torch.Tensor, dilation: in
 @pytest.mark.parametrize("id_dtype", [torch.int64, torch.int32])
 @pytest.mark.parametrize("rows", [0, 1, 2, 3, 31, 32, 33, 65, 257])
 def test_qwen4_ple_gather_hostbuffer_uva(dim, id_dtype, rows):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.engram import HostBuffer
-    from sglang.srt.hardware_backend.npu.qwen4.ple import gather_ple_bf16
+    from sglang.kernels.ops.memory.ascend_host import HostBuffer
+    from sglang.kernels.ops.embeddings.ascend_ple import gather_ple_bf16
 
     torch.manual_seed(42 + dim + rows)
     vocab = 512
@@ -78,8 +78,8 @@ def test_qwen4_ple_gather_hostbuffer_uva(dim, id_dtype, rows):
 
 
 def test_qwen4_ple_gather_nondefault_stream_and_graph_replay():
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.engram import HostBuffer
-    from sglang.srt.hardware_backend.npu.qwen4.ple import gather_ple_bf16
+    from sglang.kernels.ops.memory.ascend_host import HostBuffer
+    from sglang.kernels.ops.embeddings.ascend_ple import gather_ple_bf16
 
     torch.manual_seed(99)
     vocab, dim = 4096, 128
@@ -142,7 +142,7 @@ def test_qwen4_ple_gather_nondefault_stream_and_graph_replay():
     ],
 )
 def test_qwen4_grouped_gemma_rmsnorm(rows, hidden, group_size):
-    from sglang.srt.hardware_backend.npu.qwen4.ple import grouped_gemma_rmsnorm
+    from sglang.kernels.ops.layernorm.ascend_grouped import grouped_gemma_rmsnorm
 
     torch.manual_seed(17 + rows + hidden)
     x = torch.randn((rows, hidden), dtype=torch.bfloat16, device="npu")
@@ -156,7 +156,7 @@ def test_qwen4_grouped_gemma_rmsnorm(rows, hidden, group_size):
 
 
 def test_qwen4_grouped_gemma_rmsnorm_graph_replay():
-    from sglang.srt.hardware_backend.npu.qwen4.ple import grouped_gemma_rmsnorm
+    from sglang.kernels.ops.layernorm.ascend_grouped import grouped_gemma_rmsnorm
 
     torch.manual_seed(2026)
     x = torch.randn((16, 8192), dtype=torch.bfloat16, device="npu")
@@ -188,7 +188,7 @@ def test_qwen4_grouped_gemma_rmsnorm_graph_replay():
     ],
 )
 def test_qwen4_ple_short_conv_native(B, C, W, single):
-    from sglang.srt.hardware_backend.npu.qwen4.ple import ple_short_conv
+    from sglang.kernels.ops.mamba.ascend_short_conv import ple_short_conv
 
     torch.manual_seed(77 + B + C + W)
     K, d = 4, 3
@@ -251,7 +251,7 @@ def _ref_decode_fused(
 def test_qwen4_ple_short_conv_decode_fused(
     B, C, has_res, has_track, state_dtype, idx_dtype
 ):
-    from sglang.srt.hardware_backend.npu.qwen4.ple import ple_short_conv_decode_fused
+    from sglang.kernels.ops.mamba.ascend_short_conv import ple_short_conv_decode_fused
 
     torch.manual_seed(101 + B + C)
     K, d, L = 4, 3, 9
@@ -435,7 +435,7 @@ def test_qwen4_ple_short_conv_varlen_fused(
     lens, C, has_track, has_res, apply_silu, state_dtype
 ):
     from sglang.kernels.ops.mamba.qwen4_short_conv import fused_qwen4_varlen_conv
-    from sglang.srt.hardware_backend.npu.qwen4.ple import ple_short_conv_varlen_fused
+    from sglang.kernels.ops.mamba.ascend_short_conv import ple_short_conv_varlen_fused
 
     torch.manual_seed(404 + sum(lens) + C)
     K, d, L = 4, 3, 9
@@ -631,7 +631,7 @@ def test_qwen4_ple_fused_ops_npu_graph_and_zero_triton(monkeypatch):
         fused_qwen4_varlen_conv,
         fused_qwen4_verify_conv,
     )
-    from sglang.srt.hardware_backend.npu.qwen4.ple import ple_short_conv_decode_fused
+    from sglang.kernels.ops.mamba.ascend_short_conv import ple_short_conv_decode_fused
 
     def _forbid_triton(*args, **kwargs):
         raise AssertionError("Triton kernel must NEVER launch on NPU!")

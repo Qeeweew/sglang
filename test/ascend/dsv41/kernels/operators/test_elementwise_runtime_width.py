@@ -6,10 +6,8 @@ import os
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.elementwise import (
-    PackedClippedSwiGLU,
-    RMSNorm,
-)
+from sglang.kernels.ops.activation.ascend_swiglu import PackedClippedSwiGLU
+from sglang.kernels.ops.layernorm.ascend_rmsnorm import RMSNorm
 
 
 def run():

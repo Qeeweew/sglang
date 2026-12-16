@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-from sglang.srt.hardware_backend.npu.dsv41.dspark import worker as _dsv41_dspark
-
-
 from typing import TYPE_CHECKING
 
 import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 from sglang.kernels.ops.speculative.dspark.dispatch import (
     inputs_on_cuda,
 )
@@ -24,8 +22,19 @@ if TYPE_CHECKING:
 
 class ScheduleVerifyLensTopk:
     @classmethod
-    @_dsv41_dspark.adapt_schedule
     def execute(cls, *args, **kwargs) -> torch.Tensor:
+        confidence = kwargs.get("confidence")
+        if confidence is not None and confidence.device.type == "npu" and enabled():
+            from .ascend_schedule import DSparkSchedule
+
+            cfg = kwargs["cfg"]
+            return DSparkSchedule(device=confidence.device)(
+                confidence.float().contiguous(),
+                int(kwargs["budget"]),
+                min_verify_len=cfg.min_verify_len,
+                max_verify_len=cfg.resolved_max_verify_len(),
+                survival_eps=cfg.survival_eps,
+            )
         # Accelerator inputs take triton(), which sends NPU to its sgl_kernel_npu
         # kernel; CPU inputs take the bit-exact torch reference.
         if inputs_on_cuda(*args, **kwargs):

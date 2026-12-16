@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.precompile import (
+from sglang.kernels.jit.ascend.runtime.precompile import (
     prepare_batch,
 )
 
@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
     std::cout << "drained 8 unique jobs\n";
 }
 """)
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import deepjit_root
+    from sglang.kernels.jit.ascend.paths import deepjit_root
 
     include = deepjit_root() / "include"
     executable = directory / "probe"

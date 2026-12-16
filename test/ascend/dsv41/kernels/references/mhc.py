@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import torch
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.mhc import Triplet
+from sglang.kernels.ops.layernorm.ascend_mhc import Triplet
 
 
 def stats_reference(residual, fn, scale, base, dtype=torch.float64):

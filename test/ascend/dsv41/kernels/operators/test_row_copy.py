@@ -8,10 +8,7 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.row_copy import (
-    gather_rows,
-    scatter_rows,
-)
+from sglang.kernels.ops.memory.row_copy import gather_rows, scatter_rows
 
 
 def assert_bytes(actual, expected):

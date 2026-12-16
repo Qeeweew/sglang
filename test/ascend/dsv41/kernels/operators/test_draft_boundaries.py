@@ -9,7 +9,7 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.attention import DraftAttention
+from sglang.kernels.ops.attention.dsv41_ascend.attention import DraftAttention
 
 
 def check_draft_accuracy(records, large_window=False):

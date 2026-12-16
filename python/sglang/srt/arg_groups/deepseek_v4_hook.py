@@ -78,7 +78,7 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
             raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
         return
     config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
-    from sglang.srt.hardware_backend.npu.dsv41.policy import enabled as native_910b
+    from sglang.kernels.arch.ascend import dsv41_enabled as native_910b
 
     if cfg.device == "npu" and native_910b():
         required = EngramConfig(
@@ -344,7 +344,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
             "disabled or breakable"
         )
-    from sglang.srt.hardware_backend.npu.dsv41.policy import enabled as dsv41_910b
+    from sglang.kernels.arch.ascend import dsv41_enabled as dsv41_910b
 
     native_910b = cfg.device == "npu" and dsv41_910b()
     if native_910b:

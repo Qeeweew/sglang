@@ -840,7 +840,7 @@ def test_ascend_gdn_adaptive_commit_view_and_conv_shift(monkeypatch):
     def fake_copy(conv_states, dst_idx, src_idx, step_idx):
         calls["copy_called"] = True
 
-    import sglang.srt.hardware_backend.npu.qwen4.gdn as qwen4_gdn
+    import sglang.kernels.ops.mamba.ascend_state as qwen4_gdn
 
     monkeypatch.setattr(qwen4_gdn, "gdn_move_intermediate_cache", fake_move)
     monkeypatch.setattr(qwen4_gdn, "gdn_conv_state_rollback", fake_rollback)

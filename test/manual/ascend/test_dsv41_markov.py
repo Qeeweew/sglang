@@ -77,7 +77,7 @@ def test_rank_major_candidates_replay(ranks, strided):
     "ranks,rows", [(1, 0), (1, 1), (3, 9), (8, 17), (32, 4), (33, 5), (65, 333)]
 )
 def test_native_merge_bit_patterns(ranks, rows):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
+    from sglang.kernels.jit.ascend.runtime.native import (
         load_library,
     )
 
@@ -137,7 +137,7 @@ def test_native_merge_bit_patterns(ranks, rows):
     [(False, True, True), (True, True, False), (False, False, False)],
 )
 def test_markov_merge_dispatch(monkeypatch, strided, available, want_native):
-    from sglang.srt.hardware_backend.npu.dsv41.dspark import markov
+    from sglang.kernels.ops.speculative.dspark import ascend_markov as markov
 
     calls = []
     _, native = markov._operators()
@@ -207,7 +207,7 @@ def test_shard_padding(width, with_peer):
     (torch.float32, torch.bfloat16), (torch.float32, torch.float32),
 ])
 def test_local_packet(width, base_dtype, bias_dtype):
-    from sglang.srt.hardware_backend.npu.dsv41.dspark.markov import _operators
+    from sglang.kernels.ops.speculative.dspark.ascend_markov import _operators
 
     local, _ = _operators()
     rows, start = 7, 64640

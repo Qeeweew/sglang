@@ -18,7 +18,7 @@ import torch
 import torch.distributed as dist
 import torch_npu  # noqa: F401
 
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_path
+from sglang.kernels.jit.ascend.paths import native_library_path
 
 
 def main():

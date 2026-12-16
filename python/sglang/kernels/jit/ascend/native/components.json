@@ -1,0 +1,162 @@
+{
+  "schema": 1,
+  "components": [
+    {
+      "name": "peer_all_reduce",
+      "backend": "jit",
+      "path": "communication/peer_all_reduce"
+    },
+    {
+      "name": "engram",
+      "backend": "jit",
+      "path": "embeddings/engram"
+    },
+    {
+      "name": "qli",
+      "backend": "jit",
+      "path": "attention/qli"
+    },
+    {
+      "name": "engram_ops",
+      "backend": "jit",
+      "path": "embeddings/engram_ops"
+    },
+    {
+      "name": "position_quant",
+      "backend": "jit",
+      "path": "attention/position_quant"
+    },
+    {
+      "name": "compressor",
+      "backend": "jit",
+      "path": "attention/compressor"
+    },
+    {
+      "name": "router",
+      "backend": "jit",
+      "path": "moe/router"
+    },
+    {
+      "name": "row_copy",
+      "backend": "jit",
+      "path": "memory/row_copy"
+    },
+    {
+      "name": "fp8_weight",
+      "backend": "jit",
+      "path": "quantization/fp8_weight"
+    },
+    {
+      "name": "dspark_schedule",
+      "backend": "jit",
+      "path": "speculative/dspark_schedule"
+    },
+    {
+      "name": "dspark_markov",
+      "backend": "jit",
+      "path": "speculative/dspark_markov"
+    },
+    {
+      "name": "moe_routes",
+      "backend": "jit",
+      "path": "moe/routes"
+    },
+    {
+      "name": "mxfp4_weight",
+      "backend": "jit",
+      "path": "quantization/mxfp4_weight"
+    },
+    {
+      "name": "quant_gemm",
+      "backend": "jit",
+      "path": "gemm/quant_gemm"
+    },
+    {
+      "name": "h32_quant",
+      "backend": "jit",
+      "path": "quantization/h32",
+      "files": {
+        "swiglu_h32.asc": "activation/swiglu_h32/swiglu_h32.asc"
+      }
+    },
+    {
+      "name": "page_metadata",
+      "backend": "jit",
+      "path": "attention/page_metadata"
+    },
+    {
+      "name": "elementwise",
+      "backend": "jit",
+      "path": "elementwise/fused"
+    },
+    {
+      "name": "mhc",
+      "backend": "jit",
+      "path": "layernorm/mhc"
+    },
+    {
+      "name": "projection",
+      "backend": "jit",
+      "path": "gemm/projection"
+    },
+    {
+      "name": "attention",
+      "backend": "jit",
+      "path": "attention/dsv41"
+    },
+    {
+      "name": "qwen4_ple",
+      "backend": "jit",
+      "path": "embeddings/qwen4_ple",
+      "files": {
+        "grouped_norm.asc": "layernorm/ple/grouped_norm.asc",
+        "sigmoid_mul.asc": "elementwise/ple/sigmoid_mul.asc",
+        "gate_ops.asc": "elementwise/ple/gate_ops.asc",
+        "shared_expert_gate.asc": "moe/ple/shared_expert_gate.asc",
+        "shared_gate_linear.asc": "moe/ple/shared_gate_linear.asc",
+        "short_conv_verify.asc": "mamba/ple/short_conv_verify.asc",
+        "short_conv_fused.asc": "mamba/ple/short_conv_fused.asc",
+        "short_conv_varlen.asc": "mamba/ple/short_conv_varlen.asc",
+        "short_conv.asc": "mamba/ple/short_conv.asc"
+      }
+    },
+    {
+      "name": "qwen4_qsa",
+      "backend": "jit",
+      "path": "attention/qsa",
+      "files": {
+        "fp4_store.asc": "kvcache/qsa/fp4_store.asc",
+        "gather_compressed_keys.asc": "kvcache/qsa/gather_compressed_keys.asc",
+        "fp4_fake_quant.asc": "quantization/fp4/fp4_fake_quant.asc"
+      }
+    },
+    {
+      "name": "qwen4_gdn",
+      "backend": "jit",
+      "path": "attention/linear/gdn",
+      "files": {
+        "recurrent.asc": "attention/linear/gdn/decode/recurrent.asc",
+        "conv1d.asc": "mamba/gdn/conv1d.asc",
+        "state_commit.asc": "mamba/gdn/state_commit.asc",
+        "gated_rmsnorm.asc": "layernorm/gated_rmsnorm/gated_rmsnorm.asc",
+        "chunk_prepare.asc": "attention/linear/gdn/prefill/chunk_prepare.asc",
+        "chunk_scan_out.asc": "attention/linear/gdn/prefill/chunk_scan_out.asc",
+        "chunk_state.h": "attention/linear/gdn/prefill/chunk_state.h",
+        "chunk_wy.h": "attention/linear/gdn/prefill/chunk_wy.h"
+      }
+    },
+    {
+      "name": "qwen4_hc",
+      "backend": "jit",
+      "path": "layernorm/hc"
+    },
+    {
+      "name": "qwen4_sampling",
+      "backend": "jit",
+      "path": "sampling/qwen4",
+      "files": {
+        "lm_head.asc": "gemm/lm_head/lm_head.asc"
+      }
+    }
+  ]
+}

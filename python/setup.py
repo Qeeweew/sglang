@@ -218,7 +218,7 @@ def _declared_rust_extensions():
 
 
 _DEEPJIT_PACKAGE = Path(
-    "sglang/srt/hardware_backend/npu/dsv41/kernels/third_party/deepjit"
+    "sglang/kernels/jit/ascend/third_party/deepjit"
 )
 
 

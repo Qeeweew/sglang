@@ -7,9 +7,7 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.position_quant import (
-    PositionQuant,
-)
+from sglang.kernels.ops.attention.dsv41_ascend.position_quant import PositionQuant
 from dsv41.kernels.references.position_quant import rope_reference
 
 

@@ -87,9 +87,7 @@ def fused_sigmoid_mul(
         and attn_output.dtype in (torch.bfloat16, torch.float16)
         and gate.dtype == attn_output.dtype
     ):
-        from sglang.srt.hardware_backend.npu.qwen4.ple import (
-            sigmoid_mul as _npu_sigmoid_mul,
-        )
+        from sglang.kernels.ops.elementwise.ascend_gate import sigmoid_mul as _npu_sigmoid_mul
 
         return _npu_sigmoid_mul(
             attn_output, gate, inplace=inplace, round_sigmoid=round_sigmoid
@@ -181,9 +179,7 @@ def sigmoid_gate_mul_broadcast(x: torch.Tensor, gate: torch.Tensor) -> torch.Ten
         and x.dtype in (torch.bfloat16, torch.float16)
         and gate.dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
-        from sglang.srt.hardware_backend.npu.qwen4.ple import (
-            sigmoid_gate_mul_broadcast as _npu_sigmoid_gate_mul_broadcast,
-        )
+        from sglang.kernels.ops.elementwise.ascend_gate import sigmoid_gate_mul_broadcast as _npu_sigmoid_gate_mul_broadcast
 
         return _npu_sigmoid_gate_mul_broadcast(x, gate)
 

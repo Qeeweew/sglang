@@ -15,7 +15,7 @@ def _prepared_backend(device, *, bounded, request_window):
     from sglang.srt.hardware_backend.npu.dsv41.attention.request_window import (
         BF16RequestWindow,
     )
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import PositionQuant
+    from sglang.kernels.ops.attention.dsv41_ascend.position_quant import PositionQuant
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
     def tensor(values, dtype=torch.int32):

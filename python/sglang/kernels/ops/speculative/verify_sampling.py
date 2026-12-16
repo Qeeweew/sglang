@@ -98,9 +98,7 @@ def _torch_tree_speculative_sampling(
                 p_final,
             )
         if device.type == "npu":
-            from sglang.srt.hardware_backend.npu.qwen4.sampling import (
-                npu_sample_from_probs,
-            )
+            from sglang.kernels.ops.sampling.ascend import npu_sample_from_probs
 
             bonus_tok = npu_sample_from_probs(
                 p_final, uniform_samples_for_final_sampling

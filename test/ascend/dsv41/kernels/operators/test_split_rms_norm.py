@@ -7,14 +7,14 @@ import pytest
 import torch
 
 from sglang.srt.hardware_backend.npu.dsv41.attention import projections
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import PositionQuant
+from sglang.kernels.ops.attention.dsv41_ascend.position_quant import PositionQuant
 
 torch_npu = pytest.importorskip("torch_npu")
 
 
 @pytest.fixture(scope="module")
 def library():
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
+    from sglang.kernels.jit.ascend.runtime.native import (
         load_library,
     )
 

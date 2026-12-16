@@ -12,10 +12,8 @@ from pathlib import Path
 def one(kind: str, reverse: bool):
     import torch
     import torch_npu  # noqa: F401
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.elementwise import (
-        PackedClippedSwiGLU,
-        RMSNorm,
-    )
+    from sglang.kernels.ops.activation.ascend_swiglu import PackedClippedSwiGLU
+    from sglang.kernels.ops.layernorm.ascend_rmsnorm import RMSNorm
 
     if not os.environ.get("ASCEND_RT_VISIBLE_DEVICES"):
         raise ValueError("bind one physical NPU with ASCEND_RT_VISIBLE_DEVICES")

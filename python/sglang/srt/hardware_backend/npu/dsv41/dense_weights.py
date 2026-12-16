@@ -16,7 +16,7 @@ from functools import wraps
 
 import torch
 
-from .policy import enabled
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
 logger = logging.getLogger(__name__)
 _MARKER = "_dsv41_bf16_dense"
@@ -87,7 +87,7 @@ def prepare_weights(
             raise ValueError(f"invalid V4.1 32x32 FP8 scales for {prefix}")
         if decoder is None:
             if converter is None:
-                from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import FP8Weight
+                from sglang.kernels.ops.quantization.ascend_fp8_weight import FP8Weight
 
                 converter = FP8Weight()
             decoded = converter.load_cpu(weight.contiguous(), scale.contiguous())

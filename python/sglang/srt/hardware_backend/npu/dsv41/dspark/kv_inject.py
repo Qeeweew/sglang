@@ -2,7 +2,7 @@
 
 from functools import wraps
 
-from ..policy import enabled
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
 
 def adapt_inject(original):

@@ -208,7 +208,7 @@ def create_qsa_backend(runner):
 
 @register_attention_backend("dsv4")
 def create_dsv4_backend(runner):
-    from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+    from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
     if (
         enabled()

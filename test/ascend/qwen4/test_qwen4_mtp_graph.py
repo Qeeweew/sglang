@@ -182,7 +182,7 @@ def test_no_sgl_kernel_npu_installed():
 def test_qsa_graph_metadata_modes_and_odd_pages(
     mode, bs, num_rows, extend_len, num_padding, seq_offset, idx_dtype
 ):
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_graph_metadata
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import qsa_graph_metadata
 
     torch.manual_seed(42 + mode * 17 + bs)
     ratio, cpage, ring = 4, 16, 8
@@ -249,7 +249,7 @@ def test_qsa_graph_metadata_modes_and_odd_pages(
 
 
 def test_qsa_graph_metadata_npu_graph_replay():
-    from sglang.srt.hardware_backend.npu.qwen4.qsa import qsa_graph_metadata
+    from sglang.kernels.ops.attention.qsa_ascend.metadata import qsa_graph_metadata
 
     torch.manual_seed(99)
     ratio, cpage, ring, full_page = 4, 16, 8, 64
@@ -315,7 +315,7 @@ def test_qsa_graph_metadata_npu_graph_replay():
     ],
 )
 def test_gdn_move_intermediate_cache_generalized_and_graph(shape, dtype):
-    from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_move_intermediate_cache
+    from sglang.kernels.ops.mamba.ascend_state import gdn_move_intermediate_cache
 
     torch.manual_seed(123)
     L, pool_size = shape[0], shape[1]
@@ -365,7 +365,7 @@ def test_gdn_move_intermediate_cache_generalized_and_graph(shape, dtype):
 
 
 def test_gdn_copy_slots_active_skip_and_graph():
-    from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_copy_slots
+    from sglang.kernels.ops.mamba.ascend_state import gdn_copy_slots
 
     torch.manual_seed(77)
     states = torch.randn((8, 16, 256, 3), dtype=torch.bfloat16, device="npu")
@@ -502,7 +502,7 @@ def test_eagle_post_verify_graphs_npu_capture_and_replay(monkeypatch):
         "sglang.srt.distributed.parallel_state.graph_capture",
         _fake_graph_capture,
     )
-    from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+    from sglang.kernels.ops.mamba.ascend_state import (
         gdn_copy_slots,
         gdn_move_intermediate_cache,
     )

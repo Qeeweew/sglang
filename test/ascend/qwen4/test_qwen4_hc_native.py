@@ -121,10 +121,7 @@ def _ref_hc_mix_f32_npu(
 @pytest.mark.parametrize("M", [0, 1, 2, 4, 8, 16, 32, 64, 65, 128, 256, 512, 1024])
 @pytest.mark.parametrize("HC,D", [(4, 2048), (5, 2048), (4, 2560), (5, 2560)])
 def test_qwen4_hc_combine_and_norm(M, HC, D):
-    from sglang.srt.hardware_backend.npu.qwen4.hc import (
-        hc_combine,
-        hc_combine_and_norm,
-    )
+    from sglang.kernels.ops.layernorm.ascend_hc import hc_combine, hc_combine_and_norm
 
     torch.manual_seed(101 + M + HC * 13 + D)
     hc_dim = HC * D
@@ -150,7 +147,7 @@ def test_qwen4_hc_combine_and_norm(M, HC, D):
 @pytest.mark.parametrize("M", [0, 1, 2, 4, 8, 16, 17, 32, 64, 65, 128, 256, 512, 1024])
 @pytest.mark.parametrize("HC,D,R", [(4, 2048, 256), (5, 2048, 256), (4, 2560, 256), (5, 2560, 256)])
 def test_qwen4_hc_mix(M, HC, D, R):
-    from sglang.srt.hardware_backend.npu.qwen4.hc import hc_mix
+    from sglang.kernels.ops.layernorm.ascend_hc import hc_mix
 
     torch.manual_seed(202 + M + HC * 17 + D)
     hc_dim = HC * D
@@ -167,7 +164,7 @@ def test_qwen4_hc_mix(M, HC, D, R):
 @pytest.mark.parametrize("HC,D,R", [(4, 2048, 256), (4, 2560, 256)])
 def test_qwen4_hc_large_prefill_8192(HC, D, R):
     """Full 8192-row prefill chunk parity (exercises L2 bypass + 1C2V large paths)."""
-    from sglang.srt.hardware_backend.npu.qwen4.hc import (
+    from sglang.kernels.ops.layernorm.ascend_hc import (
         hc_combine,
         hc_combine_and_norm,
         hc_mix,
@@ -219,9 +216,9 @@ def test_qwen4_hc_large_prefill_8192(HC, D, R):
     ],
 )
 def test_qwen4_hc_edge_shapes(M, HC, D, R):
-    from sglang.srt.hardware_backend.npu.qwen4.hc import (
-        _get_workspace,
-        _native_lib,
+    from sglang.srt.hardware_backend.npu.qwen4.workspaces import hc_workspace as _get_workspace
+    from sglang.kernels.jit.ascend.runtime import native_ops as _native_lib
+    from sglang.kernels.ops.layernorm.ascend_hc import (
         hc_combine_and_norm,
         hc_mix,
         hc_mix_epilogue,
@@ -271,7 +268,7 @@ def test_qwen4_hc_edge_shapes(M, HC, D, R):
 
 @pytest.mark.parametrize("M", [1, 4, 16, 64, 128, 512])
 def test_qwen4_hc_npu_graph_capture_and_replay(M):
-    from sglang.srt.hardware_backend.npu.qwen4.hc import (
+    from sglang.kernels.ops.layernorm.ascend_hc import (
         hc_combine,
         hc_combine_and_norm,
         hc_mix,
@@ -319,7 +316,7 @@ def test_qwen4_hc_npu_graph_capture_and_replay(M):
 @pytest.mark.parametrize("HC", [4, 5])
 def test_gated_residual_layer_end_to_end(M, HC, monkeypatch):
     """End-to-end GatedResidual test with both prepared_norm=None and prepared_norm present."""
-    from sglang.srt.hardware_backend.npu.qwen4.hc import _native_lib
+    from sglang.kernels.jit.ascend.runtime import native_ops as _native_lib
     from sglang.srt.layers.hyperconnection import (
         GatedResidual,
         GroupedGemmaRMSNorm,
@@ -330,7 +327,7 @@ def test_gated_residual_layer_end_to_end(M, HC, monkeypatch):
     # qwen4_grouped_gemma_rmsnorm is not linked; fall back to PyTorch FP32 norm
     # so prepared_norm=None still exercises GatedResidual.mix -> hc_mix end to end.
     if not hasattr(_native_lib(), "qwen4_grouped_gemma_rmsnorm"):
-        import sglang.srt.hardware_backend.npu.qwen4 as _qwen4_mod
+        import sglang.srt.hardware_backend.npu.qwen4.ple_dispatch as _qwen4_mod
 
         def _fallback_norm(x, weight, group_size, eps):
             xf = x.float().reshape(x.shape[0], -1, group_size)

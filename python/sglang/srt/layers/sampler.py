@@ -850,7 +850,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
         and sampling_seeds is None
         and not return_filtered_probs
     ):
-        from sglang.srt.hardware_backend.npu.qwen4.sampling import (
+        from sglang.kernels.ops.sampling.ascend import (
             npu_sample_from_probs,
             npu_top_p_renorm_probs,
         )

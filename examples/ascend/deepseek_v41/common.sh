@@ -23,7 +23,7 @@ export DSV41_NATIVE_DIR="${DSV41_NATIVE_DIR:-${DSV41_REPO_ROOT}/build/dsv41}"
 # Pin lazy operator loads to this immutable build for the process lifetime.
 DSV41_NATIVE_LIBRARY=$(readlink -e -- "${DSV41_NATIVE_DIR}/libdsv41_kernels.so") || {
     echo "Missing native library in ${DSV41_NATIVE_DIR}. Build with:" >&2
-    echo "${DSV41_PYTHON} -m sglang.srt.hardware_backend.npu.dsv41.kernels.build --backend native --output ${DSV41_NATIVE_DIR} --jobs 2" >&2
+    echo "${DSV41_PYTHON} -m sglang.kernels.jit.ascend.build --backend native --output ${DSV41_NATIVE_DIR} --jobs 2" >&2
     exit 1
 }
 export DSV41_NATIVE_DIR="$(dirname -- "${DSV41_NATIVE_LIBRARY}")"

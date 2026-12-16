@@ -10,11 +10,7 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.fp8_weight import (
-    FP8Weight,
-    _header,
-    _index,
-)
+from sglang.kernels.ops.quantization.ascend_fp8_weight import FP8Weight, _header, _index
 from dsv41.kernels.references.fp8_weight import reference
 
 

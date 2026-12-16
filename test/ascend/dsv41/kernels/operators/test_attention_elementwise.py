@@ -14,17 +14,17 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.builders.native import build_native
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.attention import (
+from sglang.kernels.jit.ascend.builders.native import build_native
+from sglang.kernels.ops.attention.dsv41_ascend.attention import (
     SparseAttention,
     WindowAttention,
 )
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.elementwise import (
+from sglang.kernels.ops.activation.ascend_swiglu import (
     ClippedSwiGLU,
     PackedClippedSwiGLU,
-    RMSNorm,
 )
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_path
+from sglang.kernels.ops.layernorm.ascend_rmsnorm import RMSNorm
+from sglang.kernels.jit.ascend.paths import native_library_path
 from dsv41.kernels.references.attention import (
     attention_data,
     attention_oracle,

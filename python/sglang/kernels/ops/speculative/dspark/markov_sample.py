@@ -1,8 +1,6 @@
 """One Markov draft step: add the step bias and pick one token per row, the
 argmax at temperature 0 and a Gumbel-max sample otherwise."""
 
-from sglang.srt.hardware_backend.npu.dsv41.dspark import worker as _dsv41_dspark
-
 
 import functools
 import inspect
@@ -249,8 +247,11 @@ class MarkovSampleStep:
     ``has_sampled_rows=False`` argmaxes every row."""
 
     @classmethod
-    @_dsv41_dspark.adapt_markov
     def execute(cls, **kwargs) -> torch.Tensor:
+        if kwargs["base_logits"].device.type == "npu" and enabled():
+            from .ascend_markov import AscendMarkovStep
+
+            return AscendMarkovStep.run(**kwargs)
         if inputs_on_cuda(**kwargs):
             if _is_npu:
                 npu_fn, supported_params = _npu_markov_sample_kernel()

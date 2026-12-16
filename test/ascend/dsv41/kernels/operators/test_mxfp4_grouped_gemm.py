@@ -44,7 +44,7 @@ def check(actual, x, weights, ends):
 
 
 def run(args):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.health import (
+    from sglang.kernels.jit.ascend.runtime.health import (
         health_snapshot,
     )
 
@@ -54,12 +54,8 @@ def run(args):
     # Initialize Torch only after the physical mapping and health check.
     import torch
     import torch_npu  # noqa: F401
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.mxfp4_weight import (
-        MXFP4WeightPacker,
-    )
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.quant_grouped_gemm import (
-        NativeGroupedGemm,
-    )
+    from sglang.kernels.ops.quantization.ascend_mxfp4_weight import MXFP4WeightPacker
+    from sglang.kernels.ops.gemm.ascend.quant_grouped_gemm import NativeGroupedGemm
 
     torch.npu.set_device(0)
     torch.set_num_threads(1)
@@ -155,7 +151,7 @@ def run(args):
     # A cumulative GroupList is no longer a native routing input.
     for invoke in (
         lambda: op.bind(xx, p, s, gl, out=yy, **hints),
-        lambda: torch.ops.dsv41.quant_gmm(
+        lambda: torch.ops.sglang_ascend.quant_gmm(
             xx,
             p,
             s,

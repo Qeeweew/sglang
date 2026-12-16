@@ -1,9 +1,8 @@
 """Qwen4 TP1 QSA cache for the 910B sparse FP16 attention path."""
 
 import torch
-
+from sglang.kernels.ops.kvcache.ascend_qsa import qsa_fp4_store
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-from sglang.srt.hardware_backend.npu.qwen4.qsa import _native_lib
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, unwrap_write_loc
 
 
@@ -66,7 +65,7 @@ class QSAFP4Pool(MHATokenToKVPool):
         k, v = self.get_kv_buffer(layer_id)
         loc = loc.reshape(-1).to(torch.int32).contiguous()
         shape = (loc.numel(), self.head_num, self.head_dim)
-        _native_lib().qwen4_qsa_fp4_store(
+        qsa_fp4_store(
             cache_k.reshape(shape).contiguous(),
             cache_v.reshape(shape).contiguous(),
             loc,

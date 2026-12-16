@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
     }
 }
 """)
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import deepjit_root
+    from sglang.kernels.jit.ascend.paths import deepjit_root
 
     include = deepjit_root() / "include"
     executable = directory / "probe"

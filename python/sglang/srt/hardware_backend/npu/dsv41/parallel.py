@@ -13,7 +13,7 @@ import os
 
 import torch
 
-from .policy import enabled
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
 _in_moe = ContextVar("dsv41_moe_collectives", default=False)
 

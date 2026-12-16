@@ -22,7 +22,7 @@ def main(args):
     import torch
     import torch_npu  # noqa: F401
     from dsv41.kernels.references.quant_packing import pack_experts
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import MXFP4WeightPacker
+    from sglang.kernels.ops.quantization.ascend_mxfp4_weight import MXFP4WeightPacker
     from dsv41.kernels.references.mxfp4_grouped import checkpoint
 
     torch.npu.set_device(0)

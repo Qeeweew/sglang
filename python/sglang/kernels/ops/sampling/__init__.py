@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 from typing import TYPE_CHECKING, Optional
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import register_ascend, register_kernel
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
@@ -114,7 +114,7 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
     import torch
 
     if logits.device.type == "npu":
-        from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+        from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
         if enabled():
             return torch.argmax(logits, dim=-1)

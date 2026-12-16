@@ -12,11 +12,11 @@ pytestmark = pytest.mark.skipif(
 
 
 def _bind(counts, lengths, pages, qli_inputs, q, window, kv, ratio, *, positions=None):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.attention import (
+    from sglang.kernels.ops.attention.dsv41_ascend.attention import (
         SparseAttention,
         WindowAttention,
     )
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.qli import QLIPlan
+    from sglang.kernels.ops.attention.dsv41_ascend.qli import QLIPlan
 
     rows, heads, _ = q.shape
     cu_cpu = [0, *accumulate(counts)]

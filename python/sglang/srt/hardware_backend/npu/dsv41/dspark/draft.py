@@ -27,7 +27,9 @@ class DSV41DraftBackend(AttentionBackend):
     kv_index_translator = None
 
     def __init__(self, runner):
-        from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import PositionQuant
+        from sglang.kernels.ops.attention.dsv41_ascend.position_quant import (
+            PositionQuant,
+        )
 
         self.runner = runner
         self.pool = runner.token_to_kv_pool
@@ -35,7 +37,9 @@ class DSV41DraftBackend(AttentionBackend):
         self.token_to_kv_pool, self.req_to_token_pool = self.pool, self.req_pool
         self.device = torch.device("npu", torch.npu.current_device())
         self.position = PositionQuant(device=self.device)
-        from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import DraftPageMetadata
+        from sglang.kernels.ops.attention.dsv41_ascend.page_metadata import (
+            DraftPageMetadata,
+        )
         from sglang.srt.runtime_context import get_parallel
 
         self.page_metadata = DraftPageMetadata(device=self.device)
@@ -104,7 +108,7 @@ class DSV41DraftBackend(AttentionBackend):
         )
 
     def _bucket(self, batch, rows, *, local=False):
-        from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import DraftAttention
+        from sglang.kernels.ops.attention.dsv41_ascend.attention import DraftAttention
 
         key = (batch, rows, local)
         if key not in self.buckets:

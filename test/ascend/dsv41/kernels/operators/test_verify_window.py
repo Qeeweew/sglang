@@ -9,7 +9,7 @@ import torch_npu  # noqa: F401
 from sglang.srt.hardware_backend.npu.dsv41.attention.request_window import (
     BF16RequestWindow,
 )
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import (
+from sglang.kernels.ops.attention.dsv41_ascend.attention import (
     SparseAttention,
     WindowAttention,
 )

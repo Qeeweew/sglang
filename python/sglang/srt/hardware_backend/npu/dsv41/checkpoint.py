@@ -22,7 +22,7 @@ from pathlib import Path
 import torch
 from tqdm.auto import tqdm
 
-from .policy import enabled
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
 logger = logging.getLogger(__name__)
 _EXPERT = re.compile(
@@ -213,7 +213,7 @@ def adapt_iterator(original):
 
         from sglang.srt.hardware_backend.npu.dsv41.dense_weights import _is_v41
 
-        from .policy import enabled as stream_experts_enabled
+        from sglang.kernels.arch.ascend import dsv41_enabled as stream_experts_enabled
 
         config = getattr(source.model_config, "hf_config", None)
         if not stream_experts_enabled() or not _is_v41(config):

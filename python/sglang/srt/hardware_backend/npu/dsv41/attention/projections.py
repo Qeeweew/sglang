@@ -11,7 +11,7 @@ from functools import cache, wraps
 
 import torch
 from sglang.srt.hardware_backend.npu.dsv41.dense_weights import enabled
-from sglang.srt.hardware_backend.npu.dsv41.kernels.config import V41
+from sglang.srt.hardware_backend.npu.dsv41.geometry import V41
 
 logger = logging.getLogger(__name__)
 
@@ -70,9 +70,7 @@ def _padded_rope_tables(freqs_cis):
 
 def gather_rope(freqs_cis, positions):
     """Gather compact FP32 cos/sin rows; uses native AIV gather_cos_sin on NPU."""
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.position_quant import (
-        RopeTables,
-    )
+    from sglang.kernels.ops.attention.dsv41_ascend.position_quant import RopeTables
 
     cos_pad, sin_pad, limit = _padded_rope_tables(freqs_cis)
     pos = positions if positions.dtype == torch.int64 else positions.long()
@@ -201,21 +199,21 @@ def compact_rope_storage(model):
 
 @cache
 def compressor_projection():
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import DenseProjection
+    from sglang.kernels.ops.gemm.ascend.projection import DenseProjection
 
     return DenseProjection(k=V41.hidden, columns=V41.head_dim, out_dtype="f32")
 
 
 @cache
 def wo_a_operator(groups=V41.wo_groups):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import WoAProjection
+    from sglang.kernels.ops.gemm.ascend.projection import WoAProjection
 
     return WoAProjection(groups=groups)
 
 
 @cache
 def position_operator(device):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import PositionQuant
+    from sglang.kernels.ops.attention.dsv41_ascend.position_quant import PositionQuant
 
     return PositionQuant(device=device)
 
@@ -228,7 +226,7 @@ def prepare_compressor(module):
         raise ValueError(
             "V4.1/910B requires separate C2 wkv and wgate checkpoint weights"
         )
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import repack_linear
+    from sglang.kernels.ops.gemm.ascend.projection import repack_linear
 
     for suffix in ("wkv", "wgate"):
         weight = getattr(module, suffix).weight
@@ -292,28 +290,28 @@ def adapt_wo_a(original_wo_a):
 
 @cache
 def _split_rms_operator():
-    from ..kernels.runtime.native import load_library
+    from sglang.kernels.jit.ascend.runtime.native import load_library
 
     return getattr(load_library(), "split_rms_norm", None)
 
 
 @cache
 def _split_rms_kv_rope_operator():
-    from ..kernels.runtime.native import load_library
+    from sglang.kernels.jit.ascend.runtime.native import load_library
 
     return getattr(load_library(), "split_rms_norm_kv_rope_store", None)
 
 
 @cache
 def _rms_kv_rope_operator():
-    from ..kernels.runtime.native import load_library
+    from sglang.kernels.jit.ascend.runtime.native import load_library
 
     return getattr(load_library(), "rms_norm_kv_rope_store", None)
 
 
 @cache
 def _dual_scatter_operator():
-    from ..kernels.runtime.native import load_library
+    from sglang.kernels.jit.ascend.runtime.native import load_library
 
     return getattr(load_library(), "dual_scatter_bf16", None)
 

@@ -5,11 +5,9 @@ import numpy as np
 import pytest
 import torch
 
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import int4_g32_a8
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.h32_quant import (
-    h32_quant,
-    swiglu_h32_quant,
-)
+from sglang.kernels.ops.gemm.ascend import int4_g32_a8
+from sglang.kernels.ops.quantization.ascend_h32 import h32_quant
+from sglang.kernels.ops.activation.ascend_swiglu import swiglu_h32_quant
 
 
 pytestmark = pytest.mark.skipif(
@@ -178,8 +176,8 @@ def test_g32_fp16_full_scale_and_overflow_across_tile_sizes():
 
 
 def test_joint_route_gather_combine():
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import Router
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
+    from sglang.kernels.ops.moe.ascend_router import Router
+    from sglang.kernels.jit.ascend.runtime.native import (
         load_library,
     )
 
@@ -275,7 +273,7 @@ def test_shared_w8a8_output_dtype():
 
 def test_routed_g32_bf16_activations():
     """FP16 intermediates change SwiGLU rounding and overflow finite down outputs."""
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import Router
+    from sglang.kernels.ops.moe.ascend_router import Router
     from sglang.srt.hardware_backend.npu.dsv41.moe import ResidentMXFP4Method
 
     torch.npu.set_device(0)
@@ -325,9 +323,7 @@ def test_routed_g32_bf16_activations():
 @pytest.mark.parametrize("capacity", [7, 6, 150])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_prefix_swiglu_and_h32_quant(capacity, dtype):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.elementwise import (
-        PackedClippedSwiGLU,
-    )
+    from sglang.kernels.ops.activation.ascend_swiglu import PackedClippedSwiGLU
 
     import torch_npu  # noqa: F401
 
@@ -447,7 +443,7 @@ def test_swiglu_h32_quant(width, rows, dtype):
 @pytest.mark.parametrize("capacity", [0, 6, 7, 150])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_swiglu_h32_quant_prefix_and_empty(capacity, dtype):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
+    from sglang.kernels.jit.ascend.runtime.native import (
         load_library,
     )
 
@@ -557,7 +553,7 @@ def test_shared_w8a8_fused_swiglu_h32():
 
 
 def test_h32_quant_after_atomic_ops_and_device_count():
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
+    from sglang.kernels.jit.ascend.runtime.native import (
         load_library,
     )
 

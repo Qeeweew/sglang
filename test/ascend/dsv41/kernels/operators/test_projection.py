@@ -11,14 +11,14 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.builders.native import build_native
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.projection import (
+from sglang.kernels.jit.ascend.builders.native import build_native
+from sglang.kernels.ops.gemm.ascend.projection import (
     DenseProjection,
     WoAProjection,
     repack_linear,
     repack_wo_a,
 )
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_path
+from sglang.kernels.jit.ascend.paths import native_library_path
 from dsv41.kernels.references.projection import (
     compare,
     output_canary,

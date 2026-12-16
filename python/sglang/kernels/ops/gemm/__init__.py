@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.fused_op import BaseFusedOp, register_fused_op
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import register_ascend, register_kernel
 from sglang.kernels.selector import _platform, get_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
@@ -640,4 +640,27 @@ register_kernel(
         target="sglang.kernels.ops.gemm.router_gate_matvec_cuda:router_gate_matvec_cuda",
         capabilities=_SM90,
     )
+)
+
+
+register_ascend(
+    "gemm",
+    KernelBackend.TORCH_NPU,
+    {
+        "npu_matmul": (
+            "quant_matmul",
+            "weight_quant_batchmatmul",
+            "dual_level_quant_matmul",
+            "transpose_quant_batchmatmul",
+        ),
+    },
+)
+
+register_ascend(
+    "gemm",
+    KernelBackend.JIT,
+    {
+        "ascend.lm_head": ("try_lm_head",),
+        "ascend.w8a16": ("quantize_bf16_weight",),
+    },
 )

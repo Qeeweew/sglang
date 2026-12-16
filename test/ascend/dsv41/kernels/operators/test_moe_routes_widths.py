@@ -7,8 +7,8 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.moe_routes import MoERoutes
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import RoutingPlan
+from sglang.srt.hardware_backend.npu.dsv41.moe_routes import MoERoutes
+from sglang.kernels.ops.moe.ascend_router import RoutingPlan
 
 
 def main():

@@ -14,7 +14,7 @@ def run(args):
     assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] == str(args.physical)
     assert os.environ["ASCEND_DEVICE_ID"] == "0"
     args.output.mkdir(parents=True, exist_ok=False)
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.health import (
+    from sglang.kernels.jit.ascend.runtime.health import (
         health_snapshot,
     )
 
@@ -22,7 +22,7 @@ def run(args):
     import torch
     import torch_npu  # noqa: F401
     from dsv41.kernels.references.quant_packing import pack_experts
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import NativeGroupedGemm
+    from sglang.kernels.ops.gemm.ascend.quant_grouped_gemm import NativeGroupedGemm
 
     torch.npu.set_device(0)
     torch.set_num_threads(1)

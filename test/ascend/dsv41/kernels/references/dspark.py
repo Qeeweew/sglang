@@ -9,7 +9,7 @@ from pathlib import Path
 import msgspec
 import torch
 import sglang
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import ROOT as ROOT
+from sglang.kernels.jit.ascend.paths import ROOT as ROOT
 
 SGLANG = Path(sglang.__file__).resolve().parent
 

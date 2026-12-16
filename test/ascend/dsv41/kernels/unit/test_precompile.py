@@ -2,17 +2,17 @@
 
 import pytest
 import torch
-from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.precompile import (
+from sglang.kernels.jit.ascend.runtime.precompile import (
     _configuration_calls,
 )
 
 
 @pytest.fixture(scope="module")
 def operators():
-    library = torch.library.Library("dsv41_precompile_contract", "DEF")
+    library = torch.library.Library("sglang_ascend_precompile_contract", "DEF")
     library.define("precompile_fixed() -> ()")
     library.define("precompile_geometry(int width, int mode=0) -> ()")
-    yield torch.ops.dsv41_precompile_contract
+    yield torch.ops.sglang_ascend_precompile_contract
     # Keep schema registrations alive for the complete fixture lifetime.
     del library
 

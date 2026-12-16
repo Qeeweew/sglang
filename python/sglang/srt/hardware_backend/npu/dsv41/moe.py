@@ -7,14 +7,13 @@ owns bounded checkpoint repacking, routing, local projections and token combine.
 from __future__ import annotations
 
 import logging
+import os
 from functools import cache, wraps
 from typing import NamedTuple
 
 import torch
-
+from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
-
-from .policy import enabled
 
 logger = logging.getLogger(__name__)
 
@@ -34,11 +33,11 @@ def _expert_projections(experts, hidden, width, device, g32):
     device = torch.device("npu", device)
     shapes = ((hidden, 2 * width), (width, hidden))
     if g32:
-        from .kernels.ops.int4_g32_a8 import G32GroupedGemm
+        from sglang.srt.hardware_backend.npu.dsv41.grouped_gemm import G32GroupedGemm
 
         return tuple(G32GroupedGemm(k, n, device=device) for k, n in shapes)
 
-    from .kernels.ops import NativeGroupedGemm
+    from sglang.kernels.ops.gemm.ascend.quant_grouped_gemm import NativeGroupedGemm
 
     return tuple(
         NativeGroupedGemm(k, n, experts=experts, device=device) for k, n in shapes
@@ -54,9 +53,7 @@ class G32Projections(NamedTuple):
 
 @cache
 def activation(width, *, limit=10.0, dtype="f16", prefix=True):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.elementwise import (
-        PackedClippedSwiGLU,
-    )
+    from sglang.kernels.ops.activation.ascend_swiglu import PackedClippedSwiGLU
 
     return PackedClippedSwiGLU(
         dimension=width, limit=limit, dtype=dtype, prefix=prefix
@@ -124,7 +121,7 @@ def expert_scratch(device, stream, hidden, width, dtype=torch.float16):
 
 @cache
 def weight_packer(k, n, device):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import MXFP4WeightPacker
+    from sglang.kernels.ops.quantization.ascend_mxfp4_weight import MXFP4WeightPacker
 
     return MXFP4WeightPacker(k, n, device=device)
 
@@ -204,7 +201,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
                 in ("1", "true", "yes", "on")
             )
             if host_mapped:
-                from .kernels.ops.engram import HostBuffer
+                from sglang.kernels.ops.memory.ascend_host import HostBuffer
 
                 if not hasattr(layer, "_dsv41_host_buffers"):
                     layer._dsv41_host_buffers = []
@@ -319,7 +316,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
                 ),
             ):
                 if self.g32:
-                    from .kernels.ops.int4_g32_a8 import pack_g32
+                    from sglang.kernels.ops.gemm.ascend.int4_g32_a8 import pack_g32
 
                     for buffer, value in zip(target, pack_g32(*pair), strict=True):
                         buffer[expert_id].copy_(value)
@@ -338,7 +335,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         )
         if self.g32:
             return G32Projections(up, down, gate_up_weight, down_weight)
-        from .kernels.ops import MXFP4LocalExperts
+        from sglang.kernels.ops.gemm.ascend.quant_grouped_gemm import MXFP4LocalExperts
 
         return MXFP4LocalExperts(
             up,
@@ -373,9 +370,7 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         raise RuntimeError("resident MXFP4 uses the V4.1 native routing entry")
 
     def routed_storage(self, x, routing, dtype, *, window_budget=0):
-        from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.moe_routes import (
-            MoERoutes,
-        )
+        from sglang.srt.hardware_backend.npu.dsv41.moe_routes import MoERoutes
 
         if not hasattr(self, "routes"):
             self.routes = MoERoutes(device=x.device)
@@ -423,7 +418,8 @@ class ResidentMXFP4Method(FusedMoEMethodBase):
         return inverse, gate_up, activated, values, invoke
 
     def _routed_g32(self, x, routing, *, out=None, window_budget=0):
-        from .kernels.ops.h32_quant import h32_quant, swiglu_h32_quant
+        from sglang.kernels.ops.activation.ascend_swiglu import swiglu_h32_quant
+        from sglang.kernels.ops.quantization.ascend_h32 import h32_quant
 
         _, (storage, inverse, gate_up, mid, values) = self.routed_storage(
             x, routing, torch.bfloat16, window_budget=window_budget
@@ -589,7 +585,7 @@ def adapt_forward(original):
                 return_moe_output,
                 leave_output_sum=leave_output_sum,
             )
-        from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import Router
+        from sglang.kernels.ops.moe.ascend_router import Router
         from sglang.srt.runtime_context import get_parallel
 
         from .parallel import moe_routing_metadata

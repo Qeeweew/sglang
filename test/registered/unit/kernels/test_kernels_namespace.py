@@ -711,3 +711,22 @@ def test_deep_select_spec_matches_wrapper_architectures():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
+
+
+@pytest.mark.parametrize(
+    "op,backend",
+    [
+        ("attention.npu_gdn_recurrent", KernelBackend.JIT),
+        ("attention.npu_gdn_chunk_prefill", KernelBackend.JIT),
+        ("attention.npu_qsa_sparse_attention", KernelBackend.JIT),
+        ("kvcache.npu_qsa_fp4_store", KernelBackend.JIT),
+        ("mamba.npu_gdn_causal_conv1d", KernelBackend.JIT),
+        ("layernorm.npu_gdn_gated_rmsnorm", KernelBackend.JIT),
+        ("embeddings.npu_gather_ple_bf16", KernelBackend.JIT),
+        ("activation.npu_swiglu", KernelBackend.TORCH_NPU),
+    ],
+)
+def test_ascend_ops_are_npu_only(op, backend):
+    spec = K.registry.get_backend(op, backend)
+    assert spec.capabilities == frozenset({Cap.NPU})
+    assert spec.target.startswith(f"sglang.kernels.ops.{op.split('.')[0]}.")

@@ -45,7 +45,7 @@ def qsa_fast_topk(
         lengths = (row_ends - row_starts).to(device=logits.device, dtype=torch.int32)
         starts = row_starts.to(device=logits.device, dtype=torch.int32)
     if _is_npu:
-        from sglang.srt.hardware_backend.npu.qwen4 import qsa_topk as fast_topk
+        from sglang.srt.hardware_backend.npu.qwen4.qsa_dispatch import qsa_topk as fast_topk
 
         return fast_topk(logits, lengths, topk, starts, premasked=premasked)
     if starts is None:
@@ -317,9 +317,7 @@ def gather_qsa_compressed_keys(
     if compressed.device.type == "npu":
         row_bytes = heads * dim * compressed.element_size()
         if row_bytes <= 32768 and token_slot_table.shape[0] > 0:
-            from sglang.srt.hardware_backend.npu.qwen4.qsa import (
-                qsa_gather_compressed_keys as _native_gather_compressed_keys,
-            )
+            from sglang.kernels.ops.kvcache.ascend_qsa import qsa_gather_compressed_keys as _native_gather_compressed_keys
 
             return _native_gather_compressed_keys(
                 compressed,
@@ -392,9 +390,7 @@ def expand_qsa_block_indices(
     if query_positions.numel() != rows or sequence_lengths.numel() != rows:
         raise ValueError("query positions and sequence lengths must match top-k rows")
     if _is_npu:
-        from sglang.srt.hardware_backend.npu.qwen4 import (
-            qsa_expand_blocks as expand_blocks,
-        )
+        from sglang.srt.hardware_backend.npu.qwen4.qsa_dispatch import qsa_expand_blocks as expand_blocks
 
         return expand_blocks(
             block_indices,

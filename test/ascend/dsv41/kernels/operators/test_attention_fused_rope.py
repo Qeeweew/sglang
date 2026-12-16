@@ -30,7 +30,7 @@ def main(argv: list[str] | None = None) -> None:
     from sglang.srt.hardware_backend.npu.dsv41.attention.projections import (
         position_operator,
     )
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.attention import (
+    from sglang.kernels.ops.attention.dsv41_ascend.attention import (
         DraftAttention,
         SparseAttention,
         WindowAttention,
@@ -294,7 +294,7 @@ def main(argv: list[str] | None = None) -> None:
     clen_a, res_a = len_a.clone(), torch.zeros_like(len_a)
     wlen_a = torch.full((t_all, 1), 128, device=dev, dtype=torch.int32)
     idx_a = torch.randint(0, 512 - 128, (t_all, 1, sel_all), device=dev, dtype=torch.int32)
-    ops_a = torch.ops.dsv41
+    ops_a = torch.ops.sglang_ascend
     ws_b = ops_a.attention_workspace(
         t_all, h_all, 1, np_all, np_all, 128 + sel_all, 1, 1, 0, True, w_all, ps_all, 128, sel_all, 0, False, False
     )

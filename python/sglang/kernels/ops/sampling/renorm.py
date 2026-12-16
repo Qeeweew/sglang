@@ -58,9 +58,7 @@ def _npu_top_p_renorm_prob(
 ) -> torch.Tensor:
     """Native bare Ascend C top-p renormalization on NPU, with PyTorch fallback."""
     if probs.device.type == "npu" and probs.ndim == 2:
-        from sglang.srt.hardware_backend.npu.qwen4.sampling import (
-            npu_top_p_renorm_probs,
-        )
+        from sglang.kernels.ops.sampling.ascend import npu_top_p_renorm_probs
 
         return npu_top_p_renorm_probs(probs, top_p)
     return _torch_top_p_renorm_prob(probs, top_p)

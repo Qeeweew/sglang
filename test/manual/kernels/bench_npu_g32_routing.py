@@ -12,11 +12,9 @@ import numpy as np
 import torch
 import torch_npu  # noqa: F401
 
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import int4_g32_a8
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.quant_grouped_gemm import (
-    NativeGroupedGemm,
-)
-from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import load_library
+from sglang.kernels.ops.gemm.ascend import int4_g32_a8
+from sglang.kernels.ops.gemm.ascend.quant_grouped_gemm import NativeGroupedGemm
+from sglang.kernels.jit.ascend.runtime.native import load_library
 
 
 EXPERTS, TOPK, EP, VERIFY = 48, 6, 8, 5

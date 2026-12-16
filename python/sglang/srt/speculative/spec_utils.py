@@ -1478,7 +1478,7 @@ def _commit_ascend_gdn_adaptive_verify(
     if actual_w <= 0 or actual_w >= max_draft_tokens:
         return False
 
-    from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+    from sglang.kernels.ops.mamba.ascend_state import (
         gdn_conv_state_rollback as conv_state_rollback,
         gdn_copy_slots as copy_state_slots,
         gdn_move_intermediate_cache as move_intermediate_cache,

@@ -210,7 +210,7 @@ def track_mamba_states_if_needed(
         batch_size: Number of batch elements
     """
     if conv_states.device.type == "npu":
-        from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_track_mamba_state
+        from sglang.kernels.ops.mamba.ascend_state import gdn_track_mamba_state
 
         gdn_track_mamba_state(
             conv_states,
@@ -375,9 +375,7 @@ def fused_mamba_state_scatter_with_mask(
             )
         _require_entry_contiguous_dst(dst, 2, "fused_mamba_state_scatter_with_mask")
         _require_entry_contiguous_dst(src, 3, "fused_mamba_state_scatter_with_mask")
-        from sglang.srt.hardware_backend.npu.qwen4.gdn import (
-            gdn_move_intermediate_cache,
-        )
+        from sglang.kernels.ops.mamba.ascend_state import gdn_move_intermediate_cache
 
         gdn_move_intermediate_cache(
             dst,
@@ -562,7 +560,7 @@ def fused_conv_window_scatter_with_mask(
             and src.stride(4) == 1
             and (src.shape[3] == 1 or src.stride(3) == src.shape[4])
         ):
-            from sglang.srt.hardware_backend.npu.qwen4.gdn import (
+            from sglang.kernels.ops.mamba.ascend_state import (
                 gdn_move_intermediate_cache,
             )
 
@@ -1033,7 +1031,7 @@ def track_mamba_states_all_layers(
     every layer's state is final is equivalent to the per-layer launches.
     """
     if conv_states_pool.device.type == "npu":
-        from sglang.srt.hardware_backend.npu.qwen4.gdn import gdn_track_mamba_state
+        from sglang.kernels.ops.mamba.ascend_state import gdn_track_mamba_state
 
         gdn_track_mamba_state(
             conv_states_pool,

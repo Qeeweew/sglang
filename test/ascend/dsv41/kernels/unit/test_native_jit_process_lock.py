@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
 }
 """)
     executable = directory / "probe"
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import ROOT, deepjit_root
+    from sglang.kernels.jit.ascend.paths import ROOT, deepjit_root
 
     include = deepjit_root() / "include"
     subprocess.run(

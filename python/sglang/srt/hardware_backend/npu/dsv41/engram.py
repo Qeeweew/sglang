@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 @cache
 def _ops(device):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import EngramOps
+    from sglang.kernels.ops.embeddings.ascend_ngram import EngramOps
 
     return EngramOps(device=device)
 
@@ -28,10 +28,8 @@ class _CompressedHostTable:
     layout = "per_rank"
 
     def __init__(self, rows, device, *, group=None, layer_id=0):
-        from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import (
-            EngramTable,
-            HostBuffer,
-        )
+        from sglang.kernels.ops.embeddings.ascend_engram import EngramTable
+        from sglang.kernels.ops.memory.ascend_host import HostBuffer
 
         self.group = group
         self.layout = "shared" if group is not None else "per_rank"
@@ -153,7 +151,7 @@ def _embedding_forward(self, indices, forward_batch=None, *, cp_all_tokens=False
 
 
 def _init_history(self, num_req_slots, device):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import HashParameters
+    from sglang.kernels.ops.embeddings.ascend_ngram import HashParameters
 
     if self.max_ngram_size != 4:
         raise ValueError("910B V4.1 Engram hash requires max_ngram_size=4")

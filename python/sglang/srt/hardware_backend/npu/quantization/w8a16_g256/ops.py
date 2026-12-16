@@ -22,7 +22,7 @@ _SHARED_WORKSPACES: dict[tuple[int, int], torch.Tensor] = {}
 
 
 def _native_lib():
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import (
+    from sglang.kernels.jit.ascend.runtime.native import (
         load_library,
     )
 

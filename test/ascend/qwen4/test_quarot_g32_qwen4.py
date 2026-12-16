@@ -100,7 +100,7 @@ def test_quarot_g32_config_registration_and_autodetect():
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_h32_quant_qwen4_widths_and_canary(width, interleaved, rows, dtype):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import load_library
+    from sglang.kernels.jit.ascend.runtime.native import load_library
 
     torch.npu.set_device(0)
     lib = load_library()
@@ -139,7 +139,7 @@ def test_h32_quant_qwen4_widths_and_canary(width, interleaved, rows, dtype):
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_swiglu_h32_quant_unclipped_and_i640(width, interleaved, limit, rows, dtype):
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.native import load_library
+    from sglang.kernels.jit.ascend.runtime.native import load_library
 
     torch.npu.set_device(0)
     lib = load_library()

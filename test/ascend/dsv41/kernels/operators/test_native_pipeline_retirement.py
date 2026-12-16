@@ -14,14 +14,11 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.fp8_weight import FP8Weight
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.moe_routes import MoERoutes
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import RoutingPlan
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.row_copy import (
-    gather_rows,
-    scatter_rows,
-)
-from sglang.srt.hardware_backend.npu.dsv41.kernels.runtime.health import health_snapshot
+from sglang.kernels.ops.quantization.ascend_fp8_weight import FP8Weight
+from sglang.srt.hardware_backend.npu.dsv41.moe_routes import MoERoutes
+from sglang.kernels.ops.moe.ascend_router import RoutingPlan
+from sglang.kernels.ops.memory.row_copy import gather_rows, scatter_rows
+from sglang.kernels.jit.ascend.runtime.health import health_snapshot
 from dsv41.kernels.references.fp8_weight import reference as fp8_reference
 
 

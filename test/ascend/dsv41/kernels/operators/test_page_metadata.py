@@ -9,9 +9,7 @@ from pathlib import Path
 
 import torch
 import torch_npu  # noqa: F401
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.page_metadata import (
-    DraftPageMetadata,
-)
+from sglang.kernels.ops.attention.dsv41_ascend.page_metadata import DraftPageMetadata
 from dsv41.kernels.references.page_metadata import oracle
 from dsv41.kernels.support.page_metadata import fixture, input_values
 
@@ -78,9 +76,7 @@ def run_case(op, batch, block, context, records, graph=True):
 def check_attention(op, records):
     """Run the actual consumer with canaries in every untranslated table entry."""
 
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.attention import (
-        DraftAttention,
-    )
+    from sglang.kernels.ops.attention.dsv41_ascend.attention import DraftAttention
 
     batch, block, context = 2, 5, 1048832
     tokens, page_ids, _, requests, prefix, full_slots, outputs, _ = fixture(

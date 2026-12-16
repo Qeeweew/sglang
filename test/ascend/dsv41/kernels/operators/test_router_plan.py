@@ -10,11 +10,8 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 from dsv41.kernels.references.router import compare, reference
-from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.router import (
-    Router,
-    RoutingWorkspace,
-)
-from sglang.srt.hardware_backend.npu.dsv41.kernels.paths import native_library_path
+from sglang.kernels.ops.moe.ascend_router import Router, RoutingWorkspace
+from sglang.kernels.jit.ascend.paths import native_library_path
 
 
 def _guarded(shape, dtype):

@@ -172,7 +172,7 @@ def test_radix_init_preserves_current_typed_slots(monkeypatch, page_size):
 def test_native_tail_preserves_current_output_contract(monkeypatch, contiguous_start):
     from dataclasses import fields
 
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops import row_copy
+    from sglang.kernels.ops.memory import row_copy
     from sglang.srt.hardware_backend.npu.dsv41.prefill.replay import TailRows
     from sglang.srt.layers.attention.deepseek_v4_backend import LateLayerTail
     from sglang.srt.models.deepseek_v4 import (

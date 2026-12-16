@@ -17,13 +17,11 @@ from pathlib import Path
 def worker(width, library):
     import torch
     import torch_npu  # noqa: F401
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.compressor import (
+    from sglang.kernels.ops.attention.dsv41_ascend.compressor import (
         CompressorState,
         ProjectedCompressor,
     )
-    from sglang.srt.hardware_backend.npu.dsv41.kernels.ops.position_quant import (
-        PositionQuant,
-    )
+    from sglang.kernels.ops.attention.dsv41_ascend.position_quant import PositionQuant
     from dsv41.kernels.references.compressor import oracle_prepare
     from dsv41.kernels.support.compressor import validate_prepare
 

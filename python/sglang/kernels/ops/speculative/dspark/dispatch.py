@@ -11,7 +11,7 @@ def inputs_on_cuda(*args, **kwargs) -> bool:
     for value in (*args, *kwargs.values()):
         if isinstance(value, torch.Tensor):
             if value.device.type == "npu":
-                from sglang.srt.hardware_backend.npu.dsv41.policy import enabled
+                from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
                 # transfer_to_npu reports is_cuda=True. The native 910B path
                 # uses the device Torch implementations for these small helpers;

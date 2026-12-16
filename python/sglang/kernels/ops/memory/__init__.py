@@ -5,7 +5,7 @@ The Triton kernels migrated here live in this package
 ``KernelSpec`` metadata is registered below for inventory (backend = Triton).
 """
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import register_ascend, register_kernel
 from sglang.kernels.spec import CUDA_ONLY, KernelBackend, KernelSpec
 
 # (module, public_fn) migrated from mem_cache/triton_ops.
@@ -94,4 +94,24 @@ register_kernel(
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.memory.interleave_rows:interleave_rows",
     )
+)
+
+
+register_ascend(
+    "memory",
+    KernelBackend.TORCH_NPU,
+    {
+        "npu_data_move": ("format_cast",),
+    },
+)
+
+register_ascend(
+    "memory",
+    KernelBackend.JIT,
+    {
+        "row_copy": (
+            "gather_rows",
+            "scatter_rows",
+        ),
+    },
 )
