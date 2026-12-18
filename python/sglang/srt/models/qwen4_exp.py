@@ -1021,7 +1021,7 @@ def _gather_ple_embedding_from_pinned_kernel(
 
 
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
-    """PLE table read directly from host memory (pinned, or a file-backed mmap).
+    """Host PLE table (pinned or mmap), gathered directly through UVA on NPU.
 
     The table stays in its checkpoint storage dtype (fp8 with a per-tensor
     weight_scale for fp8 checkpoints, bf16 otherwise); gathers emit bf16.
@@ -1076,39 +1076,94 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.quant_method = None
 
         source_weight = embedding.weight
-        host_table = allocate_ple_host_table(
-            shape=source_weight.shape,
-            dtype=source_weight.dtype,
-            backend=backend,
-            table_dir=table_dir,
-            # Each TP rank holds a different vocabulary shard of the same shape.
-            tag=(
-                f"rows{self.shard_indices.org_vocab_start_index}"
-                f"-{self.shard_indices.org_vocab_end_index}"
-            ),
-        )
-        # Only the file backend has anything to prefetch (rows live on storage).
-        self._file_prefetcher = make_ple_file_prefetcher(host_table)
-        # ... and only there does a prefill-sized gather read its rows on the host, on a
-        # GPU that faults each row's page through the driver (see _gathers_on_host).
-        table_path = getattr(host_table, "_sglang_ple_file_path", None)
-        self._stages_on_host = (
-            table_path is not None
-            and torch.cuda.is_available()
-            and device_faults_pageable_pages(torch.cuda.current_device())
-        )
-        # The host copy advises its rows' pages through this descriptor first.
-        self._table_fd = (
-            os.open(table_path, os.O_RDONLY) if self._stages_on_host else None
-        )
-        # ... and only it needs its resident set bounded: a fault maps a whole
-        # folio, so the mapping would otherwise creep towards the full table.
-        self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)
-        cpu_weight = nn.Parameter(host_table, requires_grad=False)
-        for name, value in vars(source_weight).items():
-            setattr(cpu_weight, name, value)
-        cpu_weight.weight_loader = self.weight_loader
-        self.register_parameter("weight", cpu_weight)
+        self._npu_shared_table = None
+        self._npu_uva_table = None
+        if (
+            _is_npu
+            and source_weight.dtype == torch.bfloat16
+            and backend == "pinned"
+        ):
+            from sglang.srt.hardware_backend.npu.qwen4.ple import SharedHostPleTable
+
+            tp_group = None
+            if self.tp_size > 1:
+                try:
+                    parallel = get_parallel()
+                    cand = (
+                        parallel.attn_tp_group
+                        if self.use_attn_tp_group
+                        else parallel.tp_group
+                    )
+                    if (
+                        cand is not None
+                        and getattr(cand, "world_size", 1) == self.tp_size
+                    ):
+                        tp_group = cand
+                except Exception:
+                    tp_group = None
+            self._npu_shared_table = SharedHostPleTable(
+                total_rows=self.org_vocab_size,
+                local_rows=source_weight.shape[0],
+                embedding_dim=self.embedding_dim,
+                dtype=source_weight.dtype,
+                vocab_start=self.shard_indices.org_vocab_start_index,
+                vocab_end=self.shard_indices.org_vocab_end_index,
+                device=torch.npu.current_device(),
+                group=tp_group,
+                tag=f"rows{self.shard_indices.org_vocab_start_index}-{self.shard_indices.org_vocab_end_index}",
+            )
+            host_table = self._npu_shared_table.weight_tensor
+            self._stages_on_host = False
+            self._table_fd = None
+            cpu_weight = nn.Parameter(host_table, requires_grad=False)
+            for name, value in vars(source_weight).items():
+                setattr(cpu_weight, name, value)
+            cpu_weight.weight_loader = self.weight_loader
+            self.register_parameter("weight", cpu_weight)
+            self._file_prefetcher = None
+            self._file_rss_trimmer = None
+            logger.info(
+                "NPU PLE lookup route: native bare Ascend C UVA (layout=%s)",
+                self._npu_shared_table.layout,
+            )
+        else:
+            host_table = allocate_ple_host_table(
+                shape=source_weight.shape,
+                dtype=source_weight.dtype,
+                backend=backend,
+                table_dir=table_dir,
+                # Each TP rank holds a different vocabulary shard of the same shape.
+                tag=(
+                    f"rows{self.shard_indices.org_vocab_start_index}"
+                    f"-{self.shard_indices.org_vocab_end_index}"
+                ),
+            )
+            # CUDA prefill gathers may stage file-backed rows on the host.
+            table_path = getattr(host_table, "_sglang_ple_file_path", None)
+            self._stages_on_host = (
+                not _is_npu
+                and table_path is not None
+                and torch.cuda.is_available()
+                and device_faults_pageable_pages(torch.cuda.current_device())
+            )
+            # The host copy advises its rows' pages through this descriptor first.
+            self._table_fd = (
+                os.open(table_path, os.O_RDONLY) if self._stages_on_host else None
+            )
+            cpu_weight = nn.Parameter(host_table, requires_grad=False)
+            for name, value in vars(source_weight).items():
+                setattr(cpu_weight, name, value)
+            cpu_weight.weight_loader = self.weight_loader
+            self.register_parameter("weight", cpu_weight)
+            if _is_npu:
+                from sglang.srt.hardware_backend.npu.ple import create_ple_uva_table
+
+                self._npu_uva_table = create_ple_uva_table(self.weight, backend=backend)
+                self._file_prefetcher = None
+                logger.info("NPU PLE lookup route: uva (backend=%s)", backend)
+            else:
+                self._file_prefetcher = make_ple_file_prefetcher(host_table)
+            self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)
         # The scale is tiny; keep it with the model instead of offloading it
         # with the table.
         self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
@@ -1162,8 +1217,14 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 self._file_prefetcher.enqueue(
                     flat_ids, vocab_start=vocab_start, vocab_end=vocab_end
                 )
+            mapping = self._npu_uva_table
+            weight_ptr = (
+                mapping.get_device_pointer(input_ids.device)
+                if mapping is not None
+                else table.data_ptr()
+            )
             _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
-                table.data_ptr(),
+                weight_ptr,
                 ids,
                 output,
                 embedding_dim=self.embedding_dim,
@@ -1396,6 +1457,30 @@ class Qwen4ExpPLELayer(nn.Module):
             return F.silu(conv_output)
 
         if batch.use_decode_fast_path:
+            if (
+                _is_npu
+                and x.dtype == torch.bfloat16
+                and x.is_contiguous()
+                and conv_state.is_contiguous()
+                and conv_state.dtype in (torch.bfloat16, torch.float32)
+                and self.short_conv_state_len <= 16
+            ):
+                from sglang.kernels.ops.mamba.ascend_short_conv import (
+                    ple_short_conv_decode_fused,
+                )
+
+                track = _ple_track_targets(forward_batch, batch)
+                track_indices = track[0] if track is not None else None
+                return ple_short_conv_decode_fused(
+                    x,
+                    self.conv1d.weight,
+                    conv_state,
+                    batch.state_indices,
+                    self.short_conv_dilation,
+                    residual=None,
+                    track_indices=track_indices,
+                    apply_silu=True,
+                )
             # With row_width=1 the padded/transpose path is x.unsqueeze(-1),
             # and each state boundary is a one-column shift; conv and SiLU stay native.
             from sglang.kernels.ops.mamba.qwen4_short_conv import (
