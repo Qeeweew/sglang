@@ -5,10 +5,11 @@ from math import prod
 
 import torch
 
+from sglang.kernels.arch.ascend import dsv41_enabled
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 
-from . import peer_collectives, policy
+from . import peer_collectives
 
 
 _REQUIRED_TOPOLOGY = (8, 4, 2, 1, 8, "none")
@@ -36,7 +37,7 @@ def _parallel_topology(parallel):
 
 
 def enabled(parallel=None):
-    if not policy.enabled():
+    if not dsv41_enabled():
         return False
     flag = envs.SGLANG_OPT_DSV41_GROUP_CP2_DP2
     if flag.get() != "1":
@@ -52,7 +53,7 @@ def enabled(parallel=None):
 
 
 def validate_options(cfg):
-    if not policy.enabled():
+    if not dsv41_enabled():
         return
     flag = envs.SGLANG_OPT_DSV41_GROUP_CP2_DP2
     if flag.get() != "1":
