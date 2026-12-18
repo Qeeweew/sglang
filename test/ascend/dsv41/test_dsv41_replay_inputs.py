@@ -299,7 +299,9 @@ class TokenizerValidation(unittest.TestCase):
         from sglang.srt.server_args import ServerArgs
 
         args = ServerArgs(
-            model_path="/mnt/models/DeepSeek-V4.1-Flash-1017",
+            model_path=os.environ.get(
+                "DSV41_MODEL_PATH", "/mnt/models/DeepSeek-V4.1-Flash-1017"
+            ),
             device="npu",
             dtype="bfloat16",
             kv_cache_dtype="bfloat16",

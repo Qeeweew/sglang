@@ -77,11 +77,13 @@ elif is_hip():
         top_p_renorm_probs_triton as top_p_renorm_prob,
     )
 elif is_npu():
-    try:
-        from sgl_kernel_npu.sample import top_k_renorm_prob, top_p_renorm_prob
-    except ImportError:
-        top_k_renorm_prob = None
-        top_p_renorm_prob = None
+    from sgl_kernel_npu.sample import top_k_renorm_prob, top_p_renorm_prob
+
+    from sglang.kernels.arch.ascend import dsv41_enabled
+
+    if dsv41_enabled():
+        # The 910B cutoff keeps every token tied at the pivot probability.
+        top_p_renorm_prob = _npu_top_p_renorm_prob
 elif is_musa() or is_xpu():
     try:
         from sgl_kernel import top_k_renorm_prob, top_p_renorm_prob
