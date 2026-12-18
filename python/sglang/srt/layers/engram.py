@@ -1757,7 +1757,16 @@ class Engram(nn.Module):
         self.eps = config.rms_norm_eps
         self.clamp_value = 1e-6
         dim, hc_mult = config.hidden_size, config.hc_mult
-        self.embed = EngramEmbedding(
+        from sglang.kernels.arch.ascend import dsv41_enabled
+        from sglang.srt.utils import is_npu
+
+        embedding_cls = EngramEmbedding
+        if dsv41_enabled() and is_npu():
+            from sglang.srt.hardware_backend.npu.dsv41.engram import (
+                EngramEmbedding as embedding_cls,
+            )
+
+        self.embed = embedding_cls(
             layout.num_embeddings[self.layer_hash_index],
             layout.head_dim,
             layer_id,
