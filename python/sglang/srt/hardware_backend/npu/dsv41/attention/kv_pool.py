@@ -1,4 +1,7 @@
-"""BF16 attention and INT8 Indexer pool implementations for 910B."""
+"""BF16 SWA, BF16 or FP4 sparse KV, and INT8 Indexer pools for 910B."""
+
+import enum
+import logging
 
 import weakref
 
@@ -11,7 +14,21 @@ from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 
-from sglang.srt.hardware_backend.npu.dsv41.prefill.cache import _pool_is_draft
+from sglang.srt.hardware_backend.npu.dsv41.prefill.cache import (
+    SPARSE_FP4_BYTES,
+    _pool_is_draft,
+    sparse_fp4_enabled,
+)
+
+
+class SparseLayout(str, enum.Enum):
+    # Distinct from the arch35 mxfp4_bf16 format.
+    FP4 = "v41_910b_fp4_fp16_g16"
+
+    def kv_info(self, nope_dim, rope_dim):
+        if nope_dim + rope_dim != 512:
+            raise ValueError("910B FP4 sparse KV requires 512 channels")
+        return SPARSE_FP4_BYTES, torch.uint8
 
 
 class BF16KVPool(module.NPUDeepSeekV4SingleKVPool):
@@ -34,6 +51,18 @@ class BF16KVPool(module.NPUDeepSeekV4SingleKVPool):
             dtype=torch.bfloat16,
             device=self.device,
         )
+
+
+class FP4KVPool(module.NPUDeepSeekV4SingleKVPool):
+    def get_bytes_per_token(self):
+        return SPARSE_FP4_BYTES
+
+    def create_buffer(self, *, num_pages):
+        dim, dtype = self.layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
+        self.kv_cache_total_dim = dim
+        self.bytes_per_page_padded = self.kernel_page_size * dim
+        pages = (self.size + self.page_size + self.kernel_page_size - 1) // self.kernel_page_size
+        return torch.zeros((pages, self.kernel_page_size, 1, dim), dtype=dtype, device=self.device)
 
 
 class INT8IndexerPool(module.NPUDeepSeekV4IndexerPool):
@@ -84,6 +113,7 @@ class DSV41NPUTokenToKVPool(module.DSV4NPUTokenToKVPool):
             raise ValueError("910B V4.1 KV cache must be BF16")
         # Retain common V4.1 source ownership, layer mapping, pair-state
         # sizing and request-window support; skip legacy C128 validation.
+        self._sparse_fp4 = sparse_fp4_enabled() and not kwargs["is_draft_worker"]
         self._dsv41_state_owners = weakref.WeakSet()
         self._dsv41_ced_coverage = None
         self.c128_page_size = 64
@@ -102,6 +132,22 @@ class DSV41NPUTokenToKVPool(module.DSV4NPUTokenToKVPool):
 
             self._dsv41_ced_coverage = WindowCoverage(self.full_size + self.page_size)
         self.mem_usage = self.get_kv_size_bytes() / 2**30
+        if self._sparse_fp4:
+            for ratio, pool in self.kv_pools.items():
+                if ratio in (1, 2) and pool is not None and pool.kv_buffer:
+                    row = pool.kv_buffer[0]
+                    if row.dtype != torch.uint8 or row.size(-1) != SPARSE_FP4_BYTES:
+                        raise RuntimeError("910B sparse KV allocation disagrees with the plan")
+                    logging.getLogger(__name__).info(
+                        "910B sparse KV C%d FP4+FP16 G16, %d B/row, shape=%s, pools=%d, "
+                        "SWA=BF16, attention=BF16", ratio, row.size(-1), tuple(row.shape),
+                        len(pool.kv_buffer),
+                    )
+
+    def compressed_kv_layout(self, compress_ratio):
+        if self._sparse_fp4 and compress_ratio in (1, 2):
+            return SparseLayout.FP4
+        return super().compressed_kv_layout(compress_ratio)
 
     def register_request_state_owner(self, owner):
         self._dsv41_state_owners.add(owner)
@@ -161,9 +207,10 @@ class DSV41NPUTokenToKVPool(module.DSV4NPUTokenToKVPool):
         **kwargs,
     ):
         layout = kwargs.get("kv_layout")
-        if not isinstance(layout, module.NPUDSV4KVLayout):
+        pool_cls = FP4KVPool if layout is SparseLayout.FP4 else BF16KVPool
+        if pool_cls is BF16KVPool and not isinstance(layout, module.NPUDSV4KVLayout):
             layout = module.NPUDSV4KVLayout.V41_BF16
-        return BF16KVPool(
+        return pool_cls(
             size,
             page_size,
             dtype,
@@ -244,6 +291,8 @@ class DSV41NPUTokenToKVPool(module.DSV4NPUTokenToKVPool):
             )
             return
         target = item.compress_kv_pool.kv_buffer[item.compress_layer_id].flatten(0, 1)
+        if target.dtype == torch.uint8 and (kv.dtype != torch.uint8 or kv.size(-1) != SPARSE_FP4_BYTES):
+            raise ValueError("use prepare_rope_scatter for unpacked 910B FP4 KV writes")
         target[loc.long()] = kv.to(target.dtype).reshape(-1, 1, target.shape[-1])
 
 

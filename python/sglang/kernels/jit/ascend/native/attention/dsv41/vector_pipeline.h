@@ -430,11 +430,129 @@ class VectorPipeline {
         }
 
         const uint32_t u_valid_limit = uint32_t(max(0, valid_limit));
-        auto compressed_gm = gm_pointer<BF16>(sources_.compressed);
         auto comp_table_row =
             gm_pointer<int32_t>(sources_.compressed_table) + int64_t(m.batch) * kCompressedColumns;
         constexpr int32_t chunks = OwnedRows / int32_t(kGatherRows);
 
+#if ATTENTION_PACKED_KV
+        // Read 256 code bytes and 64 factor bytes from each 320-byte physical row.
+        constexpr uint32_t base = UbLayout::gather, one = 10240;
+        constexpr uint32_t tmp = base + 2 * one + 256, fac = tmp + 16384 + 256;
+        constexpr uint32_t thresh = fac + 16384;
+        constexpr uint32_t output = UbLayout::gather_end, scratch = output + 32768;
+        static_assert(kWidth == 512 && kGatherRows == 32);
+        static_assert(thresh + 8192 <= UbLayout::indices);
+        static_assert(scratch + 32768 <= arch2201::kUbBytes);
+        // Two 32-row DMA slots. Expand 16 rows at a time, broadcasting one
+        // FP16 half-scale per 16 ranks. For |rank| > 4 the FP16 bit delta
+        // from 4 doubles, mapping 5,6,7 to 6,8,12 before multiplication.
+        auto vals = ub_ptr<half>(tmp);
+        auto mag = ub_ptr<int16_t>(tmp);
+        auto factor = ub_ptr<half>(fac);
+        auto threshold = ub_ptr<int16_t>(thresh);
+        auto work = ub_ptr<float>(scratch);
+        auto src = gm_pointer<uint8_t>(sources_.compressed);
+        asc_set_mask_norm();
+        asc_set_vector_mask(UINT64_MAX, UINT64_MAX);
+        asc_duplicate(threshold, int16_t(0x4400), 4096u);
+        pipe_barrier(PIPE_V);
+        for (int i = 1; i <= 2; ++i) {
+            set_flag(PIPE_V, PIPE_MTE2, ::event_t(i));
+            set_flag(PIPE_MTE3, PIPE_V, ::event_t(i));
+        }
+        for (int32_t step = 0; step <= chunks; ++step) {
+            if (step < chunks) {
+                const int32_t slot = step % 2;
+                auto p = ub_ptr<uint8_t>(base + slot * one);
+                wait_flag(PIPE_V, PIPE_MTE2, ::event_t(slot + 1));
+                const int local_first = step * 32;
+                const int active = max(0, min(32, valid_owned - local_first));
+                if (!all_valid && active != 32) {
+                    asc_duplicate(reinterpret_cast<__ubuf__ uint16_t *>(p), uint16_t(0), one / 2);
+                    native_device::pipe_fence<PIPE_V, PIPE_MTE2, kImmediateEvent>();
+                }
+                for (int row = 0; row < active; ++row) {
+                    int j = local_first + row;
+                    int index = local_ids[j];
+                    if (!all_valid && uint32_t(index) >= u_valid_limit) {
+                        bias_ub[j] = -__builtin_inff();
+                        // Invalid entries use the reserved, zero-filled page.
+                        asc_copy_gm2ub(p + row * 256, src, 256u);
+                        asc_copy_gm2ub(p + 8192 + row * 64, src + 256, 64u);
+                        continue;
+                    }
+                    int64_t phys;
+                    if (vector_coordinates) {
+                        phys = local_coordinates[j];
+                        static_assert(!kCoordinateElements32);
+                    } else {
+                        int page = index / kCompressedPageRows;
+                        phys = int64_t(comp_table_row[page]) * kCompressedPageRows +
+                               (index % kCompressedPageRows);
+                    }
+                    auto in = src + phys * 320;
+                    asc_copy_gm2ub(p + row * 256, in, 256u);
+                    asc_copy_gm2ub(p + 8192 + row * 64, in + 256, 64u);
+                }
+                set_flag(PIPE_MTE2, PIPE_V, ::event_t(slot + 1));
+                if constexpr (InterleaveRoPE && chunks >= 4) {
+                    if (step == 0 && do_o_rope)
+                        rope_output_issue_load(o_rope_task);
+                }
+            }
+            if (step > 0) {
+                int chunk = step - 1, slot = chunk % 2;
+                auto p = ub_ptr<uint8_t>(base + slot * one);
+                auto ws = workspace_.gathered(task) + int64_t(local_out_first + chunk * 32) * kWidth;
+                wait_flag(PIPE_MTE2, PIPE_V, ::event_t(slot + 1));
+                asc_set_mask_norm();
+                asc_set_vector_mask(UINT64_MAX, UINT64_MAX);
+    #pragma unroll
+                for (uint32_t b = 0; b < 2; ++b) {
+                    auto a = ub_ptr<half>(output + b * 16384);
+                    auto bits = ub_ptr<int16_t>(output + b * 16384);
+                    auto y = ub_ptr<BF16>(output + b * 16384);
+                    wait_flag(PIPE_MTE3, PIPE_V, ::event_t(b + 1));
+                    asc_int42half(a, (__ubuf__ int4b_t *)(p + 4096 * b), 32, 1, 1, 8, 2);
+                    asc_int42half(a + 4096, (__ubuf__ int4b_t *)(p + 4096 * b + 2048), 32, 1, 1, 8, 2);
+                    asc_abs(vals, a, 32, 1, 1, 8, 8);
+                    asc_abs(vals + 4096, a + 4096, 32, 1, 1, 8, 8);
+                    asc_brcb((__ubuf__ uint16_t *)factor, (__ubuf__ uint16_t *)(p + 8192 + 1024 * b), 1,
+                             8, 64);
+                    if (b == 1)
+                        set_flag(PIPE_V, PIPE_MTE2, ::event_t(slot + 1));
+                    asc_sub_relu(mag, mag, threshold, 32, 1, 1, 1, 8, 8, 8);
+                    asc_sub_relu(mag + 4096, mag + 4096, threshold, 32, 1, 1, 1, 8, 8, 8);
+                    asc_add(mag, bits, mag, 32, 1, 1, 1, 8, 8, 8);
+                    asc_add(mag + 4096, bits + 4096, mag + 4096, 32, 1, 1, 1, 8, 8, 8);
+                    asc_mul(a, vals, factor, 32, 1, 1, 1, 8, 8, 8);
+                    asc_mul(a + 4096, vals + 4096, factor + 4096, 32, 1, 1, 1, 8, 8, 8);
+                    asc_half2float(work, a, 64, 1, 1, 8, 4);
+                    asc_half2float(work + 4096, a + 4096, 64, 1, 1, 8, 4);
+                    asc_float2bfloat16_rn(y, work, 64, 1, 1, 4, 8);
+                    asc_float2bfloat16_rn(y + 4096, work + 4096, 64, 1, 1, 4, 8);
+                    set_flag(PIPE_V, PIPE_MTE3, ::event_t(b + 1));
+                    wait_flag(PIPE_V, PIPE_MTE3, ::event_t(b + 1));
+                    asc_copy_ub2gm(ws + b * 8192, y, 16384u);
+                    set_flag(PIPE_MTE3, PIPE_V, ::event_t(b + 1));
+                }
+                asc_set_vector_mask(0, UINT64_MAX);
+            }
+            if constexpr (InterleaveRoPE && chunks >= 4) {
+                if (step == 1 && do_o_rope)
+                    rope_output_compute_store(o_rope_task);
+                else if (step == 2 && do_q_rope)
+                    rope_query_issue_load(token);
+                else if (step == 3 && do_q_rope)
+                    rope_query_compute_store(task);
+            }
+        }
+        for (int i = 1; i <= 2; ++i) {
+            wait_flag(PIPE_V, PIPE_MTE2, ::event_t(i));
+            wait_flag(PIPE_MTE3, PIPE_V, ::event_t(i));
+        }
+#else
+        auto compressed_gm = gm_pointer<BF16>(sources_.compressed);
         for (int32_t step = 0; step <= chunks; ++step) {
             if (step < chunks) {
                 const int32_t slot = step % 2;
@@ -548,6 +666,7 @@ class VectorPipeline {
             wait_flag(PIPE_MTE3, PIPE_MTE2, ::event_t((c % 2) + 1));
             wait_flag(PIPE_MTE3, PIPE_V, ::event_t((c % 2) + 1));
         }
+#endif
         native_device::pipe_fence<PIPE_S, PIPE_MTE3, kImmediateEvent>();
         asc_copy_ub2gm(workspace_.bias(task) + local_out_first, bias_ub,
                        uint32_t(OwnedRows * sizeof(float)));

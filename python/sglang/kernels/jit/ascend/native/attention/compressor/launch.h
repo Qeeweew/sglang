@@ -13,7 +13,7 @@ extern "C" void dsv41_compressor_prepare_rope_scatter_launch(
     uint8_t *sin_pad, uint8_t *rope_tables, uint8_t *kv_cache, uint8_t *pooled, uint8_t *latent,
     uint8_t *positions, uint8_t *rope_positions, uint8_t *starts, uint8_t *out_slots,
     int64_t tokens, int64_t batches, int64_t slots, int64_t cache_capacity, int64_t rope_limit,
-    int64_t ratio, int64_t width, int64_t rotary_dim);
+    int64_t ratio, int64_t width, int64_t rotary_dim, bool packed_kv);
 extern "C" void dsv41_compressor_commit_launch(void *stream, uint32_t blocks, uint8_t *kv,
                                                uint8_t *scores, uint8_t *cu, uint8_t *requests,
                                                uint8_t *starts, uint8_t *accepted, uint8_t *pending,

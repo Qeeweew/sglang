@@ -1,4 +1,4 @@
-"""910B V4.1 BF16 KV and INT8 Indexer pools using common layer ownership.
+"""910B V4.1 BF16 SWA, optional FP4 sparse KV and INT8 Indexer pools using common layer ownership.
 
 The model's C1/C2 storage remains addressed by ``full_loc // ratio``. It does
 not allocate the legacy NPU C128 sidecar allocator or CUDA FP4 index buffers.
@@ -14,6 +14,15 @@ from sglang.kernels.arch.ascend import dsv41_enabled as enabled
 
 logger = logging.getLogger(__name__)
 _pool_is_draft = ContextVar("dsv41_pool_is_draft", default=False)
+
+
+SPARSE_FP4_BYTES = 512 // 2 + (512 // 16) * 2
+
+
+def sparse_fp4_enabled():
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_OPT_DSV41_SPARSE_KV_FP4.get()
 
 
 def adapt_validator(original_validator):
@@ -163,6 +172,10 @@ def adapt_pool_plan(original):
             return
         previous = self.kv_bytes
         self.kv_bytes = self.attn_head_dim * 2
+        if sparse_fp4_enabled():
+            if self.attn_head_dim != 512:
+                raise ValueError("910B FP4 sparse KV requires head_dim=512")
+            self._dsv41_sparse_row_bytes = SPARSE_FP4_BYTES
         self.indexer_bytes_per_token = self.indexer_head_dim + 2
         self.low_ratio_index_bytes = self.indexer_head_dim + 2
         if self.encoder_replay:

@@ -6,7 +6,7 @@
 #include <sstream>
 namespace {
 using attention::Config;
-using Entries = native_jit::ActualEntries<22>;
+using Entries = native_jit::ActualEntries<23>;
 uint32_t float_bits(float value) {
     uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
@@ -38,6 +38,7 @@ native_jit::Kernel &entry(const Config &c) {
         c.apply_o_rope,
         q_norm,
         uint64_t(c.split_kv),
+        sparse && c.packed_kv,
         uint64_t(q_norm ? float_bits(c.q_norm_eps) : 0u)};
     return entries.get(key, [&] {
         static constexpr const char *names[]{"MODE",
@@ -60,9 +61,10 @@ native_jit::Kernel &entry(const Config &c) {
                                              "Q_ROPE",
                                              "O_ROPE",
                                              "Q_NORM",
-                                             "SPLIT_KV"};
+                                             "SPLIT_KV",
+                                             "PACKED_KV"};
         std::vector<std::string> flags{"--cce-auto-sync=off"};
-        for (size_t i = 0; i < 21; ++i)
+        for (size_t i = 0; i < 22; ++i)
             flags.emplace_back(std::string("-DATTENTION_") + names[i] + "=" +
                                std::to_string(key[i]));
         std::ostringstream scale;
@@ -97,12 +99,12 @@ TORCH_LIBRARY_FRAGMENT(sglang_ascend, m) {
           "int window_rows, int mode=0, int ratio=1, int selected_rows=0, int capacity=0, "
           "int compressed_columns=0, int compressed_pages=0, int workers=0, bool ring=False, "
           "bool explicit_positions=False, bool apply_q_rope=False, bool apply_o_rope=False, "
-          "float q_norm_eps=0.0) -> ()",
+          "float q_norm_eps=0.0, bool packed_kv=False) -> ()",
           [](int64_t tokens, int64_t heads, int64_t width, int64_t batch, int64_t columns,
              int64_t page_rows, int64_t window_rows, int64_t mode, int64_t ratio,
              int64_t selected_rows, int64_t capacity, int64_t compressed_columns,
              int64_t compressed_pages, int64_t workers, bool ring, bool explicit_positions,
-             bool apply_q_rope, bool apply_o_rope, double q_norm_eps) {
+             bool apply_q_rope, bool apply_o_rope, double q_norm_eps, bool packed_kv) {
               const auto available = native_host::core_count(c10_npu::current_device(), true);
               TORCH_CHECK(tokens > 0 && workers >= 0 && workers <= available,
                           "actual nonempty token capacity and worker budget required");
@@ -119,12 +121,14 @@ TORCH_LIBRARY_FRAGMENT(sglang_ascend, m) {
                   workers ? workers : available, ring && !explicit_positions, width, page_rows,
                   window_rows, selected_rows, apply_q_rope, apply_o_rope, q_norm_eps);
               c.explicit_positions = explicit_positions;
+              TORCH_CHECK(!packed_kv || (mode == 1 && width == 512), "invalid FP4 KV geometry");
+              c.packed_kv = packed_kv;
               if (mode == 1) {
                   TORCH_CHECK(compressed_pages > 0, "actual compressed cache pages required");
                   c.coordinate32 = c.coordinate_shift > 0 &&
                                    compressed_pages <= INT32_MAX / c.compressed_page_rows;
                   c.coordinate_elements32 =
-                      __int128(compressed_pages) * c.compressed_page_rows * width <= INT32_MAX;
+                      !packed_kv && __int128(compressed_pages) * c.compressed_page_rows * width <= INT32_MAX;
               }
               entry(c).prepare();
           });

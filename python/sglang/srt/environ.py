@@ -2147,6 +2147,8 @@ class Envs:
     # Same-host 910B DP4/TP2 or DP8/TP1 + EP8 and mHC fusion; opt in for A/B.
     SGLANG_OPT_DSV41_NPU_PEER_COMM = EnvBool(False)
     SGLANG_OPT_DSV41_GROUP_CP2_DP2 = EnvStr("1")
+    # Ascend 910B C1/C2 storage only. SWA, Indexer and attention math stay unchanged.
+    SGLANG_OPT_DSV41_SPARSE_KV_FP4 = EnvBool(False)
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)

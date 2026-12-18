@@ -145,15 +145,18 @@ void run(const at::Tensor &q, const at::Tensor &kv, const std::optional<at::Tens
         TORCH_CHECK_VALUE(compressed && indices && compressed_table && compressed_lengths &&
                               residual && compressed->dim() == 4 && compressed->size(0) > 0,
                           "missing compressed inputs");
-        check(*compressed, at::kBFloat16, device,
-              {compressed->size(0), c.compressed_page_rows, 1, c.width});
+        c.packed_kv = compressed->scalar_type() == at::kByte;
+        TORCH_CHECK_VALUE(!c.packed_kv || c.width == 512, "FP4 KV requires width 512");
+        check(*compressed, c.packed_kv ? at::kByte : at::kBFloat16, device,
+              {compressed->size(0), c.compressed_page_rows, 1, c.packed_kv ? 320 : c.width});
         check(*indices, at::kInt, device, {c.tokens, 1, c.selected_rows});
         check(*compressed_table, at::kInt, device, {c.batch, c.compressed_columns});
         check(*compressed_lengths, at::kInt, device, {c.batch});
         check(*residual, at::kInt, device, {c.batch});
         c.coordinate32 =
             c.coordinate_shift > 0 && compressed->size(0) <= INT32_MAX / c.compressed_page_rows;
-        c.coordinate_elements32 = compressed->numel() <= INT32_MAX;
+        // Packed gathers address rows directly. Never multiply a row ID by 512 in int32.
+        c.coordinate_elements32 = !c.packed_kv && compressed->numel() <= INT32_MAX;
     }
     std::optional<at::Tensor> verify_requests, verify_pending;
     if (verify_ring) {

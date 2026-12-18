@@ -103,8 +103,11 @@ void compressor_prepare_rope_scatter(
                           cos_pad.size(1) == rotary_dim / 2,
                       "cos_pad must have shape [limit+1, rotary_dim/2]");
     check(sin_pad, at::kFloat, device, cos_pad.sizes());
-    check(kv_cache, at::kBFloat16, device);
-    TORCH_CHECK_VALUE((kv_cache.dim() == 2 || kv_cache.dim() == 3) && kv_cache.size(-1) == width,
+    const bool packed_kv = kv_cache.scalar_type() == at::kByte;
+    const int64_t row_width = packed_kv ? 320 : width;
+    TORCH_CHECK_VALUE(!packed_kv || width == 512, "FP4 KV requires width 512");
+    check(kv_cache, packed_kv ? at::kByte : at::kBFloat16, device);
+    TORCH_CHECK_VALUE((kv_cache.dim() == 2 || kv_cache.dim() == 3) && kv_cache.size(-1) == row_width,
                       "invalid compressed kv_cache shape");
     if (pooled)
         check(*pooled, at::kFloat, device, kv.sizes());
@@ -122,7 +125,7 @@ void compressor_prepare_rope_scatter(
 
     const int64_t batches = requests.numel();
     const int64_t slots = lengths.numel();
-    const int64_t cache_capacity = kv_cache.numel() / width;
+    const int64_t cache_capacity = kv_cache.numel() / row_width;
     const int64_t rope_limit = cos_pad.size(0) - 1;
     const int64_t blocks = core_count(kv.get_device());
 
@@ -151,7 +154,7 @@ void compressor_prepare_rope_scatter(
         ptr(pending), ptr(lengths), ptr(full_slots), ptr(cos_pad), ptr(sin_pad), ptr(rope_tables),
         ptr(kv_cache), ptr(pooled), ptr(latent), ptr(positions), ptr(rope_positions), ptr(starts),
         ptr(out_slots), tokens, batches, slots, cache_capacity, rope_limit, ratio, width,
-        rotary_dim);
+        rotary_dim, packed_kv);
 }
 void compressor_commit(const at::Tensor &kv, const std::optional<at::Tensor> &scores,
                        const at::Tensor &cu, const at::Tensor &requests, const at::Tensor &starts,

@@ -36,6 +36,7 @@ struct Config {
     bool apply_o_rope = false;
     float q_norm_eps = 0.0f;
     int32_t split_kv = 1;
+    bool packed_kv = false;
 };
 
 struct Sources {

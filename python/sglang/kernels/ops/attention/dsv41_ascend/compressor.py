@@ -127,13 +127,13 @@ class ProjectedCompressor:
         self._prepared_workers = set()
         self._last = ()
 
-    def precompile_rope_scatter(self, rotary_dim=64):
+    def precompile_rope_scatter(self, rotary_dim=64, *, packed_kv=False):
         """Compile the fused prepare+RoPE+scatter entry without launching."""
         with torch.npu.device(self.device):
             self.library.precompile_compressor_rope_scatter(
-                self.ratio, self.width, rotary_dim, self._worker_budget
+                self.ratio, self.width, rotary_dim, self._worker_budget, packed_kv
             )
-        self._prepared_workers.add(("rope_scatter", rotary_dim))
+        self._prepared_workers.add(("rope_scatter", rotary_dim, packed_kv))
 
     def prepare(
         self,
@@ -217,7 +217,8 @@ class ProjectedCompressor:
         """Fused C1/C2 prepare + tail-RoPE + compressed KV cache scatter.
 
         Writes pre-RoPE BF16 latents to `out` (for index.wk), scatters post-RoPE
-        BF16 latents into `kv_cache[full_slots // ratio]` for completed rows with
+        BF16 latents or 320-byte FP4+FP16 rows (uint8 destination) into
+        `kv_cache[full_slots // ratio]` for completed rows with
         nonnegative `full_slots`, and writes compressed slot IDs (`-1` for
         incomplete or masked rows) to `out_slots`. Completed rows with
         nonnegative destination slots must target distinct cache slots.
@@ -256,7 +257,7 @@ class ProjectedCompressor:
             out_slots,
         )
         rotary_dim = rope_tables.numel() // 3
-        key = ("rope_scatter", rotary_dim)
+        key = ("rope_scatter", rotary_dim, kv_cache.dtype == torch.uint8)
         if batches and key not in self._prepared_workers:
             self.library.prepare_compressor_prepare_rope_scatter(*tensors, self.ratio)
             self._prepared_workers.add(key)

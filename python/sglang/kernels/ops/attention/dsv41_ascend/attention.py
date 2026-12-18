@@ -141,10 +141,13 @@ class _NativeAttention:
             if selected_rows < 128 or selected_rows > 512 or selected_rows % 128:
                 raise ValueError("selected rows must be aligned within capacity512")
             capacity = 128 + selected_rows
+            packed = compressed.dtype == torch.uint8
+            if packed and width != 512:
+                raise ValueError("910B FP4 sparse attention requires width 512")
             _tensor(
                 compressed,
-                q.dtype,
-                (compressed.shape[0], page_rows // self.ratio, 1, width),
+                torch.uint8 if packed else q.dtype,
+                (compressed.shape[0], page_rows // self.ratio, 1, 320 if packed else width),
                 device,
                 "compressed KV",
             )
