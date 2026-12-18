@@ -139,7 +139,8 @@ def _resident_experts(g32):
         k = method.h
         if g32:
             channel = torch.full((n,), 1.0 / k)
-            factors = torch.full((n, k // 64), 0x88, dtype=torch.uint8)
+            # pack_g32 expects one byte per group, not two packed nibbles.
+            factors = torch.full((n, k // 32), 8, dtype=torch.uint8)
             scales = torch.cat((factors, channel.view(torch.uint8).view(n, 4)), dim=1)
             codes = torch.full((n, k // 2), 0x11, dtype=torch.uint8)
             packed = pack_g32(codes, scales)
