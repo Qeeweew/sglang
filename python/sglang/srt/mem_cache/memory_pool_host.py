@@ -12,9 +12,9 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_all_layer_mla_staged_lf_pf as jit_transfer_hicache_all_layer_mla_staged_lf_pf,
 )
+from sglang.kernels.ops.kvcache.hisparse import transfer_cache_dsv4_mla
 from sglang.srt.mem_cache.pool_host._kvcacheio import (
     MLA_KVCACHEIO_OPS,
-    npu_kv_cache_ops,
     require_kvcacheio_ops,
     unavailable_stub,
 )
@@ -62,7 +62,13 @@ elif _is_xpu:
         transfer_kv_per_layer_mla_pf_lf,
     )
 
-
+if _is_npu:
+    from sgl_kernel_npu.operators.mem_cache import (
+        transfer_kv_all_layer_kv_split,
+        transfer_kv_all_layer_kv_split_lf_pf,
+        transfer_kv_per_layer_kv_split,
+        transfer_kv_per_layer_kv_split_pf_lf,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -1109,7 +1115,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
                     .unsqueeze(0)
                 )
                 if self.layout == "layer_first":
-                    npu_kv_cache_ops().transfer_kv_all_layer_kv_split(
+                    transfer_kv_all_layer_kv_split(
                         device_indices=dev_op_indices,
                         host_indices=host_op_indices,
                         device_k=dev_view,
@@ -1120,7 +1126,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
                         impl="auto",
                     )
                 else:
-                    npu_kv_cache_ops().transfer_kv_all_layer_kv_split_lf_pf(
+                    transfer_kv_all_layer_kv_split_lf_pf(
                         device_indices=dev_op_indices,
                         host_indices=host_op_indices,
                         device_k=dev_view,
@@ -1203,7 +1209,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
                 .unsqueeze(0)
             )
             if self.layout == "layer_first":
-                npu_kv_cache_ops().transfer_kv_per_layer_kv_split(
+                transfer_kv_per_layer_kv_split(
                     device_indices=dev_op_indices,
                     host_indices=host_op_indices,
                     device_k=dev_view,
@@ -1216,7 +1222,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
                     impl="auto",
                 )
             else:
-                npu_kv_cache_ops().transfer_kv_per_layer_kv_split_pf_lf(
+                transfer_kv_per_layer_kv_split_pf_lf(
                     device_indices=dev_op_indices,
                     host_indices=host_op_indices,
                     device_k=dev_view,

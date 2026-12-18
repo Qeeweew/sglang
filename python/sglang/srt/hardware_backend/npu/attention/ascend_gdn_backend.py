@@ -10,25 +10,26 @@ from __future__ import annotations
 from typing import Optional, Tuple, Union
 
 import torch
-from sgl_kernel_npu.fla.fused_gdn_gating import (
-    fused_gdn_gating_kernel_without_sigmoid,
-    fused_gdn_gating_npu,
+from sglang.kernels.ops.attention.linear.gdn_ascend.prefill import (
+    chunk_workspace_bytes,
+    gdn_chunk_prefill,
+    gdn_prepare_chunk_indices,
 )
-from sgl_kernel_npu.fla.l2norm import l2norm_fwd
-from sgl_kernel_npu.fla.utils import prepare_chunk_indices
-
+from sglang.kernels.ops.attention.linear.gdn_ascend.recurrent import gdn_recurrent
+from sglang.kernels.ops.mamba.ascend_conv import gdn_causal_conv1d
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
-from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
+from sglang.srt.hardware_backend.npu.workspace import reserve_workspace
+from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
+    LinearAttnKernelBase,
+)
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
-
-fused_gdn_gating = fused_gdn_gating_npu
 
 
 class AscendGDNKernel(LinearAttnKernelBase):
@@ -231,10 +232,8 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         self.conv_states_shape = torch.Size(
             (*conv0.shape[:-2], conv0.shape[-1], conv0.shape[-2])
         )
-        backends = model_runner.linear_attn_backends
-        decode_backend = backends.decode
-        prefill_backend = backends.prefill
-        self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
+        self.kernel = AscendGDNKernel()
+        self.graph_mode = False
 
     def _prepare_mamba_track_metadata(self, forward_batch: ForwardBatch):
         if self.forward_metadata.has_mamba_track_mask:
@@ -311,7 +310,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         cache_indices = self.forward_metadata.mamba_cache_indices
 
         assert isinstance(mixed_qkv, torch.Tensor)
-        mixed_qkv = torch.ops.npu.causal_conv1d(
+        mixed_qkv = gdn_causal_conv1d(
             mixed_qkv,
             self._get_conv_weights_t(layer),
             conv_states=conv_states,
@@ -359,9 +358,6 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         forward_metadata = self.forward_metadata
         query_start_loc = forward_metadata.query_start_loc
         cache_indices = forward_metadata.mamba_cache_indices
-        retrieve_next_token = forward_metadata.retrieve_next_token
-        retrieve_next_sibling = forward_metadata.retrieve_next_sibling
-        retrieve_parent_token = forward_metadata.retrieve_parent_token
 
         mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0]
@@ -380,15 +376,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 a = a[:n_real]
                 b = b[:n_real]
 
-            batch_size = cache_indices.shape[0]
-            draft_token_num = forward_batch.spec_info.draft_token_num
-            num_accepted_tokens = torch.full(
-                (batch_size,),
-                draft_token_num,
-                dtype=torch.int32,
-                device=mixed_qkv.device,
-            )
-            mixed_qkv = torch.ops.npu.causal_conv1d(
+            mixed_qkv = gdn_causal_conv1d(
                 mixed_qkv,
                 self._get_conv_weights_t(layer),
                 conv_states=conv_states,
@@ -399,52 +387,19 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 pad_slot_id=-1,
                 run_mode=1,
             )
-        else:
-            if forward_metadata.has_mamba_track_mask:
-                mixed_qkv_to_track = mixed_qkv[forward_metadata.track_conv_indices]
-                conv_states[forward_metadata.conv_states_mask_indices] = (
-                    mixed_qkv_to_track
-                )
-            kernel_size = layer.conv_weights.shape[-1]
-            conv_states_for_prefill = conv_states[
-                :, -(kernel_size - 1) :, :
-            ].contiguous()
-            mixed_qkv = torch.ops.npu.causal_conv1d(
-                mixed_qkv,
-                self._get_conv_weights_t(layer),
-                conv_states=conv_states,
-                bias=layer.bias,
+
+            # Unified recurrent verify (packed QKV + fused gating + L2Norm, zero extra gating launch!)
+            core_attn_out = self.kernel.target_verify(
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                q=mixed_qkv,
+                k=None,
+                v=None,
+                a=a,
+                b=b,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
                 query_start_loc=query_start_loc,
-                cache_indices=cache_indices,
-                has_initial_state=has_initial_states,
-                activation_mode=1,
-                pad_slot_id=-1,
-                run_mode=0,
-            )
-        if is_target_verify:
-            g, beta = fused_gdn_gating_kernel_without_sigmoid(
-                layer.A_log, a, b, layer.dt_bias
-            )
-            beta = beta.unsqueeze(0)
-            num_heads, head_k_dim = layer.num_q_heads, layer.head_q_dim
-            num_value_heads, head_v_dim = layer.num_v_heads, layer.head_v_dim
-
-            mixed_qkv_last_dim = mixed_qkv.shape[-1]
-
-            mixed_qkv = mixed_qkv.view(batch_size, -1, mixed_qkv_last_dim)
-            beta = beta.view(batch_size, -1, num_value_heads)
-            g = g.view(batch_size, -1, num_value_heads)
-
-            core_attn_out = self.fused_recurrent_gated_delta_rule_update(
-                mixed_qkv,
-                num_heads,
-                num_value_heads,
-                head_k_dim,
-                head_v_dim,
-                recurrent_state=ssm_states,
-                beta=beta,
-                g=g,
-                cache_indices=cache_indices,
                 intermediate_state=intermediate_state_cache,
                 inter_indices=None,
                 num_k_heads=layer.num_k_heads,
@@ -465,121 +420,17 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 )
             return core_attn_out
 
-            actual_seq_len = query.shape[0]
-            query = query.view(
-                actual_seq_len, layer.num_q_heads, layer.head_q_dim
-            ).contiguous()
-            key = key.view(
-                actual_seq_len, layer.num_k_heads, layer.head_k_dim
-            ).contiguous()
-            value = value.view(
-                actual_seq_len, layer.num_v_heads, layer.head_v_dim
-            ).contiguous()
-            g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
-
-            core_attn_out, last_recurrent_state, h = self.chunk_gdn(
-                query, key, value, g, beta, ssm_states[cache_indices], query_start_loc
-            )
-
-            if last_recurrent_state is not None:
-                last_recurrent_state = last_recurrent_state.to(
-                    ssm_states.dtype, copy=False
-                )
-                ssm_states[cache_indices] = last_recurrent_state
-            if h is not None:
-                self._track_mamba_state_extend(
-                    forward_batch, h, ssm_states, forward_metadata
-                )
-
-        return core_attn_out
-
-    def chunk_gdn(
-        self,
-        q,
-        k,
-        v,
-        g,
-        beta,
-        initial_state,
-        cu_seqlens,
-    ):
-        g = g.to(torch.float32)  # [T, Nv]
-        scale = k.shape[-1] ** -0.5
-
-        chunk_size = 64
-        chunk_indices = (
-            prepare_chunk_indices(cu_seqlens, chunk_size)
-            if cu_seqlens is not None
-            else None
-        )
-        h = (
-            k.new_empty(len(chunk_indices), v.shape[-2], v.shape[-1], k.shape[-1])
-            if chunk_indices is not None
-            else None
-        )  # [NT, NH, DV, Dk]
-
-        core_attn_out, last_recurrent_state = torch.ops.npu.chunk_gated_delta_rule(
-            q,
-            k,
-            v,
-            beta=beta,
-            initial_state=initial_state,
-            actual_seq_lengths=self.actual_seq_lengths,
-            cu_seqlens=cu_seqlens,
-            scale=scale,
-            chunk_state=h,
-            g=g,
-            use_qk_l2norm_in_kernel=True,
-        )
-        return core_attn_out, last_recurrent_state, h
-
-    def fused_recurrent_gated_delta_rule_update(
-        self,
-        mix_qkv: torch.Tensor,
-        num_heads,
-        num_value_heads,
-        head_k_dim,
-        head_v_dim,
-        recurrent_state: torch.Tensor,
-        beta: torch.Tensor,
-        g: torch.Tensor,
-        cache_indices: torch.Tensor,
-        intermediate_state: Optional[torch.Tensor] = None,
-    ):
-        beta = beta.to(torch.bfloat16)
-        g = g.to(torch.float32)
-        batch_size = mix_qkv.shape[0]
-        seq_len = mix_qkv.shape[1]
-        scale = 1 / (head_k_dim**0.5)
-
-        if intermediate_state is not None:
-            intermediate_state = intermediate_state.view(
-                -1, num_value_heads, head_k_dim, head_v_dim
-            )
-
-        if self.graph_mode:
-            num_accept_tokens = torch.full(
-                [batch_size], 1, dtype=torch.int32, device=cache_indices.device
-            )
-            actual_seq_lengths = torch.full(
-                [batch_size], seq_len, dtype=torch.int32, device=cache_indices.device
-            )
-            ssm_state_indices = self.forward_metadata.mamba_cache_indices_gdn
-        else:
-            num_accept_tokens = self.num_accept_tokens
-            actual_seq_lengths = self.actual_seq_lengths
-            ssm_state_indices = self.ssm_state_indices
-
-        attn_core_out = torch.ops.npu.recurrent_gated_delta_rule(
-            mix_qkv,
-            recurrent_state,
-            beta=beta,
-            scale=scale,
-            actual_seq_lengths=actual_seq_lengths,
-            ssm_state_indices=ssm_state_indices.view(batch_size, seq_len),
-            nk=num_heads,
-            nv=num_value_heads,
-            intermediate_state=intermediate_state,
+        # Varlen prefill: strided conv1d -> chunked prefill (fused gating + in-place pool!)
+        has_initial_states = forward_batch.extend_prefix_lens > 0
+        if forward_metadata.has_mamba_track_mask:
+            mixed_qkv_to_track = mixed_qkv[forward_metadata.track_conv_indices]
+            conv_states[forward_metadata.conv_states_mask_indices] = mixed_qkv_to_track
+        mixed_qkv = gdn_causal_conv1d(
+            mixed_qkv,
+            self._get_conv_weights_t(layer),
+            conv_states=conv_states,
+            bias=layer.bias,
+            query_start_loc=query_start_loc,
             cache_indices=cache_indices,
             has_initial_state=has_initial_states,
             activation_mode=1,

@@ -1,9 +1,7 @@
 """One Markov draft step: add the step bias and pick one token per row, the
 argmax at temperature 0 and a Gumbel-max sample otherwise."""
 
-
 import functools
-import inspect
 from typing import Callable, Optional
 
 import torch
@@ -11,6 +9,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.arch.ascend import dsv41_enabled
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.srt.utils import is_npu
 
@@ -248,28 +247,15 @@ class MarkovSampleStep:
 
     @classmethod
     def execute(cls, **kwargs) -> torch.Tensor:
-        if kwargs["base_logits"].device.type == "npu" and enabled():
+        if kwargs["base_logits"].device.type == "npu" and dsv41_enabled():
             from .ascend_markov import AscendMarkovStep
 
             return AscendMarkovStep.run(**kwargs)
         if inputs_on_cuda(**kwargs):
             if _is_npu:
-                npu_fn, supported_params = _npu_markov_sample_kernel()
-                # Older sgl_kernel_npu builds silently ignore optional kwargs
-                # (softcap, vocab_limit, fold) via **kwargs; only delegate to NPU
-                # Triton when every active modifier is supported by the kernel.
-                if all(
-                    kwargs.get(name) is None or name in supported_params
-                    for name in ("softcap", "vocab_limit", "fold")
-                ):
-                    return npu_fn(**kwargs)
-                fold = kwargs.pop("fold", None)
-                if fold is not None:
-                    weight, fold_bias = fold
-                    kwargs["bias"] = torch.addmm(
-                        fold_bias, kwargs["bias"], weight.T
-                    )
-                return cls.torch(**kwargs)
+                from sgl_kernel_npu.operators.sample import markov_sample_step_triton
+
+                return markov_sample_step_triton(**kwargs)
             return cls.triton(**kwargs)
         return cls.torch(**kwargs)
 

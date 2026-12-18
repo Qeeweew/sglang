@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.kernel import (
@@ -24,6 +25,7 @@ from sglang.srt.layers.attention.qsa.mqa import (
     qsa_mqa_prefill,
     qsa_mqa_prefill_relative,
 )
+from sglang.srt.layers.attention.qsa.tp_shard import qsa_all_to_all
 from sglang.srt.layers.cp.utils import (
     ContextParallelStrategyKind,
     cp_materialize_global_token_order,
@@ -33,9 +35,11 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.utils import is_npu
+from sglang.srt.utils.device import is_gfx95_supported
 
 _is_npu = is_npu()
 
@@ -188,47 +192,70 @@ class QSAIndexer(MultiPlatformOp):
         pool=None,
         cache_loc: torch.Tensor | None = None,
         q_heads_padded: int | None = None,
+        query_slice: slice | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, bool]:
-        qk, _ = self.index_qk_proj(hidden_states)
-        token_k = qk[:, self.index_n_heads * self.index_head_dim :].reshape(
-            -1, self.index_kv_heads, self.index_head_dim
-        )
-        if (
-            pool is not None
-            and cache_loc is not None
-            and qk.shape[0] > 0
-            and self._use_fused_prep(qk)
+        q_width = self.index_n_heads * self.index_head_dim
+        if query_slice is not None and isinstance(
+            self.index_qk_proj.quant_method, UnquantizedLinearMethod
         ):
-            from sglang.kernels.ops.attention.qsa_indexer import (
-                qsa_index_q_norm_rope_store,
+            k_width = self.index_kv_heads * self.index_head_dim
+            q_weight, k_weight = self.index_qk_proj.weight.split(
+                (q_width, k_width), dim=0
             )
+            q_raw = F.linear(hidden_states[query_slice], q_weight)
+            token_k = F.linear(hidden_states, k_weight).reshape(
+                -1, self.index_kv_heads, self.index_head_dim
+            )
+            positions = positions[..., query_slice]
+            query_slice = None  # Q is already local.
+        else:
+            qk, _ = self.index_qk_proj(hidden_states)
+            token_k = qk[:, q_width:].reshape(
+                -1, self.index_kv_heads, self.index_head_dim
+            )
+            if (
+                pool is not None
+                and cache_loc is not None
+                and qk.shape[0] > 0
+                and self._use_fused_prep(qk)
+                and (not _is_npu or pool.qsa_compressed_dtype == torch.bfloat16)
+            ):
+                if _is_npu and qk.device.type == "npu":
+                    from sglang.kernels.ops.attention.qsa_ascend.metadata import (
+                        qsa_index_q_norm_rope_store,
+                    )
+                else:
+                    from sglang.kernels.ops.attention.qsa_indexer import (
+                        qsa_index_q_norm_rope_store,
+                    )
 
-            key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
-            q = qsa_index_q_norm_rope_store(
-                qk,
-                positions.long(),
-                self.rotary_emb.cos_sin_cache,
-                self._rope_axis_map(qk.device),
-                self.q_layernorm.weight.data,
-                cache_loc[: qk.shape[0]].long(),
-                key_state_buffer.view(key_state_buffer.shape[0], -1),
-                pool.qsa_rope_position_buffer,
-                self.index_n_heads,
-                self.rotary_emb.rotary_dim,
-                self.q_layernorm.variance_epsilon,
-                self.rotary_emb.is_neox_style,
-                q_heads_padded=q_heads_padded,
-                out_dtype=pool.qsa_compressed_dtype,
-            )
-            return q, token_k, True
-        q_raw = qk[:, : self.index_n_heads * self.index_head_dim]
+                key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
+                q = qsa_index_q_norm_rope_store(
+                    qk,
+                    positions.long(),
+                    self.rotary_emb.cos_sin_cache,
+                    self._rope_axis_map(qk.device),
+                    self.q_layernorm.weight.data,
+                    cache_loc[: qk.shape[0]].long(),
+                    key_state_buffer.view(key_state_buffer.shape[0], -1),
+                    pool.qsa_rope_position_buffer,
+                    self.index_n_heads,
+                    self.rotary_emb.rotary_dim,
+                    self.q_layernorm.variance_epsilon,
+                    self.rotary_emb.is_neox_style,
+                    q_heads_padded=q_heads_padded,
+                    out_dtype=pool.qsa_compressed_dtype,
+                )
+                return q, token_k, True
+            q_raw = qk[:, :q_width]
+
         q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
             -1, self.index_n_heads, self.index_head_dim
         )
         q = self.apply_rope(positions, q)
         if pool is not None:
             q = q.to(pool.qsa_compressed_dtype)
-        return q, token_k, False
+        return q if query_slice is None else q[query_slice], token_k, False
 
     def normalize_compressed_keys(
         self, compressed_keys: torch.Tensor, block_positions: torch.Tensor
@@ -464,6 +491,8 @@ class QSAIndexer(MultiPlatformOp):
         query_positions: torch.Tensor,
         sequence_lengths_for_rows: torch.Tensor,
         max_row_keys: Optional[int] = None,
+        *,
+        defer_expansion: bool = False,
     ) -> torch.Tensor:
         """Top-k token selection for packed prefill rows.
 
@@ -497,7 +526,12 @@ class QSAIndexer(MultiPlatformOp):
                 )
 
         output = torch.empty(
-            (rows, self.token_topk + self.compress_ratio - 1),
+            (
+                rows,
+                self.block_topk
+                if defer_expansion
+                else self.token_topk + self.compress_ratio - 1,
+            ),
             dtype=torch.int32,
             device=q.device,
         )
@@ -557,16 +591,55 @@ class QSAIndexer(MultiPlatformOp):
                     topk=self.block_topk,
                     premasked=_is_npu and logits.device.type == "npu",
                 )
-            selected = expand_qsa_block_indices(
-                block_indices,
-                query_positions[chunk_slice],
-                sequence_lengths_for_rows[chunk_slice],
-                compress_ratio=self.compress_ratio,
-                token_topk=self.token_topk,
-            )
+            selected = block_indices
+            if not defer_expansion:
+                selected = expand_qsa_block_indices(
+                    block_indices,
+                    query_positions[chunk_slice],
+                    sequence_lengths_for_rows[chunk_slice],
+                    compress_ratio=self.compress_ratio,
+                    token_topk=self.token_topk,
+                )
             output[chunk_slice].copy_(selected)
             del logits, block_indices, selected
         return output
+
+    def _exchange_prefill_blocks(
+        self, local_blocks, logical_positions, request_ids, lengths, layout
+    ):
+        """Exchange compact block IDs, then expand the rows consumed by SFA."""
+        shard_rows = layout.rows_per_rank
+        peer_blocks = None
+        if layout.num_kv_groups > 1:
+            if local_blocks.shape[0] != shard_rows:
+                padded = local_blocks.new_full((shard_rows, self.block_topk), -1)
+                padded[: local_blocks.shape[0]].copy_(local_blocks)
+                local_blocks = padded
+            send_blocks = (
+                local_blocks.expand(layout.num_kv_groups - 1, -1, -1)
+                .flatten(0, 1)
+                .contiguous()
+            )
+            peer_blocks = qsa_all_to_all(send_blocks, layout.peer_splits)
+        attn_rows = layout.attention_slice
+        request_ids = request_ids[attn_rows]
+        logical_positions = logical_positions[attn_rows]
+        if not request_ids.numel():
+            return local_blocks.new_empty(
+                (0, self.token_topk + self.compress_ratio - 1)
+            )
+        if peer_blocks is not None:
+            # A2A returns peer shards in KV-group order with the local group omitted.
+            peers = peer_blocks.split(shard_rows)
+            group = layout.kv_group
+            local_blocks = torch.cat(peers[:group] + (local_blocks,) + peers[group:])
+        return expand_qsa_block_indices(
+            local_blocks[: request_ids.numel()],
+            logical_positions,
+            lengths.index_select(0, request_ids.long()),
+            compress_ratio=self.compress_ratio,
+            token_topk=self.token_topk,
+        )
 
     def select_decode_tokens(
         self,
@@ -578,6 +651,7 @@ class QSAIndexer(MultiPlatformOp):
         query_positions: torch.Tensor,
         sequence_lengths: torch.Tensor,
         defer_expansion: bool = False,
+        rows_per_request: int = 1,
     ) -> torch.Tensor:
         # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
         # their scores, and never reads past a row's length.
@@ -587,14 +661,62 @@ class QSAIndexer(MultiPlatformOp):
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
         )
-        logits = qsa_mqa_decode(
-            q,
-            compressed_cache,
-            compressed_page_table,
-            compressed_lengths,
-            max_model_len,
-            min_scored_len=self.block_topk if use_fast_topk else 0,
-        )
+        if _is_npu and q.device.type == "npu":
+            q_eff = (
+                q[:, : self.index_n_heads, :]
+                if q.shape[1] > self.index_n_heads
+                else q
+            )
+            if (
+                q_eff.dtype == torch.bfloat16
+                and compressed_cache.dtype == torch.bfloat16
+                and 1 <= q_eff.shape[1] <= 16
+                and q_eff.shape[2] >= 64
+                and q_eff.shape[2] % 64 == 0
+                and 64 <= self.block_topk <= 2048
+                and self.block_topk % 64 == 0
+            ):
+                from sglang.srt.hardware_backend.npu.qwen4.qsa_dispatch import qsa_mqa_paged_topk as _npu_qsa_mqa_paged_topk
+
+                block_indices = _npu_qsa_mqa_paged_topk(
+                    q_eff,
+                    compressed_cache,
+                    compressed_page_table,
+                    compressed_lengths,
+                    max_model_len,
+                    topk=self.block_topk,
+                    rows_per_request=rows_per_request,
+                )
+                if defer_expansion:
+                    return block_indices
+                return expand_qsa_block_indices(
+                    block_indices,
+                    query_positions,
+                    sequence_lengths,
+                    compress_ratio=self.compress_ratio,
+                    token_topk=self.token_topk,
+                )
+            from sglang.srt.hardware_backend.npu.qwen4.qsa_dispatch import qsa_mqa_paged as _npu_qsa_mqa_paged
+
+            logits = _npu_qsa_mqa_paged(
+                q_eff,
+                compressed_cache,
+                compressed_page_table,
+                compressed_lengths,
+                max_model_len,
+                rows_per_request=rows_per_request,
+            )
+        else:
+            logits = qsa_mqa_decode(
+                q,
+                compressed_cache,
+                compressed_page_table,
+                compressed_lengths,
+                max_model_len,
+                min_scored_len=self.block_topk if use_fast_topk else 0,
+                rows_per_request=rows_per_request,
+                num_query_heads=self.index_n_heads,
+            )
         if use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
             # skip the generic zero-fill + subtract.
@@ -791,17 +913,27 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 indexer_metadata.compress_member_rows is not None,
             )
+        # The tilelang decode MQA kernel needs query heads in multiples of 8;
+        # native NPU MQA consumes index_n_heads directly with zero padding.
+        if _is_npu:
+            q_heads_padded = None
+        else:
+            q_heads_padded = ((self.index_n_heads + 7) // 8) * 8
+            if is_gfx95_supported():
+                # Pad to the kernel's 16-wide MFMA here so the decode wrapper need not copy Q.
+                q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
+        layout = indexer_metadata.prefill_tp_layout
         q, token_k, state_stored = self.project_qk(
             hidden_states,
             positions,
             pool=indexer_metadata.token_to_kv_pool,
-            cache_loc=state_slots,
+            cache_loc=state_slots if layout is None else None,
             q_heads_padded=(
-                # The tilelang decode MQA kernel needs query heads in multiples of 8.
-                ((self.index_n_heads + 7) // 8) * 8
+                q_heads_padded
                 if (forward_mode.is_decode() or is_target_verify or is_draft_extend)
                 else None
             ),
+            query_slice=layout.indexer_slice if layout is not None else None,
         )
         self.update_key_state_and_compress(
             token_k,
@@ -823,27 +955,105 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len,
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
-                defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
+                defer_expansion=(q.is_cuda or _is_npu)
+                and indexer_metadata.defer_block_expansion,
+                rows_per_request=(
+                    int(forward_batch.spec_info.draft_token_num)
+                    if is_target_verify
+                    and (
+                        indexer_metadata.is_cuda_graph
+                        or (
+                            _is_npu
+                            and getattr(forward_batch, "extend_seq_lens", None) is None
+                            and int(
+                                getattr(
+                                    forward_batch.spec_info, "draft_token_num", 1
+                                )
+                                or 1
+                            )
+                            > 1
+                            and q.shape[0]
+                            % int(
+                                getattr(
+                                    forward_batch.spec_info, "draft_token_num", 1
+                                )
+                                or 1
+                            )
+                            == 0
+                        )
+                    )
+                    else 1
+                ),
             )
 
+        request_ids = indexer_metadata.get_token_to_batch_idx()
+        query_positions = logical_positions
+        query_sequence_ids = request_ids
+        if layout is not None:
+            query_positions = logical_positions[layout.indexer_slice]
+            query_sequence_ids = request_ids[layout.indexer_slice]
         compressed_keys, row_starts, row_ends, sequence_lengths = (
-            indexer_metadata.get_prefill_mqa_inputs(self.layer_id, logical_positions)
+            indexer_metadata.get_prefill_mqa_inputs(
+                self.layer_id, query_positions, query_sequence_ids=query_sequence_ids
+            )
         )
-        query_sequence_ids = indexer_metadata.get_token_to_batch_idx()
+        # Eager TP1 only. The backend already selected the per-batch table
+        # rows, so applying req_pool_indices a second time would be incorrect.
+        if (
+            _is_npu
+            and layout is None
+            and indexer_metadata.defer_block_expansion
+            and getattr(indexer_metadata, "prefill_physical_page_size", 0)
+            and not indexer_metadata.is_cuda_graph
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            from sglang.srt.hardware_backend.npu.qwen4.workspaces import (
+                qsa_mqa_packed_topk_physical_blocks,
+            )
+            from sglang.srt.model_executor.runner_utils.prefill_graph import (
+                is_in_prefill_graph_scope,
+            )
+
+            if not is_in_prefill_graph_scope():
+                blocks = qsa_mqa_packed_topk_physical_blocks(
+                    q,
+                    compressed_keys,
+                    row_starts,
+                    row_ends,
+                    query_positions,
+                    query_sequence_ids,
+                    sequence_lengths,
+                    indexer_metadata.token_slot_table,
+                    page_size=indexer_metadata.prefill_physical_page_size,
+                )
+                if blocks is not None:
+                    return QSAPhysicalBlocks(blocks)
+
         row_sequence_lengths = sequence_lengths.index_select(
             0, query_sequence_ids.long()
         )
-        return self.select_prefill_tokens(
+        selected = self.select_prefill_tokens(
             q,
             compressed_keys,
             row_starts,
             row_ends,
-            logical_positions,
+            query_positions,
             row_sequence_lengths,
-            max_row_keys=indexer_metadata.prefill_max_row_keys(
-                getattr(forward_batch, "seq_lens_cpu", None)
+            max_row_keys=(
+                indexer_metadata.prefill_max_row_keys(
+                    getattr(forward_batch, "seq_lens_cpu", None)
+                )
+                if layout is None
+                else None
             ),
+            defer_expansion=(layout is not None)
+            or (_is_npu and indexer_metadata.defer_block_expansion),
         )
+        if layout is not None:
+            selected = self._exchange_prefill_blocks(
+                selected, logical_positions, request_ids, sequence_lengths, layout
+            )
+        return selected
 
     def forward_cuda(
         self,

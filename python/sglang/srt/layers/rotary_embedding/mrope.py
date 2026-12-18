@@ -40,6 +40,7 @@ if _is_cuda:
 
 if _is_npu:
     import torch_npu
+    from sglang.kernels.ops.attention import npu_rope as npu_rope_ops
 
 if _is_xpu:
     try:

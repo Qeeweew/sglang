@@ -109,6 +109,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     make_ple_file_rss_trimmer,
 )
 from sglang.srt.runtime_context import (
+    get_model,
     get_forward,
     get_parallel,
     linear_attn_parallel_group,

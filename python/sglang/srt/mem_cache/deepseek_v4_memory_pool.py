@@ -147,7 +147,14 @@ def uses_draft_swa_ring() -> bool:
     """Whether the DSpark draft keeps its SWA KV in a per-request ring, so no SWA
     state is tree-owned under encoder replay. The HIP backend still addresses the
     draft SWA through the target's paged full-to-SWA mapping."""
-    return get_exec().features.enable_encoder_swa_bounded_replay and not _is_hip
+    from sglang.kernels.arch.ascend import dsv41_enabled
+
+    # The 910B draft shares the target's paged FULL-to-SWA mapping.
+    return (
+        get_exec().features.enable_encoder_swa_bounded_replay
+        and not _is_hip
+        and not dsv41_enabled()
+    )
 
 
 def get_draft_swa_ring_size(

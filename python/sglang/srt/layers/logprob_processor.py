@@ -112,8 +112,6 @@ def get_top_logprobs_raw(
     top_logprobs_idx = []
 
     if stage == LogprobStage.DECODE:
-        if no_copy_to_cpu and top_logprobs_nums and all(k == max_k for k in top_logprobs_nums):
-            return values.contiguous(), indices.contiguous()
         for i, k in enumerate(top_logprobs_nums):
             top_logprobs_val.append(values[i][:k])
             top_logprobs_idx.append(indices[i][:k])
@@ -427,9 +425,7 @@ def compute_spec_logprobs(
         gathered_logprobs = torch.nn.functional.log_softmax(
             gathered_logits / temperatures, dim=-1
         )
-    min_val = torch.finfo(gathered_logprobs.dtype).min
-    if want_token_ids_logprobs:
-        gathered_logprobs.clamp_(min=min_val)
+    gathered_logprobs.clamp_(min=torch.finfo(gathered_logprobs.dtype).min)
 
     logits_output.next_token_logprobs = gathered_logprobs.gather(
         1, accepted_token_ids.long().view(-1, 1)
@@ -439,15 +435,12 @@ def compute_spec_logprobs(
         top_logprobs_nums_expanded = [
             num for num in batch.top_logprobs_nums for _ in range(max_accept)
         ]
-        vals, idxs = get_top_logprobs(
+        (
+            logits_output.next_token_top_logprobs_val,
+            logits_output.next_token_top_logprobs_idx,
+        ) = get_top_logprobs(
             gathered_logprobs, top_logprobs_nums_expanded, no_copy_to_cpu=True
         )
-        if torch.is_tensor(vals):
-            vals = vals.clamp(min=min_val)
-        else:
-            vals = [v.clamp(min=min_val) if torch.is_tensor(v) else v for v in vals]
-        logits_output.next_token_top_logprobs_val = vals
-        logits_output.next_token_top_logprobs_idx = idxs
 
     if batch.token_ids_logprobs and any(
         x is not None for x in batch.token_ids_logprobs

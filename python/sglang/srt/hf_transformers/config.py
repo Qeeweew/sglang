@@ -302,9 +302,7 @@ class HfModelConfigParser(ModelConfigParserBase):
             from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
             from sglang.srt.configs.mamba2 import Mamba2Config
 
-            if config_dict.get("model_type") in QWEN4_MODEL_TYPES:
-                config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
-            elif not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
+            if not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
                 config = _CONFIG_REGISTRY[model_type].from_pretrained(
                     model, revision=revision
                 )

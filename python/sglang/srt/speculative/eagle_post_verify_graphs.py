@@ -24,6 +24,12 @@ from sglang.srt.speculative.eagle_worker_common import (
     make_post_verify_io,
 )
 
+from torch.utils._pytree import tree_flatten
+from sglang.srt.speculative.eagle_utils import npu_compact_verify_top_k_cap
+from sglang.srt.utils import is_npu
+
+_is_npu = is_npu()
+
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
@@ -181,9 +187,9 @@ class EaglePostVerifyGraphs:
         info = batch.sampling_info
         npu_compact_k = (
             npu_compact_verify_top_k_cap(
-                info.facts.max_top_k, logits_output.next_token_logits.shape[-1]
+                info.max_top_k, logits_output.next_token_logits.shape[-1]
             )
-            if (_is_npu and not info.facts.all_greedy and info.facts.need_top_k)
+            if (_is_npu and not info.is_all_greedy and info.need_top_k_sampling)
             else None
         )
         return SimpleNamespace(
@@ -562,3 +568,21 @@ def _post_verify_inputs(
         if state_slots.ring is not None:
             inputs["ring_rows"] = state_slots.ring
     return inputs
+
+
+def _copy_outputs(dsts: tuple, srcs: tuple) -> None:
+    """Copy a round's outputs into a slot's static ones of the same structure, shapes
+    and dtypes, as the graph runners fill their static buffers: one grouped copy, a
+    single launch while every output has at most 8192 elements."""
+    from sglang.srt.model_executor.runner_utils.buffers import _grouped_foreach_copy_
+
+    dst_leaves, dst_spec = tree_flatten(dsts)
+    src_leaves, src_spec = tree_flatten(srcs)
+    assert dst_spec == src_spec, "post-verify outputs changed structure"
+    pairs = [(d, s) for d, s in zip(dst_leaves, src_leaves) if s is not None]
+    for d, s in pairs:
+        assert d.shape == s.shape and d.dtype == s.dtype, (
+            f"post-verify output changed: {tuple(s.shape)} {s.dtype}, "
+            f"static buffer {tuple(d.shape)} {d.dtype}"
+        )
+    _grouped_foreach_copy_([d for d, _ in pairs], [s for _, s in pairs])

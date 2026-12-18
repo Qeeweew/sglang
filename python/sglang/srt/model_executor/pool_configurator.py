@@ -1215,6 +1215,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     # A subclass that adds the draft's KV to the per-token bytes itself sets this,
     # replacing the (T+D)/T inflation.
     _draft_kv_priced_exactly = False
+    _dsv41_sparse_row_bytes = None
 
     @_dsv41_cache.adapt_pool_plan
     def __init__(self, kvc: KVCacheConfigurator):

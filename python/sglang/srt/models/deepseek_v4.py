@@ -4272,6 +4272,11 @@ class DeepseekV4Model(nn.Module):
                 tail_in_graph=tail_in_graph,
             )
         saved_full = None
+        tail_subset = (
+            attn_backend.tail_forward_metadata.group_selection
+            if group_sharded and tail is not None
+            else None
+        )
         # The HIP defer_post gate excludes residual readers. CUDA materializes
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.

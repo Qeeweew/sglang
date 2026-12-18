@@ -582,8 +582,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
         if cache_2d.shape[0] == 0:
             return
-        from sgl_kernel_npu.operators.mem_cache import kv_compress_epilog
-
         kv_compress_epilog(
             buf,
             cache_2d,

@@ -2,10 +2,11 @@ import logging
 from typing import Optional, Union
 
 import torch
-import triton
-from sgl_kernel_npu.mamba.mamba_state_update_triton import (
-    conv_state_rollback,
-    move_intermediate_cache,
+from sglang.kernels.ops.mamba.ascend_state import (
+    gdn_conv_state_rollback as conv_state_rollback,
+    gdn_copy_slots as copy_state_slots,
+    gdn_move_intermediate_cache as move_intermediate_cache,
+    gdn_track_mamba_state as track_mamba_state_npu,
 )
 
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend

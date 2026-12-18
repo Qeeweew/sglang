@@ -48,6 +48,8 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 
+from sglang.srt.utils.device import is_pin_memory_available
+
 if TYPE_CHECKING:
     from sglang.srt.constrained.base_grammar_backend import GrammarMask
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -1084,7 +1086,7 @@ def eagle_sample(
         W = verify_input.draft_token_num
         npu_compact_k = (
             npu_compact_verify_top_k_cap(
-                sampling_info.facts.max_top_k, next_token_logits.shape[-1]
+                sampling_info.max_top_k, next_token_logits.shape[-1]
             )
             if (
                 _is_npu
@@ -1092,7 +1094,7 @@ def eagle_sample(
                 and not use_rejection_sampling
                 and verify_input.tree_topk == 1
                 and W == verify_input.max_tree_depth
-                and sampling_info.facts.need_top_k
+                and sampling_info.need_top_k_sampling
             )
             else None
         )
@@ -1112,7 +1114,7 @@ def eagle_sample(
             del scaled_logits, full_probs
             tk_probs = tk_probs.reshape(bs, W, npu_compact_k)
             tk_ids = tk_ids.reshape(bs, W, npu_compact_k)
-            if sampling_info.facts.need_top_p:
+            if sampling_info.need_top_p_sampling:
                 top_ps = sampling_info.top_ps.to(torch.float32).reshape(bs, 1, 1)
                 cum = torch.cumsum(tk_probs, dim=-1)
                 remove_p = (cum - tk_probs) > top_ps
@@ -1127,7 +1129,7 @@ def eagle_sample(
                 npu_compact_k, device=device, dtype=torch.int64
             ).reshape(1, 1, npu_compact_k)
             tk_probs = tk_probs.masked_fill(ranks >= top_ks, 0.0)
-            if sampling_info.facts.need_min_p:
+            if sampling_info.need_min_p_sampling:
                 min_ps = sampling_info.min_ps.to(torch.float32).reshape(bs, 1, 1)
                 tk_probs = tk_probs.masked_fill(
                     tk_probs < tk_probs[..., :1] * min_ps, 0.0
@@ -1491,8 +1493,9 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     for r in batch.reqs:
         r.decode_batch_idx += 1
 
-    cur_kv_lens_cpu = torch.tensor(cur_kv_lens, dtype=torch.int32, device="cpu")
-    nxt_kv_lens_cpu = torch.tensor(nxt_kv_lens, dtype=torch.int32, device="cpu")
+    cur_kv_lens_cpu, nxt_kv_lens_cpu, cur_kv_lens_device, nxt_kv_lens_device = (
+        _stage_spec_kv_lens_h2d(cur_kv_lens, nxt_kv_lens, batch.device)
+    )
 
     # Mirrorless opt-out: publish the host-side max of the page-aligned
     # kv_allocated_len (>= committed + alloc reserve, so it upper-bounds

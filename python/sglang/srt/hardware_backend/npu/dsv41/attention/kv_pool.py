@@ -58,7 +58,7 @@ class FP4KVPool(module.NPUDeepSeekV4SingleKVPool):
         return SPARSE_FP4_BYTES
 
     def create_buffer(self, *, num_pages):
-        dim, dtype = self.layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
+        dim, dtype = SparseLayout.FP4.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
         self.kv_cache_total_dim = dim
         self.bytes_per_page_padded = self.kernel_page_size * dim
         pages = (self.size + self.page_size + self.kernel_page_size - 1) // self.kernel_page_size
@@ -208,8 +208,6 @@ class DSV41NPUTokenToKVPool(module.DSV4NPUTokenToKVPool):
     ):
         layout = kwargs.get("kv_layout")
         pool_cls = FP4KVPool if layout is SparseLayout.FP4 else BF16KVPool
-        if pool_cls is BF16KVPool and not isinstance(layout, module.NPUDSV4KVLayout):
-            layout = module.NPUDSV4KVLayout.V41_BF16
         return pool_cls(
             size,
             page_size,
@@ -220,7 +218,6 @@ class DSV41NPUTokenToKVPool(module.DSV4NPUTokenToKVPool):
             device,
             enable_memory_saver,
             global_page_size=global_page_size,
-            layout=layout,
             kernel_page_size=page_size,
         )
 

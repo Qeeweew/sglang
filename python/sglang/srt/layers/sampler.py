@@ -847,7 +847,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     if (
         probs.device.type == "npu"
         and not need_top_k
-        and sampling_seeds is None
+        and sampling_seed is None
         and not return_filtered_probs
     ):
         from sglang.kernels.ops.sampling.ascend import (
