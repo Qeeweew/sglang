@@ -328,7 +328,7 @@ def test_mtp_moe_w8a16_accuracy_hbm_latency_and_graph(
         bf16_graph_us[m] = _bench_fn_us(g.replay)
         del g
 
-    del bf16_method, bf16_layer
+    bf16_method = bf16_layer = None
     gc.collect()
     torch.npu.empty_cache()
 
@@ -468,7 +468,7 @@ def test_mtp_moe_w8a16_accuracy_hbm_latency_and_graph(
             f"({bf16_graph_us[m] / w8_graph_us:.2f}x)"
         )
 
-    del w8_method, w8_layer
+    w8_method = w8_layer = None
     gc.collect()
     torch.npu.empty_cache()
 

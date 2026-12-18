@@ -7321,6 +7321,9 @@ class TestQwen4Serving(CustomTestCase):
     def test_anthropic_thinking_history_renders_one_think_block(self):
         """Prior-turn thinking goes to the encoder as reasoning_content; wrapped
         into the content it would follow the turn's own, empty, think block."""
+        from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+        from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+
         tokenizer = Qwen4TokenizerFake()
         chat = self._chat(tokenizer)
         self.assertTrue(chat.supports_inline_system)
@@ -7420,6 +7423,9 @@ class TestQwen4Serving(CustomTestCase):
                     self.assertIs(request.skip_special_tokens, False)
 
     def test_anthropic_disabled_thinking_with_an_effort_turns_thinking_off(self):
+        from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+        from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+
         chat = self._chat(Qwen4TokenizerFake(), defaults={"reasoning_effort": "high"})
         render = Mock(wraps=self.tm.tokenizer.apply_chat_template)
         self.tm.tokenizer.apply_chat_template = render
