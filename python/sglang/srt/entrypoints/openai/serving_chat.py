@@ -544,6 +544,21 @@ class OpenAIServingChat(OpenAIServingBase):
             == "minimax_m3_vl"
         )
 
+        self.is_qwen4_tokenizer = any(
+            cls.__name__.startswith("Qwen4Tokenizer")
+            for cls in type(getattr(self.tokenizer_manager, "tokenizer", None)).__mro__
+        )
+        # The checkpoint's tokenizer-compat/ Jinja template takes the same thinking
+        # kwargs as Qwen4Tokenizer but loads as a generic fast tokenizer.
+        self.uses_qwen4_thinking_kwargs = (
+            self.is_qwen4_tokenizer
+            or self.reasoning_parser == "qwen4"
+            or (
+                hasattr(self.tokenizer_manager.model_config, "hf_config")
+                and is_qwen4_checkpoint(self.tokenizer_manager.model_config.hf_config)
+            )
+        )
+
         # Which Python-based chat encoder (if any) bypasses apply_chat_template.
         # Values: "dsv32", "dsv4", or custom values set by subclass. None for default.
         self.chat_encoding_spec = self._resolve_chat_encoding_spec()
