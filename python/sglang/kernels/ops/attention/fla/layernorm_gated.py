@@ -385,7 +385,9 @@ def _layer_norm_fwd(
 
 
 if _is_npu:
-    from sgl_kernel_npu.fla.layernorm_gated import layer_norm_fwd_npu as _layer_norm_fwd
+    from sglang.kernels.ops.layernorm import npu_norm as _npu_norm_ops
+
+    _layer_norm_fwd = _npu_norm_ops.layer_norm_fwd
 
 
 def rms_norm_gated(

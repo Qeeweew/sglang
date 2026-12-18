@@ -25,6 +25,7 @@ from sglang.srt.configs.deepseek_v41 import (
     DeepseekV41Config,
     normalize_deepseek_v41_config,
 )
+from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig
 from sglang.srt.configs.model_config_parser_registry import (
     ModelConfigParserBase,
     get_model_config_parser,
@@ -276,7 +277,7 @@ class HfModelConfigParser(ModelConfigParserBase):
             _set_architectures(config, "DeepseekOCRForCausalLM")
             config = DeepseekVLV2Config.from_pretrained(model, revision=revision)
             _apply_deepseek_ocr_overrides(config, model)
-        elif isinstance(config, DeepseekV41Config):
+        elif isinstance(config, (DeepseekV41Config, Qwen4ExpConfig)):
             config._name_or_path = model
         elif config.model_type in ("lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni"):
             from sglang.srt.configs.lfm3 import Lfm3Config

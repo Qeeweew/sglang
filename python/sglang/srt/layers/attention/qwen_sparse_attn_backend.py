@@ -1096,17 +1096,18 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise RuntimeError(
                 "QSA backend requires a ModelRunner to initialize CUDA graph state"
             )
+        row_width = self.req_to_token_pool.max_context_len
         self._verify_mask = maybe_create_verify_mask(
             is_draft_runner=self.runner is not None and self.runner.is_draft_worker,
             skip_prefill=False,
             max_bs=max_bs,
-            max_kv_len=self.req_to_token_pool.row_width,
+            max_context_len=row_width,
             num_draft_tokens=get_spec().speculative_num_draft_tokens,
             device=self.device,
             is_read=False,
         )
         self._cuda_graph_max_tokens = max_num_tokens
-        max_blocks = math.ceil(self.req_to_token_pool.row_width / self.compress_ratio)
+        max_blocks = math.ceil(row_width / self.compress_ratio)
         max_pages = max(
             1,
             math.ceil(max_blocks / self.token_to_kv_pool.qsa_compressed_page_size),

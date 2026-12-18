@@ -290,13 +290,32 @@ if _is_cpu:
     )
 
 if _is_npu:
-    from sgl_kernel_npu.activation.fused_sigmoid_mul import (
-        fused_sigmoid_mul as npu_fused_sigmoid_mul,
-    )
+    from sglang.kernels.ops.activation import npu_activation as _npu_act
 
-    # NPU uses the Ascend-tuned implementation; other backends keep the
-    # original Triton kernel.
-    from sgl_kernel_npu.fla.utils import fused_qkvzba_split_reshape_cat_contiguous
+    npu_fused_sigmoid_mul = _npu_act.fused_sigmoid_mul
+
+    def fused_qkvzba_split_reshape_cat_contiguous(
+        mixed_qkvz: torch.Tensor,
+        mixed_ba: torch.Tensor,
+        num_k_heads: int,
+        num_v_heads: int,
+        head_k_dim: int,
+        head_v_dim: int,
+    ):
+        """Zero-copy split of head-first projected [q, k, v, z] and [b, a] on NPU."""
+        k_tp = num_k_heads * head_k_dim
+        v_tp = num_v_heads * head_v_dim
+        qkv_width = 2 * k_tp + v_tp
+        mixed_qkv = mixed_qkvz[:, :qkv_width]
+        z_slice = mixed_qkvz[:, qkv_width:]
+        z = (
+            z_slice.view(mixed_qkvz.shape[0], num_v_heads, head_v_dim)
+            if z_slice.stride(1) == 1
+            else z_slice.reshape(mixed_qkvz.shape[0], num_v_heads, head_v_dim)
+        )
+        b = mixed_ba[:, :num_v_heads]
+        a = mixed_ba[:, num_v_heads:]
+        return mixed_qkv, z, b, a
 
 
 def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
@@ -339,12 +358,8 @@ def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
 
 
 if _is_npu:
-    from sgl_kernel_npu.norm.split_qkv_rmsnorm_mrope import (
-        triton_split_qkv_rmsnorm_mrope,
-    )
-    from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import (
-        split_qkvgate_gemma_rmsnorm_rope,
-    )
+    split_qkv_rmsnorm_mrope = None
+    split_qkvgate_gemma_rmsnorm_rope = None
 
 
 class Qwen3_5GatedDeltaNet(nn.Module):
@@ -1576,7 +1591,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         if positions.ndim == 1:
             positions = positions.expand(3, -1)
         cos_sin = rotary_emb.cos_sin_cache[positions].to(qkv)
-        q, k, v, gate = triton_split_qkv_rmsnorm_mrope(
+        q, k, v, gate = split_qkv_rmsnorm_mrope(
             qkv=qkv,
             q_weight=self.q_norm.gemma_weight,
             k_weight=self.k_norm.gemma_weight,
@@ -1627,9 +1642,17 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 positions=positions,
                 hidden_states=hidden_states,
             )
-        if _is_npu and forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed():
+        if (
+            _is_npu
+            and split_qkv_rmsnorm_mrope is not None
+            and forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+        ):
             return self.forward_prepare_npu_prefill(positions, hidden_states)
-        if not _is_npu or not self.attn_output_gate:
+        if (
+            not _is_npu
+            or not self.attn_output_gate
+            or split_qkvgate_gemma_rmsnorm_rope is None
+        ):
             return self.forward_prepare_native(
                 positions=positions,
                 hidden_states=hidden_states,
@@ -1899,6 +1922,17 @@ class Qwen3_5ForCausalLM(nn.Module):
         return self.embed_tokens
 
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        if _is_npu:
+            packed = 0
+            for module in self.modules():
+                if isinstance(module, Qwen3_5GatedDeltaNet):
+                    module.finalize_fused_in_proj()
+                    packed += int(module._fused_in_proj_weight is not None)
+            if packed:
+                logger.info(
+                    "Packed BF16 GDN input projection enabled for %d layers on NPU",
+                    packed,
+                )
         if _use_aiter and self.config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
             packed = 0
             mxfp4 = 0

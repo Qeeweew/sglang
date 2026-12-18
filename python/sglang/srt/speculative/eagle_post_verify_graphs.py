@@ -24,7 +24,7 @@ from sglang.srt.speculative.eagle_worker_common import (
     make_post_verify_io,
 )
 
-from torch.utils._pytree import tree_flatten
+from torch.utils._pytree import tree_flatten, tree_map_only
 from sglang.srt.speculative.eagle_utils import npu_compact_verify_top_k_cap
 from sglang.srt.utils import is_npu
 
@@ -382,6 +382,7 @@ class _PostVerifyGraphs:
                 )
             slot = state.slots[turn] = make_slot(staged)
             slot.staged, slot.graph, slot.commit_graph = staged, None, None
+            slot.outputs = None
             slot.load_plan = (
                 SmallFieldCopyPlan(allow_pinned_src=True)
                 if (_ONE_LAUNCH_LOAD and not _is_npu)
@@ -395,6 +396,16 @@ class _PostVerifyGraphs:
                 state.warmups += 1
                 outputs = self._body(slot)
                 self._commit(slot, outputs)
+                if _is_npu:
+                    if slot.outputs is None:
+                        slot.outputs = tree_map_only(
+                            torch.Tensor,
+                            lambda t: torch.empty(
+                                t.shape, dtype=t.dtype, device=t.device
+                            ),
+                            outputs,
+                        )
+                    _copy_outputs(slot.outputs, outputs)
                 return outputs[:6]
             self._capture(slot)
         slot.graph.replay()

@@ -48,11 +48,17 @@ if is_cuda() or is_hip():
         causal_conv1d_update,
     )
 elif is_npu():
-    from sgl_kernel_npu.mamba.causal_conv1d import (
-        causal_conv1d_fn_npu as causal_conv1d_fn,
+    from sglang.kernels.ops.mamba.ascend_conv import (
+        gdn_causal_conv1d as causal_conv1d_fn,
     )
-    from sgl_kernel_npu.mamba.causal_conv1d import (
-        causal_conv1d_update_npu as causal_conv1d_update,
+    from sglang.kernels.ops.mamba.ascend_conv import (
+        gdn_causal_conv1d as causal_conv1d_fn_triton,
+    )
+    from sglang.kernels.ops.mamba.ascend_conv import (
+        gdn_causal_conv1d as causal_conv1d_update,
+    )
+    from sglang.kernels.ops.mamba.ascend_conv import (
+        gdn_causal_conv1d as causal_conv1d_update_triton,
     )
 elif is_xpu():
     # XPU has no native causal_conv1d kernel yet; use the portable Triton
