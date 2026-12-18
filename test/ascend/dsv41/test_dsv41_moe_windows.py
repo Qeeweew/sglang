@@ -104,7 +104,10 @@ def test_layout_change_refreshes_mask_for_reused_ids():
     batch = SimpleNamespace()
     with (
         patch.dict(os.environ, {"SGLANG_DSV41_910B": "1"}),
-        get_parallel().override(attn_dp_size=4),
+        get_parallel().override(
+            tp_size=8, attn_dp_size=4, attn_tp_size=2, attn_cp_size=1,
+            moe_ep_size=8, moe_dp_size=1, moe_tp_size=1,
+        ),
     ):
         forward = moe.adapt_forward(lambda *args, **kwargs: pytest.fail("fallback"))
         for live_ids, expected in (([image_id, 5], [1, 0]), ([5, image_id], [0, 1])):

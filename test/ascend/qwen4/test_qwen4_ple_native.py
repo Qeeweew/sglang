@@ -746,4 +746,3 @@ def test_qwen4_ple_fused_ops_npu_graph_and_zero_triton(monkeypatch):
         exp_gv = (torch.sigmoid(gf.abs().clamp_min(1e-6).sqrt() * gf.sign()) * v_g.cpu().double().unsqueeze(-2)).to(torch.bfloat16)
         torch.testing.assert_close(out_gr.cpu(), exp_gr, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(out_gv.cpu(), exp_gv, atol=2e-2, rtol=2e-2)
-

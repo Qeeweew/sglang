@@ -796,4 +796,3 @@ def test_stage_spec_kv_lens_h2d_ring_wrap():
         assert n_cpu.tolist() == targ_l
         assert c_dev.cpu().tolist() == alloc_l
         assert n_dev.cpu().tolist() == targ_l
-
