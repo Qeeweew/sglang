@@ -240,7 +240,7 @@ class ReplayInputs(unittest.TestCase):
 def test_running_radix_checkpoint_keeps_request_owned_draft_window():
     """An existing FULL prefix may lack draft SWA for a shorter request's tail."""
     from sglang.srt.hardware_backend.npu.dsv41.prefill.cache import adapt_checkpoint
-    from sglang.srt.managers.req import ReqKvInfo
+    from sglang.srt.managers.schedule_batch import ReqKvInfo
     from sglang.srt.mem_cache.common import checkpoint_kv_cache
 
     page = 128

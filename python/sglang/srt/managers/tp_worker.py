@@ -624,6 +624,7 @@ class TpModelWorker(BaseTpWorker):
         if self.model_runner._elastic_cuda_graph_enabled():
             self.model_runner.maybe_join_ep_ranks()
 
+    @_dsv41_prefill.adapt_worker_forward
     def forward_batch_generation(
         self,
         batch: Optional[ScheduleBatch],

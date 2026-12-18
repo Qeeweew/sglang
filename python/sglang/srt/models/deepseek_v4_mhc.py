@@ -362,6 +362,7 @@ def mix_stats(
     return coefficients
 
 
+@_dsv41_mhc.adapt_stats
 def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     from sglang.kernels.ops.layernorm.mhc import (
         hc_mix_stats,
@@ -525,6 +526,7 @@ def combine(
     return _combine(hc, state, quantized)
 
 
+@_dsv41_mhc.adapt_combine
 def _combine(
     hc: HcSubLayer,
     state: HcState,
@@ -583,6 +585,7 @@ def _combine(
 # ---------------------------------------------------------------------------
 
 
+@_dsv41_mhc.adapt_post
 def post(
     cfg: HcConfig,
     x: torch.Tensor,
