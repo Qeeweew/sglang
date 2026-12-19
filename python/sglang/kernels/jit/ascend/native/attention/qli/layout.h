@@ -100,6 +100,33 @@ QLI_HOST_DEVICE constexpr uint32_t plan_query_rows(uint64_t rows, uint32_t worke
     return 1;
 }
 
+// The final merge reuses the whole UB after all scores are consumed.
+// Reserve one list per worker, two four-way outputs and the extracted IDs.
+QLI_HOST_DEVICE constexpr uint64_t finish_bytes(uint32_t workers, uint32_t topk) {
+    return (workers + 2 * kSortMergeInputs) * align32(topk) * kRankFields * sizeof(float) +
+           align32(topk) * sizeof(int32_t);
+}
+
+// Long-table DSV4.1 decode can leave score workers idle even when one
+// whole query per worker is too coarse for fixed K splits. Keep already
+// saturated waves, packed queries and candidate modes on the regular path.
+// The public workspace query lacks depth and physical page geometry, so
+// zero depth requests an upper bound for all compatible bindings.
+QLI_HOST_DEVICE constexpr bool balance_tiles(const Config &c, uint64_t key_capacity) {
+    // Require eight tiles of capacity to amortize the extra workers and final merge.
+    constexpr uint32_t kMinTableTiles = 8;
+    const bool partial_wave = c.rows > c.cores / 2 && c.rows < c.cores;
+    const bool decode = c.candidate_mode == kNoCandidates && c.rows == c.batch &&
+                        c.heads == 32 && c.topk == kDefaultTopk;
+    const bool compatible = !c.depth || (c.depth == 128 && uint64_t(c.page_rows) * c.ratio == 128);
+    return decode && partial_wave && compatible && key_capacity >= kMinTableTiles * kKeyTileCapacity &&
+           finish_bytes(c.cores, c.topk) <= arch2201::kUbBytes;
+}
+
+QLI_HOST_DEVICE constexpr bool balanced(const Config &c) {
+    return balance_tiles(c, uint64_t(c.page_rows) * c.page_columns);
+}
+
 QLI_HOST_DEVICE constexpr uint32_t plan_key_splits(uint64_t rows, uint32_t workers, uint32_t heads,
                                                    uint64_t key_capacity, uint64_t batch = 0,
                                                    uint32_t topk = kDefaultTopk,
@@ -168,10 +195,13 @@ QLI_HOST_DEVICE constexpr uint64_t rank_list_words(const Config &c) {
     return kRankFields *
            (align32(c.topk) + (c.candidate_mode == kSourceCandidates ? kKeyTileCapacity : 0));
 }
-QLI_HOST_DEVICE constexpr uint64_t workspace_bytes(const Config &c) {
-    return score_bytes(c) + weight_bytes(c) +
-           (c.key_splits > 1 ? uint64_t(c.rows) * c.key_splits * rank_list_words(c) * sizeof(float)
-                             : 0);
+QLI_HOST_DEVICE constexpr uint64_t workspace_bytes(const Config &c, uint64_t key_capacity) {
+    // A worker intersecting row r owns list r + worker. Successive rows
+    // may share a worker, but the corresponding lists remain disjoint.
+    const uint64_t lists = balance_tiles(c, key_capacity)
+                               ? uint64_t(c.rows) + c.cores - 1
+                               : (c.key_splits > 1 ? uint64_t(c.rows) * c.key_splits : 0);
+    return score_bytes(c) + weight_bytes(c) + lists * rank_list_words(c) * sizeof(float);
 }
 } // namespace qli
 #undef QLI_HOST_DEVICE

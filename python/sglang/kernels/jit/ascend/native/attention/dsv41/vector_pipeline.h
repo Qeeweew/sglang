@@ -305,20 +305,30 @@ class VectorPipeline {
     gather_rows_impl(int32_t token, int32_t task, int32_t owned_first, int32_t local_out_first,
                      bool do_o_rope = false, int32_t o_rope_task = 0, bool do_q_rope = false) {
         const auto m = cursor_.locate<false>(sources_, token);
-        const bool vector_coordinates =
-            kCoordinate32 && kCompressedColumns <= kPageTableCapacity && kCompressedColumns % 8 == 0;
+        // Amortize strided FP4 unpacking on long, DMA-aligned tables. A table
+        // larger than the persistent slot borrows both gather slots until the
+        // vector pipe has resolved the row addresses, and must reload per token.
+        constexpr bool packed_rows =
+            ATTENTION_PACKED_KV && kCoordinate32 && kCompressedColumns >= kPageTableCapacity &&
+            kCompressedColumns % kBlockElements == 0 &&
+            uint64_t(kCompressedColumns) * sizeof(int32_t) <= 2 * UbLayout::gather_slot_bytes;
+        constexpr bool temporary_table = packed_rows && kCompressedColumns > kPageTableCapacity;
+        constexpr bool vector_coordinates =
+            packed_rows || (kCoordinate32 && kCompressedColumns <= kPageTableCapacity &&
+                            kCompressedColumns % kBlockElements == 0);
         const bool new_request = compressed_batch_ != m.batch;
-        auto page_table = ub_ptr<int32_t>(UbLayout::page_table);
+        auto page_table = ub_ptr<int32_t>(temporary_table ? UbLayout::gather : UbLayout::page_table);
         if (new_request) {
             compressed_batch_ = m.batch;
             compressed_available_ = gm_pointer<int32_t>(sources_.compressed_lengths)[m.batch];
             if constexpr (!kExplicitPositions)
                 compressed_residual_ = gm_pointer<int32_t>(sources_.residual)[m.batch];
-            if (vector_coordinates)
-                asc_copy_gm2ub(page_table,
-                               gm_pointer<int32_t>(sources_.compressed_table) +
-                                   int64_t(m.batch) * kCompressedColumns,
-                               uint32_t(kCompressedColumns * sizeof(int32_t)));
+        }
+        if (vector_coordinates && (new_request || temporary_table)) {
+            asc_copy_gm2ub(page_table,
+                           gm_pointer<int32_t>(sources_.compressed_table) +
+                               int64_t(m.batch) * kCompressedColumns,
+                           uint32_t(kCompressedColumns * sizeof(int32_t)));
         }
         const int64_t cutoff =
             (kExplicitPositions ? m.position_end
@@ -354,12 +364,12 @@ class VectorPipeline {
         constexpr bool kPow2Owned = (OwnedRows >= 64) && ((OwnedRows & (OwnedRows - 1)) == 0);
         auto offsets = ub_ptr<int32_t>(UbLayout::offsets);
         auto min_buf = offsets;
-        auto max_buf = offsets + 256;
+        auto max_buf = offsets + kSelectedCapacity / 2;
         bool check_vec_minmax = false;
 
         if (vector_coordinates) {
             native_device::pipe_fence<PIPE_MTE2, PIPE_V, kImmediateEvent>();
-            if (new_request) {
+            if (new_request && !packed_rows) {
                 for (int32_t col = 0; col < 8; ++col)
                     offsets[col] = col;
                 native_device::pipe_fence<PIPE_S, PIPE_V, kImmediateEvent>();
@@ -387,13 +397,47 @@ class VectorPipeline {
                        reinterpret_cast<__ubuf__ uint32_t *>(page_table),
                        reinterpret_cast<__ubuf__ uint32_t *>(offsets), OwnedRows);
             pipe_barrier(PIPE_V);
-            asc_add(local_coordinates, local_coordinates, local_ids, OwnedRows);
+            if constexpr (packed_rows) {
+                // Reconstruct the row directly from the physical page and
+                // the low index bits, without materializing page deltas.
+                auto low = reinterpret_cast<__ubuf__ uint32_t *>(offsets);
+                auto rows = reinterpret_cast<__ubuf__ uint32_t *>(local_coordinates);
+                asc_shiftleft(low, reinterpret_cast<__ubuf__ uint32_t *>(local_ids),
+                              uint32_t(32 - kCoordinateShift), OwnedRows);
+                asc_shiftleft(rows, rows, uint32_t(kCoordinateShift), OwnedRows);
+                pipe_barrier(PIPE_V);
+                asc_shiftright(low, low, uint32_t(32 - kCoordinateShift), OwnedRows);
+                pipe_barrier(PIPE_V);
+                asc_add(local_coordinates, local_coordinates, offsets, OwnedRows);
+            } else {
+                asc_add(local_coordinates, local_coordinates, local_ids, OwnedRows);
+            }
             pipe_barrier(PIPE_V);
             if (kCoordinateElements32) {
                 asc_mul_scalar(local_coordinates, local_coordinates, int32_t(kWidth), OwnedRows);
                 pipe_barrier(PIPE_V);
             }
-            if constexpr (kPow2Owned) {
+            if constexpr (packed_rows) {
+                static_assert(OwnedRows <= kSelectedCapacity / 2);  // min_buf and max_buf must not overlap.
+                if (valid_owned == OwnedRows) {
+                    // Build -1 for IDs outside [0,valid_limit), 0 otherwise.
+                    // Map rejected rows to reserved row zero and bias them to -inf.
+                    asc_min_scalar(min_buf, local_ids, int32_t(0), OwnedRows);
+                    asc_min_scalar(max_buf, local_ids, valid_limit - 1, OwnedRows);
+                    pipe_barrier(PIPE_V);
+                    asc_sub(max_buf, max_buf, local_ids, OwnedRows);
+                    pipe_barrier(PIPE_V);
+                    asc_min(min_buf, min_buf, max_buf, OwnedRows);
+                    pipe_barrier(PIPE_V);
+                    asc_max_scalar(min_buf, min_buf, int32_t(-1), OwnedRows);
+                    pipe_barrier(PIPE_V);
+                    asc_shiftleft(reinterpret_cast<__ubuf__ uint32_t *>(bias_ub),
+                                  reinterpret_cast<__ubuf__ uint32_t *>(min_buf), 23u, OwnedRows);
+                    asc_add_scalar(max_buf, min_buf, 1, OwnedRows);
+                    pipe_barrier(PIPE_V);
+                    asc_mul(local_coordinates, local_coordinates, max_buf, OwnedRows);
+                }
+            } else if constexpr (kPow2Owned) {
                 if (valid_owned == OwnedRows) {
                     int32_t span = OwnedRows / 2;
                     asc_min(min_buf, local_ids, local_ids + span, span);
@@ -408,6 +452,8 @@ class VectorPipeline {
                     check_vec_minmax = true;
                 }
             }
+            if constexpr (temporary_table)
+                native_device::pipe_fence<PIPE_V, PIPE_MTE2, kImmediateEvent>();
             native_device::pipe_fence<PIPE_V, PIPE_S, kImmediateEvent>();
         } else {
             native_device::pipe_fence<PIPE_MTE2, PIPE_S, kImmediateEvent>();
@@ -418,7 +464,7 @@ class VectorPipeline {
                 bias_ub[i] = 0.0f;
         }
 
-        bool all_valid = false;
+        bool all_valid = packed_rows && valid_owned == OwnedRows;
         if (check_vec_minmax) {
             all_valid = true;
             for (int32_t i = 0; i < 8; ++i) {
@@ -436,12 +482,15 @@ class VectorPipeline {
 
 #if ATTENTION_PACKED_KV
         // Read 256 code bytes and 64 factor bytes from each 320-byte physical row.
-        constexpr uint32_t base = UbLayout::gather, one = 10240;
+        constexpr uint32_t code_bytes = kWidth / 2;
+        constexpr uint32_t scale_bytes = kWidth / 16 * sizeof(half);
+        constexpr uint32_t row_bytes = code_bytes + scale_bytes;
+        constexpr uint32_t base = UbLayout::gather, one = kGatherRows * row_bytes;
         constexpr uint32_t tmp = base + 2 * one + 256, fac = tmp + 16384 + 256;
-        constexpr uint32_t thresh = fac + 16384;
+        constexpr uint32_t thresh = fac + 16384, scales = thresh + 8192;
         constexpr uint32_t output = UbLayout::gather_end, scratch = output + 32768;
         static_assert(kWidth == 512 && kGatherRows == 32);
-        static_assert(thresh + 8192 <= UbLayout::indices);
+        static_assert(scales + kGatherRows * scale_bytes <= UbLayout::indices);
         static_assert(scratch + 32768 <= arch2201::kUbBytes);
         // Two 32-row DMA slots. Expand 16 rows at a time, broadcasting one
         // FP16 half-scale per 16 ranks. For |rank| > 4 the FP16 bit delta
@@ -471,28 +520,35 @@ class VectorPipeline {
                     asc_duplicate(reinterpret_cast<__ubuf__ uint16_t *>(p), uint16_t(0), one / 2);
                     native_device::pipe_fence<PIPE_V, PIPE_MTE2, kImmediateEvent>();
                 }
-                for (int row = 0; row < active; ++row) {
-                    int j = local_first + row;
-                    int index = local_ids[j];
-                    if (!all_valid && uint32_t(index) >= u_valid_limit) {
-                        bias_ub[j] = -__builtin_inff();
-                        // Invalid entries use the reserved, zero-filled page.
-                        asc_copy_gm2ub(p + row * 256, src, 256u);
-                        asc_copy_gm2ub(p + 8192 + row * 64, src + 256, 64u);
-                        continue;
+                if (packed_rows && all_valid) {
+#pragma unroll 4
+                    for (uint32_t row = 0; row < kGatherRows; ++row) {
+                        int64_t phys = local_coordinates[local_first + row];
+                        asc_copy_gm2ub(p + row * row_bytes, src + phys * row_bytes, row_bytes);
                     }
-                    int64_t phys;
-                    if (vector_coordinates) {
-                        phys = local_coordinates[j];
-                        static_assert(!kCoordinateElements32);
-                    } else {
-                        int page = index / kCompressedPageRows;
-                        phys = int64_t(comp_table_row[page]) * kCompressedPageRows +
-                               (index % kCompressedPageRows);
+                } else {
+                    for (int row = 0; row < active; ++row) {
+                        const int j = local_first + row, index = local_ids[j];
+                        int64_t phys = 0; // Invalid IDs read the reserved zero row.
+                        if (!all_valid && uint32_t(index) >= u_valid_limit) {
+                            bias_ub[j] = -__builtin_inff();
+                        } else if constexpr (vector_coordinates) {
+                            static_assert(!kCoordinateElements32);
+                            phys = local_coordinates[j];
+                        } else {
+                            int page = index / kCompressedPageRows;
+                            phys = int64_t(comp_table_row[page]) * kCompressedPageRows +
+                                   (index % kCompressedPageRows);
+                        }
+                        auto in = src + phys * row_bytes;
+                        if constexpr (packed_rows) {
+                            asc_copy_gm2ub(p + row * row_bytes, in, row_bytes);
+                        } else {
+                            asc_copy_gm2ub(p + row * code_bytes, in, code_bytes);
+                            asc_copy_gm2ub(p + kGatherRows * code_bytes + row * scale_bytes,
+                                           in + code_bytes, scale_bytes);
+                        }
                     }
-                    auto in = src + phys * 320;
-                    asc_copy_gm2ub(p + row * 256, in, 256u);
-                    asc_copy_gm2ub(p + 8192 + row * 64, in + 256, 64u);
                 }
                 set_flag(PIPE_MTE2, PIPE_V, ::event_t(slot + 1));
                 if constexpr (InterleaveRoPE && chunks >= 4) {
@@ -507,18 +563,35 @@ class VectorPipeline {
                 wait_flag(PIPE_MTE2, PIPE_V, ::event_t(slot + 1));
                 asc_set_mask_norm();
                 asc_set_vector_mask(UINT64_MAX, UINT64_MAX);
+                // Read one complete physical row per DMA. Collect just the FP16
+                // tails for BRCB. Decode the codes in place with a 10-block pitch.
+                auto scale_rows = ub_ptr<uint16_t>(scales);
+                if constexpr (packed_rows)
+                    asc_copy_ub2ub(scale_rows, p + code_bytes, kGatherRows,
+                                    scale_bytes / kDmaBytes, code_bytes / kDmaBytes, 0);
     #pragma unroll
                 for (uint32_t b = 0; b < 2; ++b) {
                     auto a = ub_ptr<half>(output + b * 16384);
                     auto bits = ub_ptr<int16_t>(output + b * 16384);
                     auto y = ub_ptr<BF16>(output + b * 16384);
                     wait_flag(PIPE_MTE3, PIPE_V, ::event_t(b + 1));
-                    asc_int42half(a, (__ubuf__ int4b_t *)(p + 4096 * b), 32, 1, 1, 8, 2);
-                    asc_int42half(a + 4096, (__ubuf__ int4b_t *)(p + 4096 * b + 2048), 32, 1, 1, 8, 2);
+                    if constexpr (packed_rows) {
+    #pragma unroll
+                        for (uint32_t part = 0; part < 4; ++part)
+                            asc_int42half(a + part * 128,
+                                          (__ubuf__ int4b_t *)(p + (one / 2) * b + part * (code_bytes / 4)),
+                                          16, 1, 1, 32, row_bytes / kDmaBytes);
+                        pipe_barrier(PIPE_V);
+                    } else {
+                        asc_int42half(a, (__ubuf__ int4b_t *)(p + 4096 * b), 32, 1, 1, 8, 2);
+                        asc_int42half(a + 4096, (__ubuf__ int4b_t *)(p + 4096 * b + 2048),
+                                      32, 1, 1, 8, 2);
+                    }
                     asc_abs(vals, a, 32, 1, 1, 8, 8);
                     asc_abs(vals + 4096, a + 4096, 32, 1, 1, 8, 8);
-                    asc_brcb((__ubuf__ uint16_t *)factor, (__ubuf__ uint16_t *)(p + 8192 + 1024 * b), 1,
-                             8, 64);
+                    auto scale = packed_rows ? scale_rows + 512 * b
+                                             : (__ubuf__ uint16_t *)(p + 8192 + 1024 * b);
+                    asc_brcb((__ubuf__ uint16_t *)factor, scale, 1, 8, 64);
                     if (b == 1)
                         set_flag(PIPE_V, PIPE_MTE2, ::event_t(slot + 1));
                     asc_sub_relu(mag, mag, threshold, 32, 1, 1, 1, 8, 8, 8);

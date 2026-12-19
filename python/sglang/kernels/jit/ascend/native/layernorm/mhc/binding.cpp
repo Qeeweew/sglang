@@ -1,4 +1,5 @@
 #include "launch.h"
+#include "stats_resident.h"
 #include "torch.h"
 #include "jit.h"
 #include "l2_bypass.h"
@@ -51,7 +52,7 @@ void stats(const at::Tensor &r, const at::Tensor &fn, const at::Tensor &scale,
     c10_npu::NPUGuard guard(device);
     auto stream = c10_npu::getCurrentNPUStream(dev_idx);
     const auto acl_stream = stream.stream();
-    const LaunchWorkspace ws(std::nullopt, mega_workspace_bytes(plan), acl_stream);
+    const LaunchWorkspace ws(std::nullopt, resident::workspace_bytes(plan), acl_stream);
     for (auto &t : {r, fn, scale, base, pre, post, comb})
         track(t, stream);
     const uint64_t r_bytes = uint64_t(s.rows) * kMegaInputWidth * kBf16Bytes;

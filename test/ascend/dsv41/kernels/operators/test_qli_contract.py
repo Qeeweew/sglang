@@ -478,6 +478,29 @@ def run(args, witnesses):
                     else None
                 ),
             )
+    # Keep addresses and page capacity fixed across the direct and split
+    # schedules. Equal total query and request counts do not imply unit Cu
+    # increments. Include one skewed, one all-empty and one ragged replay.
+    counts = [1] * 12
+    lengths = [0, 511, 2048, 2049, 1, 32771, 7, 8193, 512, 3, 65, 4096]
+    cu, pages, physical = metadata(counts, lengths, 64, generator)
+    inputs = random_inputs(len(counts), physical, 64, 32, 128, generator)
+    exercise(
+        "off_ragged_decode_partition",
+        inputs,
+        cu,
+        lengths,
+        [1] * 12,
+        pages,
+        ratio=2,
+        topk=512,
+        graph_states=(
+            (cu, [0] * 12, [1] * 12),
+            (cu, [513] * 12, [0] * 12),
+            ([0, 0, 2, 2, 6, 7, 7, 7, 9, 10, 11, 11, 12], lengths, [1] * 12),
+            (cu, [32771] + [0] * 11, [1] * 12),
+        ),
+    )
     for all_zero in (True, False):
         length = (
             16393  # 2050 reachable blocks, exceeding the candidate output capacity.

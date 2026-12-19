@@ -51,7 +51,7 @@ int64_t workspace_size(int64_t device, int64_t requested, int64_t heads, int64_t
     c.candidate_mode = u32(mode);
     c.query_tile_rows = u32(query_tile_rows(rows, cores, heads, batch, topk, mode));
     c.key_splits = u32(key_splits(rows, cores, heads, key_capacity, batch, topk, mode));
-    return workspace_bytes(c);
+    return workspace_bytes(c, key_capacity);
 }
 int64_t union_size(int64_t device, int64_t requested, int64_t heads, int64_t rows, int64_t topk,
                    int64_t mode, int64_t page_rows, int64_t page_columns, int64_t batch) {
@@ -140,9 +140,9 @@ void run_qli(const at::Tensor &q, const at::Tensor &k, const at::Tensor &w, cons
     tiling.candidate_mode = u32(mode);
     tiling.cores = u32(cores);
     tiling.query_tile_rows = u32(query_tile_rows(rows, cores, heads, batch, topk, mode));
-    tiling.key_splits =
-        u32(key_splits(rows, cores, heads, pages.size(1) * k.size(1), batch, topk, mode));
-    const auto bytes = int64_t(workspace_bytes(tiling));
+    const int64_t key_capacity = pages.size(1) * k.size(1);
+    tiling.key_splits = u32(key_splits(rows, cores, heads, key_capacity, batch, topk, mode));
+    const auto bytes = int64_t(workspace_bytes(tiling, key_capacity));
     const auto u_bytes = int64_t(union_table_bytes(tiling));
     if (workspace) {
         check(*workspace, at::kByte, device);

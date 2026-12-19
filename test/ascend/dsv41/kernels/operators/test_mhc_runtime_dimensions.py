@@ -111,8 +111,10 @@ def run():
             cases += 1
         print("PASS state", m, b, h, flush=True)
 
-    # V4.1 fused stats across all split-K / Mode-2 regimes with 20x changed-input replay.
-    for m in (1, 6, 17, 33, 129, 257, 385, 641):
+    # Exercise the three resident reduction sizes and a second window with
+    # one live row. A nondefault RMS epsilon must survive capture and replay.
+    for m in (1, 6, 17, 33, 129, 257, 385, 641, 1281, 2561):
+        op = MHC(rms_eps=0.125 if m > 1280 else 1e-20)
         print("START stats", m, flush=True)
         cpu = [
             torch.randn((m, 4, 5120)).bfloat16(),
@@ -150,7 +152,7 @@ def run():
             for _ in range(20):
                 graph.replay()
             stream.synchronize()
-            check_coeff(triplet, stats_reference(*cpu))
+            check_coeff(triplet, stats_reference(*cpu, rms_eps=op.rms_eps))
             assert pointers == [v.data_ptr() for v in (*dev, *triplet)]
             cases += 1
         print("PASS stats", m, flush=True)

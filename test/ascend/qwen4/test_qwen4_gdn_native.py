@@ -202,19 +202,22 @@ def test_gdn_causal_conv1d_prefill(seq_lens, use_init, strided):
     assert torch.equal(conv_st, ref_st)
 
 
-@pytest.mark.parametrize("bs,seq_w,packed,state_dtype", [
-    (1, 1, True, torch.float32),
-    (4, 1, False, torch.float32),
-    (16, 1, True, torch.bfloat16),
-    (4, 4, True, torch.float32),
-    (2, 4, False, torch.bfloat16),
+@pytest.mark.parametrize("bs,seq_w,packed,state_dtype,hk", [
+    (1, 1, True, torch.float32, 8),
+    (4, 1, False, torch.float32, 8),
+    (16, 1, True, torch.bfloat16, 8),
+    (4, 4, True, torch.float32, 8),
+    (2, 4, False, torch.bfloat16, 8),
+    (1, 1, True, torch.float32, 16),
+    (7, 4, True, torch.float32, 16),
+    (3, 4, False, torch.float32, 16),
 ])
-def test_gdn_recurrent_unified(bs, seq_w, packed, state_dtype):
+def test_gdn_recurrent_unified(bs, seq_w, packed, state_dtype, hk):
     from sglang.kernels.ops.attention.linear.gdn_ascend.prefill import gdn_fused_gating
     from sglang.kernels.ops.attention.linear.gdn_ascend.recurrent import gdn_recurrent
 
     torch.manual_seed(31)
-    hk, hv, dk, dv = 8, 16, 128, 128
+    hv, dk, dv = 2 * hk, 128, 128
     T = bs * seq_w
     q = torch.randn((T, hk, dk), dtype=torch.bfloat16, device="npu") * 0.5
     k = torch.randn((T, hk, dk), dtype=torch.bfloat16, device="npu") * 0.5

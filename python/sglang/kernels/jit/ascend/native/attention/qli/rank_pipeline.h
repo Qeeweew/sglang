@@ -141,7 +141,14 @@ class RankPipeline {
         if constexpr (!AlwaysFilter) {
             if (!have_tau) {
                 auto sorted = sort(scores, reinterpret_cast<__ubuf__ uint32_t *>(ids), count);
-                merge(accumulator, keep, sorted, count < keep ? count : keep);
+                if (kBalanceTiles && seen_valid == valid_inc && count >= keep) {
+                    // The first sorted tile already includes any padding.
+                    asc_add_scalar(reinterpret_cast<__ubuf__ int32_t *>(accumulator),
+                                   reinterpret_cast<__ubuf__ int32_t *>(sorted), 0, keep * 2);
+                    pipe_barrier(PIPE_V);
+                } else {
+                    merge(accumulator, keep, sorted, count < keep ? count : keep);
+                }
                 if (seen_valid >= keep) {
                     native_device::pipe_fence<PIPE_V, PIPE_S, kImmediateEvent>();
                     tau = accumulator[2 * (keep - 1)];

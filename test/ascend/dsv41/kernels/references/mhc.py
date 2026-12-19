@@ -6,10 +6,10 @@ import torch
 from sglang.kernels.ops.layernorm.ascend_mhc import Triplet
 
 
-def stats_reference(residual, fn, scale, base, dtype=torch.float64):
+def stats_reference(residual, fn, scale, base, dtype=torch.float64, *, rms_eps=1e-20):
     flat = residual.to(dtype).flatten(1)
     mixes = (flat @ fn.to(dtype).t()) * torch.rsqrt(
-        flat.square().mean(-1, keepdim=True) + 1e-20
+        flat.square().mean(-1, keepdim=True) + rms_eps
     )
     scale, base = scale.to(dtype), base.to(dtype)
     branches = residual.shape[1]

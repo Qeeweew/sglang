@@ -4,7 +4,7 @@
 #include <qli/layout.h>
 #include <algorithm>
 namespace {
-using Entries = native_jit::ActualEntries<14>;
+using Entries = native_jit::ActualEntries<15>;
 using qli::Config;
 // stage: 0 = qli_score (MIX AIC 1:2), 1 = qli_rank_merge (AIV), 2 = qli_build_union (AIV)
 native_jit::Kernel &entry(const Config &c, uint32_t score_workers, uint32_t stage,
@@ -13,12 +13,12 @@ native_jit::Kernel &entry(const Config &c, uint32_t score_workers, uint32_t stag
     const auto workers = stage > 0 ? 2 * score_workers : score_workers;
     const Entries::Key key{c.heads, c.depth, c.topk, c.candidate_mode, c.page_rows,
         c.page_columns, c.key_page_stride, c.scale_page_stride, c.ratio, score_workers,
-        stage, c.query_tile_rows, c.key_splits, explicit_positions};
+        stage, c.query_tile_rows, c.key_splits, explicit_positions, qli::balanced(c)};
     return entries.get(key, [&] {
         static constexpr const char *names[]{
             "HEADS", "DEPTH", "TOPK", "MODE", "PAGE_ROWS", "PAGE_COLUMNS",
             "KEY_PAGE_STRIDE", "SCALE_PAGE_STRIDE", "RATIO", "SCORE_WORKERS", "MERGE",
-            "QUERY_ROWS", "KEY_SPLITS", "EXPLICIT_POSITIONS"};
+            "QUERY_ROWS", "KEY_SPLITS", "EXPLICIT_POSITIONS", "BALANCE_TILES"};
         std::vector<std::string> flags{"--cce-auto-sync=off"};
         for (size_t i = 0; i < key.size(); ++i)
             flags.emplace_back(std::string("-DQLI_") + names[i] + "=" + std::to_string(key[i]));
@@ -48,8 +48,9 @@ extern "C" void dsv41_qli_launch(void *stream, uint32_t blocks, const qli::Confi
         entry(*config, blocks, 2, positions != nullptr)
             .launch_persistent(stream, groups, sources);
     }
-    entry(*config, blocks, 0, positions != nullptr)
-        .launch_persistent(stream, uint64_t(config->rows) * config->key_splits, sources);
+    const uint64_t tasks =
+        qli::balanced(*config) ? blocks : uint64_t(config->rows) * config->key_splits;
+    entry(*config, blocks, 0, positions != nullptr).launch_persistent(stream, tasks, sources);
     if (config->key_splits > 1)
         entry(*config, blocks, 1, positions != nullptr)
             .launch_persistent(stream, config->rows, sources);

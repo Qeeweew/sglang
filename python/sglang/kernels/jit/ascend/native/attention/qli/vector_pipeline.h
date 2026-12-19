@@ -39,7 +39,7 @@ class VectorPipeline {
         }
         CrossCoreSetFlag<2, PIPE_MTE3>(WeightReady);
     }
-    __aicore__ void prefetch_weights(TaskCursor &cursor, uint64_t &ordinal) {
+    __aicore__ void prefetch_weights(ScoreCursor &cursor, uint64_t &ordinal) {
         Task future{};
         while (cursor.locate(ordinal, future)) {
             ordinal += kScoreWorkers;
@@ -335,7 +335,7 @@ class VectorPipeline {
                                   active_blocks, block_count, active_blocks, seen_blocks, tau_blk);
     }
     __aicore__ void store(uint32_t row, uint32_t split, uint32_t local) {
-        if (kKeySplits > 1) {
+        if (kKeySplits > 1 || (kBalanceTiles && split != kDirectOutput)) {
             native_device::pipe_fence<PIPE_V, PIPE_MTE3, kImmediateEvent>();
             asc_copy_ub2gm(workspace_.ranks(row, split), tokens(local),
                            uint32_t((kKeep * 2) * sizeof(float)));
@@ -360,16 +360,64 @@ class VectorPipeline {
         native_device::pipe_fence<PIPE_MTE3, PIPE_V, kImmediateEvent>();
     }
 
+    // All mixed workers are resident. After the score ring is drained, one
+    // vector lane per row combines consecutive lists in ascending tile order.
+    __aicore__ void finish(const ScoreCursor &cursor) {
+        const uint32_t row = GetBlockIdx();
+        if (row >= args_.rows)
+            return;
+        const uint32_t first = cursor.merge_begin();
+        const uint32_t stop = cursor.merge_end();
+        constexpr uint32_t words = kKeep * kRankFields;
+        constexpr uint32_t bytes = words * sizeof(float);
+        static_assert(!kBalanceTiles || finish_bytes(kScoreWorkers, kTopk) <= arch2201::kUbBytes);
+        auto lists = ub_ptr<float>(0);
+        auto next = ub_ptr<float>(kScoreWorkers * bytes);
+        auto tmp = next + kSortMergeInputs * words;
+        auto ids = reinterpret_cast<__ubuf__ int32_t *>(tmp + kSortMergeInputs * words);
+        if (first == stop) {
+            asc_duplicate(ids, -1, uint32_t(kKeep));
+        } else {
+            const uint32_t count = stop - first;
+            asc_copy_gm2ub(lists, workspace_.ranks(row, first), count * bytes);
+            native_device::pipe_fence<PIPE_MTE2, PIPE_V, kImmediateEvent>();
+            auto best = lists;
+            for (uint32_t i = 1; i < count; i += kSortMergeInputs - 1) {
+                const uint32_t n = min(count - i, uint32_t(kSortMergeInputs - 1));
+                auto p = lists + i * words;
+                __ubuf__ float *input[kSortMergeInputs]{best, p, n > 1 ? p + words : p,
+                                                        n > 2 ? p + 2 * words : p};
+                // All inputs are sorted and padded to kKeep. Exhausting
+                // any one produces at least kKeep exact output pairs.
+                if ASCEND_IS_AIV {
+                    asc_mrgsort4(next, input, 1, kKeep, kKeep, kKeep, kKeep, true,
+                                 (1u << (n + 1)) - 1);
+                }
+                pipe_barrier(PIPE_V);
+                best = next;
+                next = tmp;
+                tmp = best;
+            }
+            RankPipeline::extract_ids(ids, best, kTopk);
+        }
+        native_device::pipe_fence<PIPE_V, PIPE_MTE3, kImmediateEvent>();
+        asc_copy_ub2gm(gm_pointer<int32_t>(args_.indices) + uint64_t(row) * kTopk, ids,
+                       uint32_t(kTopk * sizeof(int32_t)));
+    }
+
   public:
     __aicore__ VectorPipeline(const Sources &args, uint32_t core, uint32_t lane)
         : args_(args), workspace_{args, core}, lane_(lane) {}
     __aicore__ void run() {
         dcci((__gm__ int64_t *)0, cache_line_t::ENTIRE_DATA_CACHE, dcci_dst_t::CACHELINE_OUT);
-        RankPipeline::initialize_sequence();
-        TaskCursor cursor(args_);
-        TaskCursor weight_cursor(args_);
+        if constexpr (!kBalanceTiles)
+            RankPipeline::initialize_sequence();
+        ScoreCursor cursor(args_, workspace_.core);
+        auto weight_cursor = cursor;
         uint64_t weight_ordinal = workspace_.core;
         prefetch_weights(weight_cursor, weight_ordinal);
+        if (kBalanceTiles && !lane_)
+            RankPipeline::initialize_sequence();
         Task task{};
         uint64_t consumed = 0;
         for (uint64_t ordinal = workspace_.core; cursor.locate(ordinal, task);
@@ -396,6 +444,15 @@ class VectorPipeline {
                 for (uint32_t begin = task.key_begin; begin < task.key_end;
                      begin += kKeyTileCapacity, ++consumed) {
                     const uint32_t slot = consumed % kScoreSlots;
+                    if constexpr (kBalanceTiles) {
+                        if (lane_) {
+                            // Only lane zero owns a query. Both lanes still
+                            // participate in the per-slot readiness protocol.
+                            CrossCoreWaitFlag<2, PIPE_MTE2>(slot ? ScoreReady1 : ScoreReady0);
+                            CrossCoreSetFlag<2, PIPE_MTE2>(slot ? ScoreCredit1 : ScoreCredit0);
+                            continue;
+                        }
+                    }
                     const uint32_t length = min(uint32_t(kKeyTileCapacity), task.key_end - begin);
                     const uint32_t count = RankPipeline::sort_count(length);
                     auto float_scales = ub_ptr<float>(UbLayout::float_scales);
@@ -460,6 +517,14 @@ class VectorPipeline {
                 store(task.row + query, task.split, local);
         }
         pipe_barrier(PIPE_ALL);
+        if constexpr (kBalanceTiles) {
+            if (cursor.partitioned()) {
+                native_device::pipe_fence<PIPE_MTE3, PIPE_S, kImmediateEvent>();
+                AscendC::SyncAll<false>();
+                finish(cursor);
+                pipe_barrier(PIPE_ALL);
+            }
+        }
     }
 };
 } // namespace qli

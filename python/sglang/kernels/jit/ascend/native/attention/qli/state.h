@@ -22,6 +22,8 @@ inline constexpr uint32_t kKeyPageStride = QLI_KEY_PAGE_STRIDE;
 inline constexpr uint32_t kScalePageStride = QLI_SCALE_PAGE_STRIDE;
 inline constexpr uint32_t kRatio = QLI_RATIO;
 inline constexpr uint32_t kKeySplits = QLI_KEY_SPLITS;
+inline constexpr bool kBalanceTiles = QLI_BALANCE_TILES;
+static_assert(!kBalanceTiles || (kQueries == 1 && kMode == kNoCandidates && kKeySplits == 1));
 inline constexpr int kMatrixRows = kHeads * kQueries;
 inline constexpr uint32_t kQueryOperandBytes = kMatrixRows * kDepth * sizeof(int8_t);
 inline constexpr uint32_t kWeightOperandBytes = kCubeRows * kMatrixRows * sizeof(half);

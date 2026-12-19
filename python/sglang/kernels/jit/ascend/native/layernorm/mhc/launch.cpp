@@ -1,4 +1,5 @@
 #include "launch.h"
+#include "stats_resident.h"
 #include "actual_entry.h"
 #include "torch.h"
 #include <algorithm>
@@ -11,7 +12,8 @@ enum class Flow : uint32_t {
     Mean,
     Post,
     MegaMixed,
-    StatsMixed
+    StatsMixed,
+    StatsResident
 };
 using Entries = native_jit::ActualEntries<12>;
 // Flags are built inside the cache miss creator, never on hot launch.
@@ -95,6 +97,16 @@ Kernel &mixed_entry(const MegaParams &p, bool stats_only) {
 extern "C" void dsv41_mhc_stats_launch(void *stream, uint8_t *residual, uint8_t *fn,
                                        uint8_t *scale, uint8_t *base, uint8_t *pre, uint8_t *post,
                                        uint8_t *comb, uint8_t *workspace, mhc::MegaParams plan) {
+    if (resident::enabled(plan)) {
+        constexpr uint32_t groups = resident::kGroups;
+        auto &kernel = actual_entry({uint64_t(Flow::StatsResident), groups}, "mhc_stats_resident",
+                                    "mhc/stats_resident.asc", groups, [] {
+                                        return common(kMegaBranches, kMegaWidth, groups);
+                                    });
+        kernel.launch_persistent(stream, groups, residual, fn, scale, base, pre, post, comb,
+                                 workspace, plan.epsilon, plan.rows);
+        return;
+    }
     auto &kernel = mixed_entry(plan, true);
     const uint64_t workers = uint64_t(plan.splits) * plan.row_groups;
     const uint64_t jobs =

@@ -7,6 +7,10 @@ namespace qli {
 class CubePipeline {
     const Sources &args_;
     Workspace workspace_;
+    // If a score slot consists of whole MMAD panels, the next panel can
+    // overlap the current slot's drain without changing score boundaries.
+    static constexpr bool kStreamPanels =
+        kBalanceTiles && kPipelinedRightOperands && kKeyTileCapacity % kKeyRows == 0;
     static constexpr uint32_t kKeyEvent = 2;
     static constexpr uint32_t kReluEvent = 2;
     static constexpr uint32_t kQkEvent = 4;
@@ -191,7 +195,7 @@ class CubePipeline {
         asc_set_l0c_copy_params(1, 0, 0);
         native_device::pipe_fence<PIPE_S, PIPE_MTE1, kImmediateEvent>();
         native_device::pipe_fence<PIPE_S, PIPE_FIX, kImmediateEvent>();
-        TaskCursor cursor(args_);
+        ScoreCursor cursor(args_, workspace_.core);
         Task task{};
         uint64_t published = 0;
         for (uint64_t ordinal = workspace_.core; cursor.locate(ordinal, task);
@@ -199,11 +203,11 @@ class CubePipeline {
             if (task.key_begin >= task.key_end)
                 continue;
             load_query(task);
-            for (uint32_t begin = task.key_begin; begin < task.key_end;
-                 begin += kKeyTileCapacity, ++published) {
-                const uint32_t slot = published % kScoreSlots;
-                const bool need_credit = published >= kScoreSlots;
-                const uint32_t end = min(task.key_end, begin + kKeyTileCapacity);
+            for (uint32_t begin = task.key_begin; begin < task.key_end;) {
+                uint32_t slot = published % kScoreSlots;
+                bool need_credit = published >= kScoreSlots;
+                const uint32_t end = kStreamPanels ? task.key_end
+                                                   : min(task.key_end, begin + kKeyTileCapacity);
                 load_key(task, begin, min(uint32_t(kKeyRows), end - begin), 0, false);
                 uint32_t tile = 0;
                 for (uint32_t key = begin; key < end; key += kKeyRows) {
@@ -218,9 +222,18 @@ class CubePipeline {
                     else
                         query_key<false>(columns, key_slot, tile != 0, tile >= kReluSlots);
                     if constexpr (kPipelinedRightOperands) {
-                        if (tile)
-                            weight_heads(task, kKeyRows, slot, key - kKeyRows - begin, 1 - key_slot,
-                                         tile > 1, need_credit && tile == 1);
+                        if (tile) {
+                            const uint32_t dst = (key - kKeyRows - begin) % kKeyTileCapacity;
+                            weight_heads(task, kKeyRows, slot, dst, 1 - key_slot, tile > 1,
+                                         need_credit && dst == 0);
+                            if constexpr (kStreamPanels) {
+                                if (dst + kKeyRows == kKeyTileCapacity) {
+                                    CrossCoreSetFlag<2, PIPE_FIX>(slot ? ScoreReady1 : ScoreReady0);
+                                    slot = ++published % kScoreSlots;
+                                    need_credit = published >= kScoreSlots;
+                                }
+                            }
+                        }
                     } else {
                         weight_heads(task, columns, slot, key - begin, 0, tile != 0,
                                      need_credit && tile == 0);
@@ -229,8 +242,9 @@ class CubePipeline {
                 }
                 if constexpr (kPipelinedRightOperands) {
                     const uint32_t last = (tile - 1) * kKeyRows;
-                    weight_heads(task, end - begin - last, slot, last, (tile - 1) % kReluSlots,
-                                 tile > 1, need_credit && tile == 1);
+                    const uint32_t dst = last % kKeyTileCapacity;
+                    weight_heads(task, end - begin - last, slot, dst, (tile - 1) % kReluSlots,
+                                 tile > 1, need_credit && dst == 0);
                     wait_flag(PIPE_M, PIPE_MTE1, ::event_t(kQkEvent));
                     wait_flag(PIPE_M, PIPE_MTE1, ::event_t(kHeadEvent));
                     wait_flag(PIPE_FIX, PIPE_M, ::event_t(kQkEvent));
@@ -242,11 +256,15 @@ class CubePipeline {
                 for (uint32_t key_slot = 0; key_slot < min(tile, uint32_t(kKeySlots)); ++key_slot)
                     wait_flag(PIPE_MTE1, PIPE_MTE2, ::event_t(kKeyEvent + key_slot));
                 CrossCoreSetFlag<2, PIPE_FIX>(slot ? ScoreReady1 : ScoreReady0);
+                ++published;
+                begin = end;
             }
         }
         for (uint32_t slot = 0; slot < min(published, uint64_t(kScoreSlots)); ++slot)
             CrossCoreWaitFlag<2, PIPE_FIX>(slot ? ScoreCredit1 : ScoreCredit0);
         pipe_barrier(PIPE_ALL);
+        if (kBalanceTiles && cursor.partitioned())
+            AscendC::SyncAll<false>();
     }
 };
 } // namespace qli
